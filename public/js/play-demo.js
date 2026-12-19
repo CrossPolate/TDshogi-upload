@@ -69,15 +69,24 @@
     // 终局分支会在 api.on('state') 里 enterDemo 后直接 return（不跑 render），
     // 所以玩家栏必须在这里补渲染一次，否则重进者永远看不到双方名字与 id
     renderPlayerBars(st);
-    if (reviewActive && getFb()) { applyDemoMode(); updateDemoUI(); return; }
+    if (reviewActive && getFb()) {
+      applyDemoMode();
+      renderDemoMoveList();
+      updateDemoUI();
+      return;
+    }
     reviewActive = true;
     freeMode = false;
     clearSelection(); // 原 core 里的 `selected = null; targets = [];`
     ensureBoard(getViewpoint());
     demoInfo = st.demo || { moves: [], kif: [], baseIndex: (getState().moves || []).length, baseCount: (getState().moves || []).length, legalTargetsBySq: {}, legalMoves: [], turn: 'b', demonstratorSeat: null, demonstratorName: null };
     demoCursor = demoEdge();
-    $('demoBar').style.display = 'flex';
+    if ($('demoBar')) $('demoBar').style.display = 'flex';
     applyDemoMode();
+    // 进入终局时 views.render() 在感想战分支直接 return，不会调用普通 renderMoveList；
+    // 此前这里漏了 renderDemoMoveList()，导致终局后的棋谱列表停留在旧内容（甚至为空），
+    // 且无法点击行跳转历史手，直到收到下一条 demo_state（需先有人取得演示权）。
+    renderDemoMoveList();
     updateDemoUI();
     if (window.Sound) window.Sound.playEnd();
   }
@@ -86,8 +95,12 @@
     reviewActive = false;
     freeMode = false;
     demoInfo = null;
+    demoCursor = 0;
     pendingDemoPromo = null;
-    $('demoBar').style.display = 'none';
+    // 终局缓存属于「这一局」：对局重开/换房后必须清掉，否则下一局终局会沿用上一局的原谱局面
+    originalPositions = null;
+    demoLegalCache = {};
+    if ($('demoBar')) $('demoBar').style.display = 'none';
   }
 
   function ensureOriginalPositions() {
@@ -214,8 +227,13 @@
     const turnHint = $('turnHint');
     if (turnHint) turnHint.textContent = turn === 'b' ? '当前轮到 先手▲' : '当前轮到 後手△';
     const topBar = $('topPlayerBar'), bottomBar = $('bottomPlayerBar');
-    if (topBar) topBar.classList.toggle('active', turn === 'w');
-    if (bottomBar) bottomBar.classList.toggle('active', turn === 'b');
+    // 玩家栏是「上=对方、下=己方（视角方）」布局：轮次高亮必须按当前视角映射，
+    // 否则后手玩家（己方在下方=w）高亮会反到上方
+    const vp = getViewpoint();
+    const topSeat = vp === 'b' ? 'w' : 'b';
+    const bottomSeat = vp === 'b' ? 'b' : 'w';
+    if (topBar) topBar.classList.toggle('active', turn === topSeat);
+    if (bottomBar) bottomBar.classList.toggle('active', turn === bottomSeat);
     if (fb) {
       fb.setMode(freeMode ? 'free' : 'demo-rules');
       // 感想战不限制驹台：演示时两方持驹都要能选（手番合法性由服务端校验），

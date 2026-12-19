@@ -20,7 +20,8 @@
   let currentId = null;
   // ⚠️ 2026-10-02 体验修复（可用动作）：内联举报面板的状态。
   let pinned = false;          // 举报面板打开时"钉住"卡片——鼠标移开也不隐藏
-  let categories = [];         // 举报类别（优先用服务端 `hello.reportCategories` 下发的，与对局页同源）
+  // 举报类别：优先取 API 已缓存的 hello 数据（SPA 下 hello 早已到达），后续 hello 再覆盖
+  let categories = (window.API && window.API.reportCategories) || [];
   let reportPending = false;   // 是否有一条举报在等回执（用于把 `error` 归因到举报）
 
   // 公共工具（PLAN §M5）：实现统一在 util.js，此处只转发

@@ -457,7 +457,9 @@
       // 上一步高亮可在设置里关闭（PLAN §S1 highlightLastMove，默认开启）
       const showLast = !window.Settings || window.Settings.get('highlightLastMove') !== false;
       if (extra.lastMove && showLast) {
-        const lastTo = extra.lastMove.length >= 4 ? extra.lastMove.slice(2) : extra.lastMove;
+        // 完整 USI 形如 7g7f / P*5e / 8h2b+（升变带尾部 '+'）→ 落点恒为 [2,4)
+        const lm = String(extra.lastMove);
+        const lastTo = lm.length >= 4 ? lm.slice(2, 4) : lm;
         this.highlightSq(lastTo, 'last');
       }
       // 王手红格
@@ -513,6 +515,9 @@
       const wrap = document.createElement('div');
       wrap.className = 'hand-piece';
       wrap.dataset.piece = h.piece;
+      wrap.setAttribute('role', 'button');
+      wrap.setAttribute('tabindex', '0');
+      wrap.setAttribute('aria-label', `${color === 'b' ? '先手' : '后手'}持驹 ${h.piece}${h.count > 1 ? ' ×' + h.count : ''}`);
       const key = NAME_TO_KEY[h.piece] || 'FU';
       wrap.innerHTML = window.pieceHTML({
         kind: key, color, promoted: false, size: 44, atlas: getAtlas(), viewpoint,
@@ -525,6 +530,13 @@
       }
       if (onPick) {
         wrap.onclick = () => onPick(h.piece);
+        // 键盘可达：Tab 聚焦持驹后 Enter/Space 等价于点选（与棋盘键盘走子同一套落子逻辑）
+        wrap.onkeydown = (e) => {
+          if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+            e.preventDefault();
+            onPick(h.piece);
+          }
+        };
       }
       container.appendChild(wrap);
     });

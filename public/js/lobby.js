@@ -227,6 +227,7 @@
       // 私人房间（PLAN §T2）：休闲模式（不计 ELO，经验照常加）+ 可选密码；
       // 勾选后才显示密码框，密码留空 = 不设门禁（只是休闲局）
       let lastCreatedPrivate = false;
+      let lastCreatedHasPassword = false;
       on($('roomPrivate'), 'change', (e) => {
         $('roomPasswordWrap').style.display = e.target.checked ? 'block' : 'none';
       });
@@ -238,6 +239,7 @@
           return toast('房间密码需 4-8 位');
         }
         lastCreatedPrivate = isPrivate;
+        lastCreatedHasPassword = !!(isPrivate && password);
         api.send({
           type: 'create_room',
           data: {
@@ -296,7 +298,7 @@
         $('roomCode').textContent = data.code;
         $('roomCreated').style.display = 'block';
         toast(lastCreatedPrivate
-          ? '私人房间已创建，把房间码与密码发给好友'
+          ? (lastCreatedHasPassword ? '私人房间已创建，把房间码与密码发给好友' : '私人房间已创建，把房间码发给好友')
           : '房间已创建，等待对手加入');
       }));
       this._teardown.push(api.on('matching', (d) => {

@@ -511,8 +511,20 @@
           $('errorText').textContent = e.message;
           return;
         }
-        // 加载回放中间局面
-        const pb = await fetch(`/api/records/${recordId}/playback?${authQ}`).then((r) => r.json());
+        // 加载回放中间局面（失败时同样落到错误态，避免 loading 永远转圈）
+        let pb;
+        try {
+          const pr = await fetch(`/api/records/${recordId}/playback?${authQ}`);
+          if (!alive) return;
+          if (!pr.ok) throw new Error(pr.status === 403 ? '只能复盘自己的棋谱' : '局面加载失败');
+          pb = await pr.json();
+        } catch (e) {
+          if (!alive) return;
+          $('loading').style.display = 'none';
+          $('error').style.display = 'block';
+          $('errorText').textContent = (e && e.message) || '牌局加载失败';
+          return;
+        }
         if (!alive) return;
         positions = pb.positions || [];
         cursor = 0;
@@ -1152,6 +1164,7 @@
           fb.setMode('review');
           fb.setInteractive(false);
         }
+        hidePalette(); // 编辑面板随自由摆放一起退出（键盘翻页不产生 document click，必须显式关）
         $('btnFreePlace').classList.remove('active');
         $('btnUndoFree').style.display = 'none';
         render();
@@ -1250,7 +1263,12 @@
         const closeBtn = mkBtn('✕ 关闭', '关闭面板（Esc 亦可）');
         closeBtn.id = 'fpClose';
         closeBtn.style.marginLeft = 'auto';
-        closeBtn.addEventListener('click', () => hidePalette());
+        closeBtn.addEventListener('click', () => {
+          // 只 hidePalette() 不够：事件冒泡到 document 的 syncPalette 看到 fb.selectedSq
+          // 仍在，会立刻把面板重新显示出来（表现为「关闭按钮没反应」）。同步清掉棋盘选中态。
+          if (freeMode && fb && fb.clearSelection) fb.clearSelection();
+          hidePalette();
+        });
         head.appendChild(closeBtn);
         host.appendChild(head);
 

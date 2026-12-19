@@ -107,7 +107,6 @@
       function ensureBoard(st) {
         if (fb) return;
         board = new global.ShogiBoard($('pzBoard'), {});
-        viewpoint = st.turn === 'w' ? 'w' : 'b';
         fb = new global.FreeBoard({
           board,
           viewpoint,
@@ -129,8 +128,8 @@
       function applyState(st) {
         state = st;
         if (!fb) ensureBoard(st);
-        const vp = st.turn === 'w' ? 'w' : 'b';
-        if (vp !== viewpoint) { viewpoint = vp; fb.setViewpoint(vp); }
+        // 视角固定在「解题者开局时的一方」，不随 turn 翻转：
+        // 最后一手（詰み）走完后 turn 会变成对手 → 之前会导致解题成功瞬间棋盘翻转 180°
         fb.setModel({ board: st.board, hands: st.hands || { b: [], w: [] } }, st.lastMove || null);
         fb.setLegalTargets(st.legalTargetsBySq || {});
         fb.setInteractive(!solved);
@@ -142,7 +141,7 @@
         $('pzGame').style.display = '';
         setMeta();
         applyState(initial);
-        setMsg(solved ? '今日已完成；可以重新走一遍看手顺。' : '轮到你走。');
+        setMsg(solved ? '今日已完成；点「重新开始」可重走手顺。' : '轮到你走。');
         const solBtn = $('pzShowSolution');
         if (solBtn) {
           solBtn.style.display = solved && solutionList ? '' : 'none';
@@ -169,6 +168,7 @@
           if (!d.puzzle) { showEmpty('题库尚未配置，请稍后再来。'); return; }
           puzzle = d.puzzle;
           initial = d.state;
+          viewpoint = initial && initial.turn === 'w' ? 'w' : 'b';
           moves = [];
           solved = !!d.solved;
           solutionList = d.solution || null;

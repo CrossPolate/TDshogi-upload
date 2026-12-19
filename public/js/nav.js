@@ -218,6 +218,11 @@
     if (lang) { lang.textContent = localeShort(); lang.title = tr('语言'); }
     const theme = document.getElementById('themeToggle');
     if (theme) theme.title = tr('切换主题');
+    const music = document.getElementById('musicToggle');
+    if (music) {
+      const on = global.Settings ? global.Settings.get('music') !== false : true;
+      music.title = on ? tr('关闭音乐') : tr('开启音乐');
+    }
     const settings = document.getElementById('settingsToggle');
     if (settings) settings.title = tr('设置');
     const menuToggle = document.getElementById('navToggle');
@@ -362,7 +367,7 @@
       const mb = document.getElementById('musicToggle');
       if (mb) {
         mb.textContent = on ? '🔊' : '🔇';
-        mb.title = on ? '关闭音乐' : '开启音乐';
+        mb.title = on ? tr('关闭音乐') : tr('开启音乐');
         mb.classList.toggle('music-off', !on);
       }
     }
@@ -429,32 +434,47 @@
       if (el) el.addEventListener('click', fn);
     };
 
-    // 手机端汉堡菜单：只绑一次（nav 元素在 SPA 内常驻，内部 innerHTML 重建不换 nav 本身）
+    // 手机端汉堡菜单：
+    // nav 元素在 SPA 内常驻，但功能开关加载完成 / 管理员入口出现时会 force 重建
+    // 内部 innerHTML —— #navToggle 是**新元素**。此前把 toggle 的监听也放进
+    // `!nav._menuBound` 分支，导致重建后新 toggle 没有任何监听（手机端菜单点不开），
+    // 且闭包里的旧 toggle 已从 DOM 移除（aria-expanded / 图标永不更新）。
+    // 现在：nav 级委托与全局监听只绑一次，#navToggle 每次渲染按新元素重新绑定，
+    // setMenu 始终查询当前 DOM 里的 toggle。
     const nav = document.querySelector('.nav');
-    const toggle = document.getElementById('navToggle');
-    if (nav && toggle && !nav._menuBound) {
-      nav._menuBound = true;
+    if (nav) {
       const setMenu = (open) => {
         nav.classList.toggle('menu-open', open);
-        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-        const icon = toggle.querySelector('.nav-toggle-icon');
-        if (icon) icon.textContent = open ? '✕' : '☰';
+        const curToggle = document.getElementById('navToggle');
+        if (curToggle) {
+          curToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+          const icon = curToggle.querySelector ? curToggle.querySelector('.nav-toggle-icon') : null;
+          if (icon) icon.textContent = open ? '✕' : '☰';
+        }
       };
-      toggle.addEventListener('click', (e) => {
-        e.stopPropagation();
-        setMenu(!nav.classList.contains('menu-open'));
-      });
-      // 点导航链接后自动收起；点外部 / Esc 也收起，避免下拉面板悬在半空。
-      // 用事件委托而不是逐个 link 绑定：功能开关加载后会补挂入口，新链接也必须生效。
-      nav.addEventListener('click', (e) => {
-        if (e.target && e.target.closest && e.target.closest('.nav-menu a')) setMenu(false);
-      });
-      document.addEventListener('click', (e) => {
-        if (!nav.contains(e.target)) setMenu(false);
-      });
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') setMenu(false);
-      });
+      const toggle = document.getElementById('navToggle');
+      if (toggle) {
+        toggle.addEventListener('click', (e) => {
+          e.stopPropagation();
+          setMenu(!nav.classList.contains('menu-open'));
+        });
+      }
+      if (!nav._menuBound) {
+        nav._menuBound = true;
+        // 点导航链接后自动收起；点外部 / Esc 也收起，避免下拉面板悬在半空。
+        // 用事件委托而不是逐个 link 绑定：功能开关加载后会补挂入口，新链接也必须生效。
+        nav.addEventListener('click', (e) => {
+          if (e.target && e.target.closest && e.target.closest('.nav-menu a')) setMenu(false);
+        });
+        document.addEventListener('click', (e) => {
+          if (!nav.contains(e.target)) setMenu(false);
+        });
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') setMenu(false);
+        });
+      }
+      // 重建后同步一次菜单开合状态（图标 / aria 与 nav.menu-open 保持一致）
+      setMenu(nav.classList.contains('menu-open'));
     }
     on('langToggle', () => toggleLocale());
     on('themeToggle', () => toggleTheme());
@@ -470,7 +490,8 @@
       const btn = document.getElementById('musicToggle');
       if (btn) {
         btn.textContent = next ? '🔊' : '🔇';
-        btn.title = next ? '关闭音乐' : '开启音乐';
+        const t = (m) => (global.I18N && global.I18N.t ? global.I18N.t(m) : m);
+        btn.title = next ? t('关闭音乐') : t('开启音乐');
         btn.classList.toggle('music-off', !next);
       }
       if (global.UI && global.UI.toast) global.UI.toast(next ? '音乐已开启' : '音乐已关闭');

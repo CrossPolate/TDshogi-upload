@@ -61,6 +61,7 @@
       const PAGE_SIZE = 20;
       let page = 1;
       let total = 0;
+      let loadSeq = 0; // 丢弃过期响应：快速切筛选/翻页时避免旧结果覆盖新结果
 
       const qEl = $('q');
       const tagEl = $('tagSel');
@@ -83,17 +84,19 @@
       }
 
       async function load() {
+        const seq = ++loadSeq;
         const q = (qEl.value || '').trim();
         const tag = tagEl.value || '';
         try {
           const data = await global.ApiUtils.get(
             `/api/gallery?q=${encodeURIComponent(q)}&tag=${encodeURIComponent(tag)}&opening=${encodeURIComponent(opening)}&page=${page}&limit=${PAGE_SIZE}`
           );
+          if (seq !== loadSeq) return; // 已有更新的请求，丢弃本次旧结果
           total = data.total || 0;
           renderList(data.records || []);
           renderPager();
         } catch (e) {
-          toast('加载失败');
+          if (seq === loadSeq) toast('加载失败');
         }
       }
 
@@ -104,7 +107,7 @@
         if (!records.length) {
           // ⚠️ 2026-10-02 体验修复：空结果给引导（此前只有干巴巴一句「暂无公开棋谱」，
           // 分不清是「本来没有」还是「被筛选条件滤空了」）
-          const hasFilter = !!(qEl.value || '').trim() || !!tagEl.value;
+          const hasFilter = !!(qEl.value || '').trim() || !!tagEl.value || !!opening;
           el.innerHTML = hasFilter
             ? '<div style="color:var(--text-dim);font-size:13px;">没有符合条件的棋谱。可<a href="gallery.html" data-act="gallery-clear">清除筛选</a>后重试，或换更短的关键词。</div>'
             : '<div style="color:var(--text-dim);font-size:13px;">暂无公开棋谱。对局结束后在复盘页把棋谱设为「公开」，就会出现在这里。</div>';

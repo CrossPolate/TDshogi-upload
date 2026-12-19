@@ -44,6 +44,7 @@
    * 轻提示：写入 `#toast` 并显示 2.5 秒。
    * 找不到 `#toast` 时静默返回（原各份实现会直接抛错——提示失败不该拖垮整页逻辑）。
    */
+  let toastTimer = null;
   function toast(msg) {
     const el = document.getElementById('toast');
     if (!el) return;
@@ -52,7 +53,9 @@
     // ⚠️ 带变量的句子（如「已批准 3 人」）查不到整句，需要在调用点用 `t('已批准 {n} 人', {n})`。
     el.textContent = window.I18N ? window.I18N.t(msg) : msg;
     el.classList.add('show');
-    setTimeout(() => el.classList.remove('show'), 2500);
+    // 连续提示时重置计时器，否则上一条的定时器会提前把新提示隐藏
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2500);
   }
 
   /**
@@ -362,7 +365,8 @@
    * 兜底：拿不到头像时用名字首字（与旧的 `.profile-avatar` 行为一致）。
    */
   function isAvatarImage(avatar) {
-    return typeof avatar === 'string' && avatar.charAt(0) === '/' && avatar.length > 1;
+    // 只认站内绝对路径；排除 `//host/...` 协议相对 URL（会被当成外站资源加载）
+    return typeof avatar === 'string' && avatar.charAt(0) === '/' && avatar.charAt(1) !== '/' && avatar.length > 1;
   }
 
   function avatarGlyph(avatar, name) {

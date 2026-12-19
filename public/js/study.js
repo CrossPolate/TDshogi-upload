@@ -108,7 +108,10 @@
       }
 
       async function loadStudies() {
-        if (!isAccount) $('studyCreateRow').style.display = 'none';
+        if (!isAccount) {
+          $('studyCreateRow').style.display = 'none';
+          if ($('studyGuest')) $('studyGuest').style.display = '';
+        }
         try {
           const d = await apiGet('/api/studies');
           if (!alive) return;

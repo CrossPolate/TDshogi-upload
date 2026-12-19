@@ -73,6 +73,7 @@
         const p1 = (($('resetPassword') && $('resetPassword').value) || '');
         const p2 = (($('resetPassword2') && $('resetPassword2').value) || '');
         if (!p1 || p1 !== p2) return msg('两次密码不一致', true);
+        if (p1.length < 8) return msg('新密码至少 8 位', true);
         msg('正在重置…');
         try {
           const r = await fetch('/api/account/password/reset', {
@@ -81,9 +82,23 @@
           });
           const d = await r.json().catch(() => ({}));
           if (!r.ok) return msg(d.error || '重置失败', true);
+          // 服务端已停用该账号旧会话并踢掉 WS；本机也要清掉失效令牌，
+          // 否则个人页会继续显示“已登录”直到下一次请求失败
+          try {
+            localStorage.removeItem('tdshogi_session_token');
+            if (global.NAV) {
+              const g = global.NAV.getGuest();
+              if (g && typeof g.id === 'string' && g.id.includes('.')) {
+                const ng = { id: global.NAV.genId(), name: '' };
+                global.NAV.saveGuest(ng);
+                if (global.API && global.API.reconnectAs) global.API.reconnectAs(ng.id);
+              }
+            }
+          } catch (_) {}
           toast('密码已重置，请重新登录');
           msg('密码已重置。旧会话已失效，请用新密码登录。');
-          setTimeout(() => global.Router.navigate('profile.html'), 800);
+          const t = setTimeout(() => global.Router.navigate('profile.html'), 800);
+          teardown.push(() => clearTimeout(t));
         } catch (_) { msg('重置失败，请稍后重试', true); }
       });
     },

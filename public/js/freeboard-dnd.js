@@ -106,6 +106,11 @@
   // ---------- 点击流 ----------
   function _handleClick(e) {
     if (!this.model) return;
+    // 拖拽落子后浏览器可能补发一次 click（触摸端常见），短暂抑制避免刚落完又改选中
+    if (this._suppressClickUntil) {
+      if (Date.now() < this._suppressClickUntil) { this._suppressClickUntil = 0; return; }
+      this._suppressClickUntil = 0;
+    }
     // review 模式：只读浏览，不依赖 interactive——只把点击的格子回执给页面；
     // 复盘页刻意不接，避免点击棋盘误触跳手
     if (this.mode === 'review') {
@@ -286,12 +291,35 @@
     drag.pointerId = e.pointerId;
     drag.pointerType = e.pointerType || 'mouse';
     this._drag = drag;
-    this._docMove = (ev) => this._handleDocMove(ev);
-    this._docUp = (ev) => this._handleDocUp(ev);
-    document.addEventListener('pointermove', this._docMove);
-    document.addEventListener('pointerup', this._docUp);
+    this._bindDocDrag();
     // 触屏不 preventDefault：保留页面滚动能力，改由 CSS touch-action 控制棋盘区域
     if (drag.pointerType !== 'touch') e.preventDefault();
+  }
+
+  /** 绑定拖拽期间的文档级监听（含 pointercancel：触摸被系统手势打断时必须清理，
+   *  否则 this._drag 永远残留 → _handleClick 全部短路，棋盘怎么点都没反应） */
+  function _bindDocDrag() {
+    this._docMove = (ev) => this._handleDocMove(ev);
+    this._docUp = (ev) => this._handleDocUp(ev);
+    this._docCancel = (ev) => this._handleDocCancel(ev);
+    document.addEventListener('pointermove', this._docMove);
+    document.addEventListener('pointerup', this._docUp);
+    document.addEventListener('pointercancel', this._docCancel);
+  }
+
+  function _unbindDocDrag() {
+    document.removeEventListener('pointermove', this._docMove);
+    document.removeEventListener('pointerup', this._docUp);
+    document.removeEventListener('pointercancel', this._docCancel);
+  }
+
+  function _handleDocCancel(e) {
+    const drag = this._drag;
+    if (!drag || (e && e.pointerId !== drag.pointerId)) return;
+    this._unbindDocDrag();
+    this._drag = null;
+    if (drag.ghost) drag.ghost.remove();
+    document.querySelectorAll('.cell.drag-over').forEach((c) => c.classList.remove('drag-over'));
   }
 
   function _ensureGhost() {
@@ -348,22 +376,19 @@
       pointerType: e.pointerType || 'mouse',
       ghostSrc: wrap.innerHTML,
     };
-    this._docMove = (ev) => this._handleDocMove(ev);
-    this._docUp = (ev) => this._handleDocUp(ev);
-    document.addEventListener('pointermove', this._docMove);
-    document.addEventListener('pointerup', this._docUp);
+    this._bindDocDrag();
     if (!touch) e.preventDefault();
   }
 
   function _handleDocUp(e) {
     const drag = this._drag;
     if (!drag || e.pointerId !== drag.pointerId) return;
-    document.removeEventListener('pointermove', this._docMove);
-    document.removeEventListener('pointerup', this._docUp);
+    this._unbindDocDrag();
     this._drag = null;
     if (drag.ghost) drag.ghost.remove();
     document.querySelectorAll('.cell.drag-over').forEach((c) => c.classList.remove('drag-over'));
     if (!drag.moved) return; // 未拖动 → 交给 click 流程
+    this._suppressClickUntil = Date.now() + 80; // 抑制拖拽后补发的 click
     const el = document.elementFromPoint(e.clientX, e.clientY);
     const cell = el && el.closest('.cell');
     const toSq = cell && cell.dataset.sq;
@@ -396,8 +421,9 @@
       _canPickHand, _dragEnabled, bindHands, clearSelection,
       _selectFrom, _tryTarget, _pickHand, _handleClick, _handleDblClick,
       _activateSq, _handleKeydown,
+      _bindDocDrag, _unbindDocDrag,
       _handlePointerDown, _ensureGhost, _handleDocMove, _handleHandPointerDown,
-      _handleDocUp, _removeGhost,
+      _handleDocUp, _handleDocCancel, _removeGhost,
     };
   }
 

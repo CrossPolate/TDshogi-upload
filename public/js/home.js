@@ -198,10 +198,15 @@
           el.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">暂无对局记录</div>';
           return;
         }
+        // guest 是 mount 时读到的快照；hello 改名后 localStorage/对象已更新，
+        // 这里按当前身份取名字，避免显示旧名或「我 ()」
+        const g = (global.NAV && global.NAV.getGuest) ? global.NAV.getGuest() : guest;
+        const myName = (g && g.name) || '';
+        const selfLabel = myName ? `我 (${myName})` : '我';
         el.innerHTML = list.map((r, i) => `
       <div class="rank-row ${r.id === myId ? 'self' : ''}">
         <span class="rank-no ${i < 3 ? `top${i + 1}` : ''}">${i + 1}</span>
-        <span class="rank-name" data-player-id="${esc(r.id)}">${esc(r.id === myId ? '我 (' + (guest.name) + ')' : r.name || r.id)}</span>
+        <span class="rank-name" data-player-id="${esc(r.id)}">${esc(r.id === myId ? selfLabel : (r.name || r.id))}</span>
         <span class="rank-rating">${r.rating}</span>
       </div>
     `).join('');
@@ -209,7 +214,7 @@
           el.insertAdjacentHTML('beforeend', `
         <div class="rank-row self">
           <span class="rank-no">${lb.self.rank}</span>
-          <span class="rank-name">我 (${esc(guest.name)})</span>
+          <span class="rank-name">${esc(selfLabel)}</span>
           <span class="rank-rating">${lb.self.rating}</span>
         </div>
       `);

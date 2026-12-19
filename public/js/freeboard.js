@@ -265,6 +265,8 @@
       // 这里用 _attached 兜底，保证四种监听（click/dblclick/pointerdown/keydown）只绑一次。
       if (this._attached) return;
       this._attached = true;
+      // 防止旧实例的拖拽中途被卸载后残留 pointermove/up/cancel 监听
+      if (this._drag && this._handleDocCancel) this._handleDocCancel();
       const el = this.board.boardEl;
       // §6.3：棋盘是**可聚焦的 grid 部件**——Tab 能进来，方向键移格、Enter 走子、Esc 取消。
       el.setAttribute('tabindex', '0');
@@ -281,8 +283,9 @@
       this.board.boardEl.removeEventListener('dblclick', this._onDbl);
       this.board.boardEl.removeEventListener('pointerdown', this._onPointerDown);
       this.board.boardEl.removeEventListener('keydown', this._onKey);
-      document.removeEventListener('pointermove', this._onDocMove);
-      document.removeEventListener('pointerup', this._onDocUp);
+      this._removeGhost();
+      if (this._unbindDocDrag) this._unbindDocDrag();
+      this._drag = null;
     }
 
 
@@ -306,8 +309,14 @@
       const [tr, tc] = sqToRC(toSq);
       const piece = this.model.board[fr][fc];
       if (!piece) return;
-      this._pushHistory();
       const target = this.model.board[tr][tc];
+      // 自由摆棋时点到同色棋子 = 改选该子，而不是把己方棋子吃进驹台
+      if (target && target.piece && target.color === piece.color) {
+        this.selectedSq = toSq;
+        this.render();
+        return;
+      }
+      this._pushHistory();
       if (target && target.piece) {
         // 被吃子还原为原始棋种（成駒 → 未成），统一走 rawOf（单一来源，防 J3 复发）
         this._addToHand(piece.color, rawOf(target.piece));
@@ -354,6 +363,7 @@
       this.model = JSON.parse(this.history[this.history.length - 1]);
       this.selectedSq = null;
       this.selectedHand = null;
+      this.lastMove = null; // 旧落点高亮属于被撤销的那一手
       this._afterOp();
       return true;
     }

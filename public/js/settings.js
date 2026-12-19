@@ -191,8 +191,9 @@
       }
       const btn = document.getElementById('musicToggle');
       if (btn) {
+        const tr = (m) => (global.I18N && global.I18N.t ? global.I18N.t(m) : m);
         btn.textContent = s.music ? '🔊' : '🔇';
-        btn.title = s.music ? '关闭音乐' : '开启音乐';
+        btn.title = s.music ? tr('关闭音乐') : tr('开启音乐');
         btn.classList.toggle('music-off', !s.music);
       }
     }

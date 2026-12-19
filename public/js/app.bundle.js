@@ -275,8 +275,9 @@
       }
       const btn = document.getElementById('musicToggle');
       if (btn) {
+        const tr = (m) => (global.I18N && global.I18N.t ? global.I18N.t(m) : m);
         btn.textContent = s.music ? '🔊' : '🔇';
-        btn.title = s.music ? '关闭音乐' : '开启音乐';
+        btn.title = s.music ? tr('关闭音乐') : tr('开启音乐');
         btn.classList.toggle('music-off', !s.music);
       }
     }
@@ -1878,6 +1879,7 @@
    * 轻提示：写入 `#toast` 并显示 2.5 秒。
    * 找不到 `#toast` 时静默返回（原各份实现会直接抛错——提示失败不该拖垮整页逻辑）。
    */
+  let toastTimer = null;
   function toast(msg) {
     const el = document.getElementById('toast');
     if (!el) return;
@@ -1886,7 +1888,9 @@
     // ⚠️ 带变量的句子（如「已批准 3 人」）查不到整句，需要在调用点用 `t('已批准 {n} 人', {n})`。
     el.textContent = window.I18N ? window.I18N.t(msg) : msg;
     el.classList.add('show');
-    setTimeout(() => el.classList.remove('show'), 2500);
+    // 连续提示时重置计时器，否则上一条的定时器会提前把新提示隐藏
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2500);
   }
 
   /**
@@ -2196,7 +2200,8 @@
    * 兜底：拿不到头像时用名字首字（与旧的 `.profile-avatar` 行为一致）。
    */
   function isAvatarImage(avatar) {
-    return typeof avatar === 'string' && avatar.charAt(0) === '/' && avatar.length > 1;
+    // 只认站内绝对路径；排除 `//host/...` 协议相对 URL（会被当成外站资源加载）
+    return typeof avatar === 'string' && avatar.charAt(0) === '/' && avatar.charAt(1) !== '/' && avatar.length > 1;
   }
 
   function avatarGlyph(avatar, name) {
@@ -4458,6 +4463,11 @@
     if (lang) { lang.textContent = localeShort(); lang.title = tr('语言'); }
     const theme = document.getElementById('themeToggle');
     if (theme) theme.title = tr('切换主题');
+    const music = document.getElementById('musicToggle');
+    if (music) {
+      const on = global.Settings ? global.Settings.get('music') !== false : true;
+      music.title = on ? tr('关闭音乐') : tr('开启音乐');
+    }
     const settings = document.getElementById('settingsToggle');
     if (settings) settings.title = tr('设置');
     const menuToggle = document.getElementById('navToggle');
@@ -4602,7 +4612,7 @@
       const mb = document.getElementById('musicToggle');
       if (mb) {
         mb.textContent = on ? '🔊' : '🔇';
-        mb.title = on ? '关闭音乐' : '开启音乐';
+        mb.title = on ? tr('关闭音乐') : tr('开启音乐');
         mb.classList.toggle('music-off', !on);
       }
     }
@@ -4669,32 +4679,47 @@
       if (el) el.addEventListener('click', fn);
     };
 
-    // 手机端汉堡菜单：只绑一次（nav 元素在 SPA 内常驻，内部 innerHTML 重建不换 nav 本身）
+    // 手机端汉堡菜单：
+    // nav 元素在 SPA 内常驻，但功能开关加载完成 / 管理员入口出现时会 force 重建
+    // 内部 innerHTML —— #navToggle 是**新元素**。此前把 toggle 的监听也放进
+    // `!nav._menuBound` 分支，导致重建后新 toggle 没有任何监听（手机端菜单点不开），
+    // 且闭包里的旧 toggle 已从 DOM 移除（aria-expanded / 图标永不更新）。
+    // 现在：nav 级委托与全局监听只绑一次，#navToggle 每次渲染按新元素重新绑定，
+    // setMenu 始终查询当前 DOM 里的 toggle。
     const nav = document.querySelector('.nav');
-    const toggle = document.getElementById('navToggle');
-    if (nav && toggle && !nav._menuBound) {
-      nav._menuBound = true;
+    if (nav) {
       const setMenu = (open) => {
         nav.classList.toggle('menu-open', open);
-        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-        const icon = toggle.querySelector('.nav-toggle-icon');
-        if (icon) icon.textContent = open ? '✕' : '☰';
+        const curToggle = document.getElementById('navToggle');
+        if (curToggle) {
+          curToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+          const icon = curToggle.querySelector ? curToggle.querySelector('.nav-toggle-icon') : null;
+          if (icon) icon.textContent = open ? '✕' : '☰';
+        }
       };
-      toggle.addEventListener('click', (e) => {
-        e.stopPropagation();
-        setMenu(!nav.classList.contains('menu-open'));
-      });
-      // 点导航链接后自动收起；点外部 / Esc 也收起，避免下拉面板悬在半空。
-      // 用事件委托而不是逐个 link 绑定：功能开关加载后会补挂入口，新链接也必须生效。
-      nav.addEventListener('click', (e) => {
-        if (e.target && e.target.closest && e.target.closest('.nav-menu a')) setMenu(false);
-      });
-      document.addEventListener('click', (e) => {
-        if (!nav.contains(e.target)) setMenu(false);
-      });
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') setMenu(false);
-      });
+      const toggle = document.getElementById('navToggle');
+      if (toggle) {
+        toggle.addEventListener('click', (e) => {
+          e.stopPropagation();
+          setMenu(!nav.classList.contains('menu-open'));
+        });
+      }
+      if (!nav._menuBound) {
+        nav._menuBound = true;
+        // 点导航链接后自动收起；点外部 / Esc 也收起，避免下拉面板悬在半空。
+        // 用事件委托而不是逐个 link 绑定：功能开关加载后会补挂入口，新链接也必须生效。
+        nav.addEventListener('click', (e) => {
+          if (e.target && e.target.closest && e.target.closest('.nav-menu a')) setMenu(false);
+        });
+        document.addEventListener('click', (e) => {
+          if (!nav.contains(e.target)) setMenu(false);
+        });
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') setMenu(false);
+        });
+      }
+      // 重建后同步一次菜单开合状态（图标 / aria 与 nav.menu-open 保持一致）
+      setMenu(nav.classList.contains('menu-open'));
     }
     on('langToggle', () => toggleLocale());
     on('themeToggle', () => toggleTheme());
@@ -4710,7 +4735,8 @@
       const btn = document.getElementById('musicToggle');
       if (btn) {
         btn.textContent = next ? '🔊' : '🔇';
-        btn.title = next ? '关闭音乐' : '开启音乐';
+        const t = (m) => (global.I18N && global.I18N.t ? global.I18N.t(m) : m);
+        btn.title = next ? t('关闭音乐') : t('开启音乐');
         btn.classList.toggle('music-off', !next);
       }
       if (global.UI && global.UI.toast) global.UI.toast(next ? '音乐已开启' : '音乐已关闭');
@@ -4806,6 +4832,8 @@
           // 手合割（駒落ち让子）：缓存下来供页面随时取用 —— `hello` 可能在本页注册
           // `on('hello')` 之前就已到达，只靠监听器会拿到空列表（下拉框是空的）
           if (msg.data.handicaps) this.handicaps = msg.data.handicaps;
+          // 举报类别同理：SPA 首屏 hello 早于各页面 mount，只靠 on('hello') 会拿到空下拉框
+          if (msg.data.reportCategories) this.reportCategories = msg.data.reportCategories;
           // 头像与可选白名单（2026-09-20）：白名单由服务端下发，前端不另抄一份。
           // ⚠️ 2026-10-21：`avatar` 可能是 null（卸下头像/默认无头像），也要同步清理本地缓存。
           if ('avatar' in msg.data && global.NAV && global.NAV.updateAvatar) {
@@ -4989,7 +5017,8 @@
   let currentId = null;
   // ⚠️ 2026-10-02 体验修复（可用动作）：内联举报面板的状态。
   let pinned = false;          // 举报面板打开时"钉住"卡片——鼠标移开也不隐藏
-  let categories = [];         // 举报类别（优先用服务端 `hello.reportCategories` 下发的，与对局页同源）
+  // 举报类别：优先取 API 已缓存的 hello 数据（SPA 下 hello 早已到达），后续 hello 再覆盖
+  let categories = (window.API && window.API.reportCategories) || [];
   let reportPending = false;   // 是否有一条举报在等回执（用于把 `error` 归因到举报）
 
   // 公共工具（PLAN §M5）：实现统一在 util.js，此处只转发
@@ -6150,7 +6179,9 @@
       // 上一步高亮可在设置里关闭（PLAN §S1 highlightLastMove，默认开启）
       const showLast = !window.Settings || window.Settings.get('highlightLastMove') !== false;
       if (extra.lastMove && showLast) {
-        const lastTo = extra.lastMove.length >= 4 ? extra.lastMove.slice(2) : extra.lastMove;
+        // 完整 USI 形如 7g7f / P*5e / 8h2b+（升变带尾部 '+'）→ 落点恒为 [2,4)
+        const lm = String(extra.lastMove);
+        const lastTo = lm.length >= 4 ? lm.slice(2, 4) : lm;
         this.highlightSq(lastTo, 'last');
       }
       // 王手红格
@@ -6206,6 +6237,9 @@
       const wrap = document.createElement('div');
       wrap.className = 'hand-piece';
       wrap.dataset.piece = h.piece;
+      wrap.setAttribute('role', 'button');
+      wrap.setAttribute('tabindex', '0');
+      wrap.setAttribute('aria-label', `${color === 'b' ? '先手' : '后手'}持驹 ${h.piece}${h.count > 1 ? ' ×' + h.count : ''}`);
       const key = NAME_TO_KEY[h.piece] || 'FU';
       wrap.innerHTML = window.pieceHTML({
         kind: key, color, promoted: false, size: 44, atlas: getAtlas(), viewpoint,
@@ -6218,6 +6252,13 @@
       }
       if (onPick) {
         wrap.onclick = () => onPick(h.piece);
+        // 键盘可达：Tab 聚焦持驹后 Enter/Space 等价于点选（与棋盘键盘走子同一套落子逻辑）
+        wrap.onkeydown = (e) => {
+          if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+            e.preventDefault();
+            onPick(h.piece);
+          }
+        };
       }
       container.appendChild(wrap);
     });
@@ -6341,6 +6382,11 @@
   // ---------- 点击流 ----------
   function _handleClick(e) {
     if (!this.model) return;
+    // 拖拽落子后浏览器可能补发一次 click（触摸端常见），短暂抑制避免刚落完又改选中
+    if (this._suppressClickUntil) {
+      if (Date.now() < this._suppressClickUntil) { this._suppressClickUntil = 0; return; }
+      this._suppressClickUntil = 0;
+    }
     // review 模式：只读浏览，不依赖 interactive——只把点击的格子回执给页面；
     // 复盘页刻意不接，避免点击棋盘误触跳手
     if (this.mode === 'review') {
@@ -6521,12 +6567,35 @@
     drag.pointerId = e.pointerId;
     drag.pointerType = e.pointerType || 'mouse';
     this._drag = drag;
-    this._docMove = (ev) => this._handleDocMove(ev);
-    this._docUp = (ev) => this._handleDocUp(ev);
-    document.addEventListener('pointermove', this._docMove);
-    document.addEventListener('pointerup', this._docUp);
+    this._bindDocDrag();
     // 触屏不 preventDefault：保留页面滚动能力，改由 CSS touch-action 控制棋盘区域
     if (drag.pointerType !== 'touch') e.preventDefault();
+  }
+
+  /** 绑定拖拽期间的文档级监听（含 pointercancel：触摸被系统手势打断时必须清理，
+   *  否则 this._drag 永远残留 → _handleClick 全部短路，棋盘怎么点都没反应） */
+  function _bindDocDrag() {
+    this._docMove = (ev) => this._handleDocMove(ev);
+    this._docUp = (ev) => this._handleDocUp(ev);
+    this._docCancel = (ev) => this._handleDocCancel(ev);
+    document.addEventListener('pointermove', this._docMove);
+    document.addEventListener('pointerup', this._docUp);
+    document.addEventListener('pointercancel', this._docCancel);
+  }
+
+  function _unbindDocDrag() {
+    document.removeEventListener('pointermove', this._docMove);
+    document.removeEventListener('pointerup', this._docUp);
+    document.removeEventListener('pointercancel', this._docCancel);
+  }
+
+  function _handleDocCancel(e) {
+    const drag = this._drag;
+    if (!drag || (e && e.pointerId !== drag.pointerId)) return;
+    this._unbindDocDrag();
+    this._drag = null;
+    if (drag.ghost) drag.ghost.remove();
+    document.querySelectorAll('.cell.drag-over').forEach((c) => c.classList.remove('drag-over'));
   }
 
   function _ensureGhost() {
@@ -6583,22 +6652,19 @@
       pointerType: e.pointerType || 'mouse',
       ghostSrc: wrap.innerHTML,
     };
-    this._docMove = (ev) => this._handleDocMove(ev);
-    this._docUp = (ev) => this._handleDocUp(ev);
-    document.addEventListener('pointermove', this._docMove);
-    document.addEventListener('pointerup', this._docUp);
+    this._bindDocDrag();
     if (!touch) e.preventDefault();
   }
 
   function _handleDocUp(e) {
     const drag = this._drag;
     if (!drag || e.pointerId !== drag.pointerId) return;
-    document.removeEventListener('pointermove', this._docMove);
-    document.removeEventListener('pointerup', this._docUp);
+    this._unbindDocDrag();
     this._drag = null;
     if (drag.ghost) drag.ghost.remove();
     document.querySelectorAll('.cell.drag-over').forEach((c) => c.classList.remove('drag-over'));
     if (!drag.moved) return; // 未拖动 → 交给 click 流程
+    this._suppressClickUntil = Date.now() + 80; // 抑制拖拽后补发的 click
     const el = document.elementFromPoint(e.clientX, e.clientY);
     const cell = el && el.closest('.cell');
     const toSq = cell && cell.dataset.sq;
@@ -6631,8 +6697,9 @@
       _canPickHand, _dragEnabled, bindHands, clearSelection,
       _selectFrom, _tryTarget, _pickHand, _handleClick, _handleDblClick,
       _activateSq, _handleKeydown,
+      _bindDocDrag, _unbindDocDrag,
       _handlePointerDown, _ensureGhost, _handleDocMove, _handleHandPointerDown,
-      _handleDocUp, _removeGhost,
+      _handleDocUp, _handleDocCancel, _removeGhost,
     };
   }
 
@@ -6907,6 +6974,8 @@
       // 这里用 _attached 兜底，保证四种监听（click/dblclick/pointerdown/keydown）只绑一次。
       if (this._attached) return;
       this._attached = true;
+      // 防止旧实例的拖拽中途被卸载后残留 pointermove/up/cancel 监听
+      if (this._drag && this._handleDocCancel) this._handleDocCancel();
       const el = this.board.boardEl;
       // §6.3：棋盘是**可聚焦的 grid 部件**——Tab 能进来，方向键移格、Enter 走子、Esc 取消。
       el.setAttribute('tabindex', '0');
@@ -6923,8 +6992,9 @@
       this.board.boardEl.removeEventListener('dblclick', this._onDbl);
       this.board.boardEl.removeEventListener('pointerdown', this._onPointerDown);
       this.board.boardEl.removeEventListener('keydown', this._onKey);
-      document.removeEventListener('pointermove', this._onDocMove);
-      document.removeEventListener('pointerup', this._onDocUp);
+      this._removeGhost();
+      if (this._unbindDocDrag) this._unbindDocDrag();
+      this._drag = null;
     }
 
 
@@ -6948,8 +7018,14 @@
       const [tr, tc] = sqToRC(toSq);
       const piece = this.model.board[fr][fc];
       if (!piece) return;
-      this._pushHistory();
       const target = this.model.board[tr][tc];
+      // 自由摆棋时点到同色棋子 = 改选该子，而不是把己方棋子吃进驹台
+      if (target && target.piece && target.color === piece.color) {
+        this.selectedSq = toSq;
+        this.render();
+        return;
+      }
+      this._pushHistory();
       if (target && target.piece) {
         // 被吃子还原为原始棋种（成駒 → 未成），统一走 rawOf（单一来源，防 J3 复发）
         this._addToHand(piece.color, rawOf(target.piece));
@@ -6996,6 +7072,7 @@
       this.model = JSON.parse(this.history[this.history.length - 1]);
       this.selectedSq = null;
       this.selectedHand = null;
+      this.lastMove = null; // 旧落点高亮属于被撤销的那一手
       this._afterOp();
       return true;
     }
@@ -7970,10 +8047,15 @@
           el.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">暂无对局记录</div>';
           return;
         }
+        // guest 是 mount 时读到的快照；hello 改名后 localStorage/对象已更新，
+        // 这里按当前身份取名字，避免显示旧名或「我 ()」
+        const g = (global.NAV && global.NAV.getGuest) ? global.NAV.getGuest() : guest;
+        const myName = (g && g.name) || '';
+        const selfLabel = myName ? `我 (${myName})` : '我';
         el.innerHTML = list.map((r, i) => `
       <div class="rank-row ${r.id === myId ? 'self' : ''}">
         <span class="rank-no ${i < 3 ? `top${i + 1}` : ''}">${i + 1}</span>
-        <span class="rank-name" data-player-id="${esc(r.id)}">${esc(r.id === myId ? '我 (' + (guest.name) + ')' : r.name || r.id)}</span>
+        <span class="rank-name" data-player-id="${esc(r.id)}">${esc(r.id === myId ? selfLabel : (r.name || r.id))}</span>
         <span class="rank-rating">${r.rating}</span>
       </div>
     `).join('');
@@ -7981,7 +8063,7 @@
           el.insertAdjacentHTML('beforeend', `
         <div class="rank-row self">
           <span class="rank-no">${lb.self.rank}</span>
-          <span class="rank-name">我 (${esc(guest.name)})</span>
+          <span class="rank-name">${esc(selfLabel)}</span>
           <span class="rank-rating">${lb.self.rating}</span>
         </div>
       `);
@@ -8263,6 +8345,7 @@
       // 私人房间（PLAN §T2）：休闲模式（不计 ELO，经验照常加）+ 可选密码；
       // 勾选后才显示密码框，密码留空 = 不设门禁（只是休闲局）
       let lastCreatedPrivate = false;
+      let lastCreatedHasPassword = false;
       on($('roomPrivate'), 'change', (e) => {
         $('roomPasswordWrap').style.display = e.target.checked ? 'block' : 'none';
       });
@@ -8274,6 +8357,7 @@
           return toast('房间密码需 4-8 位');
         }
         lastCreatedPrivate = isPrivate;
+        lastCreatedHasPassword = !!(isPrivate && password);
         api.send({
           type: 'create_room',
           data: {
@@ -8332,7 +8416,7 @@
         $('roomCode').textContent = data.code;
         $('roomCreated').style.display = 'block';
         toast(lastCreatedPrivate
-          ? '私人房间已创建，把房间码与密码发给好友'
+          ? (lastCreatedHasPassword ? '私人房间已创建，把房间码与密码发给好友' : '私人房间已创建，把房间码发给好友')
           : '房间已创建，等待对手加入');
       }));
       this._teardown.push(api.on('matching', (d) => {
@@ -8648,6 +8732,7 @@
       const PAGE_SIZE = 20;
       let page = 1;
       let total = 0;
+      let loadSeq = 0; // 丢弃过期响应：快速切筛选/翻页时避免旧结果覆盖新结果
 
       const qEl = $('q');
       const tagEl = $('tagSel');
@@ -8670,17 +8755,19 @@
       }
 
       async function load() {
+        const seq = ++loadSeq;
         const q = (qEl.value || '').trim();
         const tag = tagEl.value || '';
         try {
           const data = await global.ApiUtils.get(
             `/api/gallery?q=${encodeURIComponent(q)}&tag=${encodeURIComponent(tag)}&opening=${encodeURIComponent(opening)}&page=${page}&limit=${PAGE_SIZE}`
           );
+          if (seq !== loadSeq) return; // 已有更新的请求，丢弃本次旧结果
           total = data.total || 0;
           renderList(data.records || []);
           renderPager();
         } catch (e) {
-          toast('加载失败');
+          if (seq === loadSeq) toast('加载失败');
         }
       }
 
@@ -8691,7 +8778,7 @@
         if (!records.length) {
           // ⚠️ 2026-10-02 体验修复：空结果给引导（此前只有干巴巴一句「暂无公开棋谱」，
           // 分不清是「本来没有」还是「被筛选条件滤空了」）
-          const hasFilter = !!(qEl.value || '').trim() || !!tagEl.value;
+          const hasFilter = !!(qEl.value || '').trim() || !!tagEl.value || !!opening;
           el.innerHTML = hasFilter
             ? '<div style="color:var(--text-dim);font-size:13px;">没有符合条件的棋谱。可<a href="gallery.html" data-act="gallery-clear">清除筛选</a>后重试，或换更短的关键词。</div>'
             : '<div style="color:var(--text-dim);font-size:13px;">暂无公开棋谱。对局结束后在复盘页把棋谱设为「公开」，就会出现在这里。</div>';
@@ -11396,7 +11483,9 @@
       function renderAccountUI() {
         const logged = isLoggedIn(guest.id);
         $('accountNotLogged').style.display = logged ? 'none' : 'block';
-        $('accountLogged').style.display = logged ? 'flex' : 'none';
+        // #accountLogged 内有「头像行 / 邮箱行 / 密码行」三块纵向排列，必须用 block；
+        // 用 flex 会把三块横排挤成一行（登录后账号卡整体错位）
+        $('accountLogged').style.display = logged ? 'block' : 'none';
         // 「我的资料」默认收起，由「✏️ 修改资料」入口展开（2026-10-10：节约个人页空间）
         $('myProfileCard').style.display = 'none';
         // 改名区分流（2026-10-10）：游客=免费改名（WS rename）；账号=改昵称（花积分，见 accounts.setNickname）
@@ -11835,11 +11924,13 @@
             + `当前 ELO <b style="color:var(--gold-light);font-size:20px;">${r}</b> · 再完成几局后显示走势</div>`;
           return;
         }
-        const min = Math.min(...history.map((h) => h.rating));
-        const max = Math.max(...history.map((h) => h.rating));
+        // 只画最近 30 局：min/max 也须按这 30 局重算，否则早期极端值会把近期波动压扁
+        const recent = history.slice(-30);
+        const min = Math.min(...recent.map((h) => h.rating));
+        const max = Math.max(...recent.map((h) => h.rating));
         const range = max - min || 1;
         const maxBar = 100;
-        el.innerHTML = history.slice(-30).map((h) => {
+        el.innerHTML = recent.map((h) => {
           const hgt = 20 + ((h.rating - min) / range) * (maxBar - 20);
           const color = h.rating >= 1500 ? 'var(--gold)' : 'var(--text-dim)';
           return `<div style="flex:1;height:${hgt}%;background:${color};border-radius:3px 3px 0 0;min-width:4px;" title="${h.rating}"></div>`;
@@ -11924,7 +12015,7 @@
           const cls = iWon ? 'result-win' : 'result-lose';
           return `
         <div class="record-item"${r.id ? ` data-href="review.html?id=${encodeURIComponent(r.id)}"` : ''}>
-          <div style="font-size:13px;">${esc(names[0])} vs ${esc(names[1])} <span style="color:var(--text-dim);font-size:11px;">（我执${mineIsB ? '先' : '后'}手）</span></div>
+          <div style="font-size:13px;">${esc(names[0])} vs ${esc(names[1])} <span style="color:var(--text-dim);font-size:11px;">（${isSelf ? '我执' : '执'}${mineIsB ? '先' : '后'}手）</span></div>
           <div class="r-result ${cls}">${iWon ? '胜' : (r.result === '-' ? '和' : '负')} · ${esc(result)}</div>
           <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">${(r.moves || []).length} 手 · ${I18N.fmt(r.createdAt)}</div>
         </div>
@@ -12059,7 +12150,7 @@
             const eqId = snap.equipped ? snap.equipped[slot] : null;
             const it = eqId ? catById(eqId) : null;
             const name = it ? esc(it.name) : '未装备';
-            return `<div class="shop-slot${it ? '' : ' empty'}" data-unequip="${slot}" title="${it ? '点击卸下' + esc(it.name) : SLOT_LABELS[slot]}">`
+            return `<div class="shop-slot${it ? '' : ' empty'}"${it ? ` data-unequip="${slot}"` : ''} title="${it ? '点击卸下' + esc(it.name) : SLOT_LABELS[slot]}">`
               + `<div class="shop-slot-label">${SLOT_LABELS[slot]}</div>`
               + `<div class="shop-slot-name">${it ? artOf(it, 22) + ' ' : ''}${name}</div>`
               + (it ? `<button class="btn btn-ghost btn-sm shop-slot-unequip" data-unequip="${slot}" type="button">卸下</button>` : '')
@@ -12947,6 +13038,7 @@
         const p1 = (($('resetPassword') && $('resetPassword').value) || '');
         const p2 = (($('resetPassword2') && $('resetPassword2').value) || '');
         if (!p1 || p1 !== p2) return msg('两次密码不一致', true);
+        if (p1.length < 8) return msg('新密码至少 8 位', true);
         msg('正在重置…');
         try {
           const r = await fetch('/api/account/password/reset', {
@@ -12955,9 +13047,23 @@
           });
           const d = await r.json().catch(() => ({}));
           if (!r.ok) return msg(d.error || '重置失败', true);
+          // 服务端已停用该账号旧会话并踢掉 WS；本机也要清掉失效令牌，
+          // 否则个人页会继续显示“已登录”直到下一次请求失败
+          try {
+            localStorage.removeItem('tdshogi_session_token');
+            if (global.NAV) {
+              const g = global.NAV.getGuest();
+              if (g && typeof g.id === 'string' && g.id.includes('.')) {
+                const ng = { id: global.NAV.genId(), name: '' };
+                global.NAV.saveGuest(ng);
+                if (global.API && global.API.reconnectAs) global.API.reconnectAs(ng.id);
+              }
+            }
+          } catch (_) {}
           toast('密码已重置，请重新登录');
           msg('密码已重置。旧会话已失效，请用新密码登录。');
-          setTimeout(() => global.Router.navigate('profile.html'), 800);
+          const t = setTimeout(() => global.Router.navigate('profile.html'), 800);
+          teardown.push(() => clearTimeout(t));
         } catch (_) { msg('重置失败，请稍后重试', true); }
       });
     },
@@ -13343,7 +13449,10 @@
       }
 
       async function loadStudies() {
-        if (!isAccount) $('studyCreateRow').style.display = 'none';
+        if (!isAccount) {
+          $('studyCreateRow').style.display = 'none';
+          if ($('studyGuest')) $('studyGuest').style.display = '';
+        }
         try {
           const d = await apiGet('/api/studies');
           if (!alive) return;
@@ -13569,7 +13678,6 @@
       function ensureBoard(st) {
         if (fb) return;
         board = new global.ShogiBoard($('pzBoard'), {});
-        viewpoint = st.turn === 'w' ? 'w' : 'b';
         fb = new global.FreeBoard({
           board,
           viewpoint,
@@ -13591,8 +13699,8 @@
       function applyState(st) {
         state = st;
         if (!fb) ensureBoard(st);
-        const vp = st.turn === 'w' ? 'w' : 'b';
-        if (vp !== viewpoint) { viewpoint = vp; fb.setViewpoint(vp); }
+        // 视角固定在「解题者开局时的一方」，不随 turn 翻转：
+        // 最后一手（詰み）走完后 turn 会变成对手 → 之前会导致解题成功瞬间棋盘翻转 180°
         fb.setModel({ board: st.board, hands: st.hands || { b: [], w: [] } }, st.lastMove || null);
         fb.setLegalTargets(st.legalTargetsBySq || {});
         fb.setInteractive(!solved);
@@ -13604,7 +13712,7 @@
         $('pzGame').style.display = '';
         setMeta();
         applyState(initial);
-        setMsg(solved ? '今日已完成；可以重新走一遍看手顺。' : '轮到你走。');
+        setMsg(solved ? '今日已完成；点「重新开始」可重走手顺。' : '轮到你走。');
         const solBtn = $('pzShowSolution');
         if (solBtn) {
           solBtn.style.display = solved && solutionList ? '' : 'none';
@@ -13631,6 +13739,7 @@
           if (!d.puzzle) { showEmpty('题库尚未配置，请稍后再来。'); return; }
           puzzle = d.puzzle;
           initial = d.state;
+          viewpoint = initial && initial.turn === 'w' ? 'w' : 'b';
           moves = [];
           solved = !!d.solved;
           solutionList = d.solution || null;
@@ -14459,8 +14568,20 @@
           $('errorText').textContent = e.message;
           return;
         }
-        // 加载回放中间局面
-        const pb = await fetch(`/api/records/${recordId}/playback?${authQ}`).then((r) => r.json());
+        // 加载回放中间局面（失败时同样落到错误态，避免 loading 永远转圈）
+        let pb;
+        try {
+          const pr = await fetch(`/api/records/${recordId}/playback?${authQ}`);
+          if (!alive) return;
+          if (!pr.ok) throw new Error(pr.status === 403 ? '只能复盘自己的棋谱' : '局面加载失败');
+          pb = await pr.json();
+        } catch (e) {
+          if (!alive) return;
+          $('loading').style.display = 'none';
+          $('error').style.display = 'block';
+          $('errorText').textContent = (e && e.message) || '牌局加载失败';
+          return;
+        }
         if (!alive) return;
         positions = pb.positions || [];
         cursor = 0;
@@ -15100,6 +15221,7 @@
           fb.setMode('review');
           fb.setInteractive(false);
         }
+        hidePalette(); // 编辑面板随自由摆放一起退出（键盘翻页不产生 document click，必须显式关）
         $('btnFreePlace').classList.remove('active');
         $('btnUndoFree').style.display = 'none';
         render();
@@ -15198,7 +15320,12 @@
         const closeBtn = mkBtn('✕ 关闭', '关闭面板（Esc 亦可）');
         closeBtn.id = 'fpClose';
         closeBtn.style.marginLeft = 'auto';
-        closeBtn.addEventListener('click', () => hidePalette());
+        closeBtn.addEventListener('click', () => {
+          // 只 hidePalette() 不够：事件冒泡到 document 的 syncPalette 看到 fb.selectedSq
+          // 仍在，会立刻把面板重新显示出来（表现为「关闭按钮没反应」）。同步清掉棋盘选中态。
+          if (freeMode && fb && fb.clearSelection) fb.clearSelection();
+          hidePalette();
+        });
         head.appendChild(closeBtn);
         host.appendChild(head);
 
@@ -16178,15 +16305,24 @@
     // 终局分支会在 api.on('state') 里 enterDemo 后直接 return（不跑 render），
     // 所以玩家栏必须在这里补渲染一次，否则重进者永远看不到双方名字与 id
     renderPlayerBars(st);
-    if (reviewActive && getFb()) { applyDemoMode(); updateDemoUI(); return; }
+    if (reviewActive && getFb()) {
+      applyDemoMode();
+      renderDemoMoveList();
+      updateDemoUI();
+      return;
+    }
     reviewActive = true;
     freeMode = false;
     clearSelection(); // 原 core 里的 `selected = null; targets = [];`
     ensureBoard(getViewpoint());
     demoInfo = st.demo || { moves: [], kif: [], baseIndex: (getState().moves || []).length, baseCount: (getState().moves || []).length, legalTargetsBySq: {}, legalMoves: [], turn: 'b', demonstratorSeat: null, demonstratorName: null };
     demoCursor = demoEdge();
-    $('demoBar').style.display = 'flex';
+    if ($('demoBar')) $('demoBar').style.display = 'flex';
     applyDemoMode();
+    // 进入终局时 views.render() 在感想战分支直接 return，不会调用普通 renderMoveList；
+    // 此前这里漏了 renderDemoMoveList()，导致终局后的棋谱列表停留在旧内容（甚至为空），
+    // 且无法点击行跳转历史手，直到收到下一条 demo_state（需先有人取得演示权）。
+    renderDemoMoveList();
     updateDemoUI();
     if (window.Sound) window.Sound.playEnd();
   }
@@ -16195,8 +16331,12 @@
     reviewActive = false;
     freeMode = false;
     demoInfo = null;
+    demoCursor = 0;
     pendingDemoPromo = null;
-    $('demoBar').style.display = 'none';
+    // 终局缓存属于「这一局」：对局重开/换房后必须清掉，否则下一局终局会沿用上一局的原谱局面
+    originalPositions = null;
+    demoLegalCache = {};
+    if ($('demoBar')) $('demoBar').style.display = 'none';
   }
 
   function ensureOriginalPositions() {
@@ -16323,8 +16463,13 @@
     const turnHint = $('turnHint');
     if (turnHint) turnHint.textContent = turn === 'b' ? '当前轮到 先手▲' : '当前轮到 後手△';
     const topBar = $('topPlayerBar'), bottomBar = $('bottomPlayerBar');
-    if (topBar) topBar.classList.toggle('active', turn === 'w');
-    if (bottomBar) bottomBar.classList.toggle('active', turn === 'b');
+    // 玩家栏是「上=对方、下=己方（视角方）」布局：轮次高亮必须按当前视角映射，
+    // 否则后手玩家（己方在下方=w）高亮会反到上方
+    const vp = getViewpoint();
+    const topSeat = vp === 'b' ? 'w' : 'b';
+    const bottomSeat = vp === 'b' ? 'b' : 'w';
+    if (topBar) topBar.classList.toggle('active', turn === topSeat);
+    if (bottomBar) bottomBar.classList.toggle('active', turn === bottomSeat);
     if (fb) {
       fb.setMode(freeMode ? 'free' : 'demo-rules');
       // 感想战不限制驹台：演示时两方持驹都要能选（手番合法性由服务端校验），
@@ -16783,6 +16928,8 @@ function renderReportCategories(list) {
 }
 
 teardown.push(api.on('hello', (d) => { if (d) renderReportCategories(d.reportCategories); }));
+// SPA：hello 可能在本页挂载前就已到达 → 先用 API 缓存的类别填充，避免下拉框为空
+if (api.reportCategories) renderReportCategories(api.reportCategories);
 
 if ($('btnReport')) {
   bind($('btnReport'), 'click', () => {
@@ -16797,12 +16944,14 @@ if ($('btnReport')) {
   bind($('btnReportSubmit'), 'click', () => {
     const t = reportTarget();
     if (!t) return toast('找不到可举报的对手');
+    const category = $('reportCategory').value;
+    if (!category) return toast('举报类别尚未加载，请稍后再试');
     api.send({
       type: 'report',
       data: {
         targetId: t.id,
         targetName: t.name,
-        category: $('reportCategory').value,
+        category,
         detail: $('reportDetail').value,
         context: { roomId: (ctx.state && ctx.state.roomId) || null },
       },

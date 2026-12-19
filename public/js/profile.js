@@ -370,7 +370,9 @@
       function renderAccountUI() {
         const logged = isLoggedIn(guest.id);
         $('accountNotLogged').style.display = logged ? 'none' : 'block';
-        $('accountLogged').style.display = logged ? 'flex' : 'none';
+        // #accountLogged 内有「头像行 / 邮箱行 / 密码行」三块纵向排列，必须用 block；
+        // 用 flex 会把三块横排挤成一行（登录后账号卡整体错位）
+        $('accountLogged').style.display = logged ? 'block' : 'none';
         // 「我的资料」默认收起，由「✏️ 修改资料」入口展开（2026-10-10：节约个人页空间）
         $('myProfileCard').style.display = 'none';
         // 改名区分流（2026-10-10）：游客=免费改名（WS rename）；账号=改昵称（花积分，见 accounts.setNickname）
@@ -809,11 +811,13 @@
             + `当前 ELO <b style="color:var(--gold-light);font-size:20px;">${r}</b> · 再完成几局后显示走势</div>`;
           return;
         }
-        const min = Math.min(...history.map((h) => h.rating));
-        const max = Math.max(...history.map((h) => h.rating));
+        // 只画最近 30 局：min/max 也须按这 30 局重算，否则早期极端值会把近期波动压扁
+        const recent = history.slice(-30);
+        const min = Math.min(...recent.map((h) => h.rating));
+        const max = Math.max(...recent.map((h) => h.rating));
         const range = max - min || 1;
         const maxBar = 100;
-        el.innerHTML = history.slice(-30).map((h) => {
+        el.innerHTML = recent.map((h) => {
           const hgt = 20 + ((h.rating - min) / range) * (maxBar - 20);
           const color = h.rating >= 1500 ? 'var(--gold)' : 'var(--text-dim)';
           return `<div style="flex:1;height:${hgt}%;background:${color};border-radius:3px 3px 0 0;min-width:4px;" title="${h.rating}"></div>`;
@@ -898,7 +902,7 @@
           const cls = iWon ? 'result-win' : 'result-lose';
           return `
         <div class="record-item"${r.id ? ` data-href="review.html?id=${encodeURIComponent(r.id)}"` : ''}>
-          <div style="font-size:13px;">${esc(names[0])} vs ${esc(names[1])} <span style="color:var(--text-dim);font-size:11px;">（我执${mineIsB ? '先' : '后'}手）</span></div>
+          <div style="font-size:13px;">${esc(names[0])} vs ${esc(names[1])} <span style="color:var(--text-dim);font-size:11px;">（${isSelf ? '我执' : '执'}${mineIsB ? '先' : '后'}手）</span></div>
           <div class="r-result ${cls}">${iWon ? '胜' : (r.result === '-' ? '和' : '负')} · ${esc(result)}</div>
           <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">${(r.moves || []).length} 手 · ${I18N.fmt(r.createdAt)}</div>
         </div>
@@ -1033,7 +1037,7 @@
             const eqId = snap.equipped ? snap.equipped[slot] : null;
             const it = eqId ? catById(eqId) : null;
             const name = it ? esc(it.name) : '未装备';
-            return `<div class="shop-slot${it ? '' : ' empty'}" data-unequip="${slot}" title="${it ? '点击卸下' + esc(it.name) : SLOT_LABELS[slot]}">`
+            return `<div class="shop-slot${it ? '' : ' empty'}"${it ? ` data-unequip="${slot}"` : ''} title="${it ? '点击卸下' + esc(it.name) : SLOT_LABELS[slot]}">`
               + `<div class="shop-slot-label">${SLOT_LABELS[slot]}</div>`
               + `<div class="shop-slot-name">${it ? artOf(it, 22) + ' ' : ''}${name}</div>`
               + (it ? `<button class="btn btn-ghost btn-sm shop-slot-unequip" data-unequip="${slot}" type="button">卸下</button>` : '')

@@ -306,6 +306,8 @@ function renderReportCategories(list) {
 }
 
 teardown.push(api.on('hello', (d) => { if (d) renderReportCategories(d.reportCategories); }));
+// SPA：hello 可能在本页挂载前就已到达 → 先用 API 缓存的类别填充，避免下拉框为空
+if (api.reportCategories) renderReportCategories(api.reportCategories);
 
 if ($('btnReport')) {
   bind($('btnReport'), 'click', () => {
@@ -320,12 +322,14 @@ if ($('btnReport')) {
   bind($('btnReportSubmit'), 'click', () => {
     const t = reportTarget();
     if (!t) return toast('找不到可举报的对手');
+    const category = $('reportCategory').value;
+    if (!category) return toast('举报类别尚未加载，请稍后再试');
     api.send({
       type: 'report',
       data: {
         targetId: t.id,
         targetName: t.name,
-        category: $('reportCategory').value,
+        category,
         detail: $('reportDetail').value,
         context: { roomId: (ctx.state && ctx.state.roomId) || null },
       },
