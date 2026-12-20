@@ -170,17 +170,32 @@ function squareToIndex(sq) {
 function buildSfen(def) {
   const parts = STARTING_SFEN.split(' ');
   const rows = parseBoardField(parts[0]);
+  if (!Array.isArray(def.removed)) throw new Error(`手合割 ${def.id} 的 removed 必须是数组`);
   for (const sq of def.removed) {
     const { r, c } = squareToIndex(sq);
-    if (!rows[r][c]) {
+    const token = rows[r][c];
+    if (!token) {
       // 表里写了个空格子 → 是数据错误（比如坐标写错或与另一枚重了）。必须炸，不能当没事发生：
       // 否则生成出的局面"看起来正常"，只是少了一枚不该少的棋子。
       throw new Error(`手合割 ${def.id} 的落点 ${sq} 原本就是空格`);
     }
+    // 让子只落「上手（座位 b）」自己的棋子：初形里 b 方棋子是大写，w 方是小写。
+    // 如果表里误写成对手的棋子或玉将，同样属于数据错误，必须在模块加载时炸掉——
+    // 否则会生成「少了对手一枚子」或「没有玉」的怪局面，对局结果直接作废。
+    if (token === 'K' || token === 'k') {
+      throw new Error(`手合割 ${def.id} 不能落掉玉将（${sq}）`);
+    }
+    if (token !== token.toUpperCase()) {
+      throw new Error(`手合割 ${def.id} 的落点 ${sq} 必须是上手（b）的棋子`);
+    }
     rows[r][c] = '';
   }
   parts[0] = serializeBoardField(rows);
-  parts[1] = def.firstMover || 'b';
+  const firstMover = def.firstMover || 'b';
+  if (firstMover !== 'b' && firstMover !== 'w') {
+    throw new Error(`手合割 ${def.id} 的 firstMover 只能是 b 或 w`);
+  }
+  parts[1] = firstMover;
   return parts.join(' ');
 }
 
@@ -202,16 +217,23 @@ function list() {
 /** 按 id 取条目；未知返回 null */
 function get(id) {
   if (!id) return null;
-  return BY_ID.get(String(id)) || null;
+  return BY_ID.get(String(id).trim()) || null;
 }
+
+/** 显示名 → id（让 normalize 也能接受下拉框里的 label；如 '香落ち'） */
+const LABEL_TO_ID = new Map(HANDICAPS.map((d) => [d.label, d.id]));
 
 /**
  * 归一化前端传来的手合割：空 / `'even'` / 平手 → `null`（表示"不让子"）。
- * 未知 id 返回 `false`（调用方据此拒绝），与 `null` 区分开。
+ * 接受 id、label（含前后空白）；未知值返回 `false`（调用方据此拒绝），与 `null` 区分开。
  */
 function normalize(id) {
-  if (id == null || id === '' || id === 'even' || id === '平手') return null;
-  return get(id) || false;
+  if (id == null) return null;
+  const key = String(id).trim();
+  if (key === '' || key === 'even' || key === '平手') return null;
+  if (BY_ID.has(key)) return BY_ID.get(key);
+  const labelId = LABEL_TO_ID.get(key);
+  return labelId ? BY_ID.get(labelId) : false;
 }
 
 module.exports = {

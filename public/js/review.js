@@ -31,6 +31,37 @@
 
   const UI = global.UI;
 
+  // ==================================================================
+  // 纯函数：复盘深链 / 跳转手数 / 局面分享的边界逻辑
+  // （不依赖 DOM，挂在 View._pure 上供 node:test 直接验证）
+  // ==================================================================
+
+  /** 深链 `?ply=N` → 合法手数（0..maxPly）；非法/负数回退 0，超界夹到最后一手 */
+  function clampPly(raw, maxPly) {
+    const max = Math.max(0, Number(maxPly) || 0);
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.min(n, max);
+  }
+
+  /** 解析手数跳转输入：只接受 0..maxPly 的整数；空 / 非数字 / 越界分别返回原因供 UI 提示 */
+  function parseJumpPly(raw, maxPly) {
+    const max = Math.max(0, Number(maxPly) || 0);
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return { ok: false, reason: 'empty' };
+    if (!/^-?\d+$/.test(s)) return { ok: false, reason: 'format' };
+    const n = parseInt(s, 10);
+    if (!Number.isFinite(n) || n < 0 || n > max) return { ok: false, reason: 'range' };
+    return { ok: true, ply: n };
+  }
+
+  /** 拼本手复盘深链（固定走 /review；不带 adminToken 等敏感参数） */
+  function buildShareLink(origin, recordId, ply) {
+    const base = String(origin || '').replace(/\/+$/, '')
+      + '/review?id=' + encodeURIComponent(String(recordId || ''));
+    return ply > 0 ? `${base}&ply=${encodeURIComponent(String(ply))}` : base;
+  }
+
   const View = {
     title: '复盘 · TDShogi',
 
@@ -211,7 +242,14 @@
               <button class="btn btn-ghost btn-sm" id="btnUndoFree" style="display:none;">↩️ 撤销摆放</button>
             </div>
             <div id="rvMoveList" class="rv-move-list"></div>
-            <div style="font-size:12px;color:var(--text-dim);margin-top:8px;text-align:right;" id="rvCursor">0 / 0</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <label for="rvJumpInput" style="font-size:12px;color:var(--text-dim);">跳转到</label>
+                <input class="input" id="rvJumpInput" type="number" inputmode="numeric" min="0" step="1" placeholder="手数" style="width:82px;padding:5px 8px;font-size:12px;">
+                <button class="btn btn-ghost btn-sm" id="btnJump" type="button">跳转</button>
+              </div>
+              <div style="font-size:12px;color:var(--text-dim);" id="rvCursor">0 / 0</div>
+            </div>
           </div>
 
           <!-- 当前手详情 -->
@@ -221,6 +259,7 @@
               <button class="btn btn-ghost btn-sm" id="btnBookmark">🔖 书签</button>
               <button class="btn btn-ghost btn-sm" id="btnComment">💬 评论</button>
               <button class="btn btn-ghost btn-sm" id="btnVariation">↪ 添加变着</button>
+              <button class="btn btn-ghost btn-sm" id="btnSharePosition" type="button">🔗 分享当前局面</button>
             </div>
             <div id="rvVariations" style="margin-top:12px;"></div>
             <div id="rvComments" style="margin-top:14px;display:none;">
@@ -266,6 +305,30 @@
         <input class="input" id="studySaveNote" maxlength="200" style="width:100%;" placeholder="这一手为什么值得研究">
         <div style="font-size:12px;color:var(--text-dim);margin-top:10px;">收藏当前第 <span id="studySavePly">0</span> 手</div>
         <button class="btn btn-primary" id="studySaveConfirm" type="button" style="width:100%;margin-top:14px;">收藏</button>
+      </div>
+    </div>
+
+    <!-- 分享当前局面：复制 SFEN（可粘贴到引擎/打谱工具）或带 ?ply=N 的复盘深链 -->
+    <div class="modal-overlay" id="shareModal" role="dialog" aria-modal="true" aria-label="分享当前局面" style="display:none;">
+      <div class="card" style="width:460px;max-width:94vw;padding:22px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+          <div style="font-size:17px;font-weight:800;">🔗 分享当前局面</div>
+          <button class="btn btn-ghost btn-sm" id="shareClose" type="button">关闭</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--text-dim);margin-bottom:6px;">
+          <span id="shareSfenLabel">当前局面 SFEN（可粘贴到将棋引擎或打谱工具）</span>
+          <span id="sharePly"></span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <input class="input" id="shareSfen" readonly aria-labelledby="shareSfenLabel" style="flex:1;min-width:0;font-family:monospace;font-size:12px;">
+          <button class="btn btn-primary btn-sm" id="btnCopySfen" type="button">复制 SFEN</button>
+        </div>
+        <div style="font-size:12px;color:var(--text-dim);margin:12px 0 6px;" id="shareLinkLabel">复盘链接（打开后直接定位到这一手）</div>
+        <div style="display:flex;gap:6px;">
+          <input class="input" id="shareLink" readonly aria-labelledby="shareLinkLabel" style="flex:1;min-width:0;font-size:12px;">
+          <button class="btn btn-primary btn-sm" id="btnCopyLink" type="button">复制链接</button>
+        </div>
+        <div style="font-size:11px;color:var(--text-dim);margin-top:10px;line-height:1.6;">SFEN 可粘贴到将棋引擎或打谱工具；私有棋谱的复盘链接仅谱主可打开。</div>
       </div>
     </div>
   </main>`;
@@ -527,7 +590,9 @@
         }
         if (!alive) return;
         positions = pb.positions || [];
-        cursor = 0;
+        // 深链分享：?ply=N 打开后直接定位到指定手（非法/越界回退到合法范围）
+        const plyRaw = (params && params.ply != null) ? params.ply : qs.get('ply');
+        cursor = clampPly(plyRaw, Math.max(0, positions.length - 1));
         render();
         initPermissionUI();
         setupAnalysis();
@@ -707,6 +772,18 @@
         render();
       }
 
+      /** 当前手数回写地址栏 ?ply=N（不新增历史、保留其它参数；刷新/复制地址栏可回到同一手） */
+      function syncUrlPly() {
+        try {
+          const u = new URL(global.location.href);
+          if (cursor > 0) u.searchParams.set('ply', String(cursor));
+          else u.searchParams.delete('ply');
+          const next = u.pathname + u.search + u.hash;
+          const cur = global.location.pathname + global.location.search + global.location.hash;
+          if (next !== cur) global.history.replaceState(global.history.state, '', next);
+        } catch (_) { /* 地址栏同步失败不影响复盘 */ }
+      }
+
       function render() {
         if (!alive) return; // 切页竞态防护：unmount 后不再写 DOM
         // ⚠️ 2026-10-02 体验修复：翻页/任意重绘都会把棋盘复位到当前手，此前的「变着预览」随之中止——
@@ -723,6 +800,14 @@
         $('rvDate').textContent = [extra, global.I18N.fmt(review.createdAt)].filter(Boolean).join(' · ');
         document.title = title ? `${title} · 复盘 · TDShogi` : '复盘 · TDShogi';
         $('rvCursor').textContent = `${cursor} / ${review.moves.length}`;
+        // 手数跳转框始终显示当前手（0 手留空以显示 placeholder 提示）；同时同步地址栏 ?ply=
+        const jumpInput = $('rvJumpInput');
+        if (jumpInput) {
+          jumpInput.max = String(review.moves.length);
+          // 输入过程中（正在键入目标手数）不要被其它重绘（如分析完成）覆盖
+          if (document.activeElement !== jumpInput) jumpInput.value = cursor > 0 ? String(cursor) : '';
+        }
+        syncUrlPly();
 
         // 玩家栏：按当前视角排布（上方=对面、下方=自己）——PLAN §S6 复盘支持翻转
         // §F3 悬停信息卡：**必须设置 data-player-id**（reviewData 已返回 playerIds）。
@@ -1022,11 +1107,37 @@
       on($('btnLast'), 'click', () => { if (!review) return; navigate(review.moves.length); });
       onDoc('keydown', (e) => {
         if (!review) return;
+        // 分享弹层打开时，方向键 / Home / End 不翻页（避免键盘操作穿透到背后的复盘器）
+        const shareOpen = $('shareModal');
+        if (shareOpen && shareOpen.style.display !== 'none') return;
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
         if (e.key === 'ArrowLeft') { if (cursor > 0) navigate(cursor - 1); }
         else if (e.key === 'ArrowRight') { if (cursor < review.moves.length) navigate(cursor + 1); }
         else if (e.key === 'Home') navigate(0);
         else if (e.key === 'End') navigate(review.moves.length);
+      });
+
+      // ---- 跳转指定手数：输入 0..N 后回车 / 点「跳转」（0 = 初始局面） ----
+      function jumpToMove() {
+        if (!review) return;
+        const inputEl = $('rvJumpInput');
+        if (!inputEl) return;
+        const max = review.moves.length;
+        const parsed = parseJumpPly(inputEl.value, max);
+        if (!parsed.ok) {
+          if (parsed.reason === 'empty') toast('请输入要跳转的手数（0 为初始局面）');
+          else if (parsed.reason === 'format') toast(tr('手数需为 0–{n} 的整数', { n: max }));
+          else toast(tr('手数超出范围：0–{n}', { n: max }));
+          inputEl.focus();
+          return;
+        }
+        inputEl.blur(); // 收起手机数字键盘；之后 ←/→ 可继续逐手翻页
+        navigate(parsed.ply);
+      }
+      on($('btnJump'), 'click', jumpToMove);
+      on($('rvJumpInput'), 'keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') { e.preventDefault(); jumpToMove(); }
       });
 
       on($('rvDisplayMode'), 'change', (e) => {
@@ -1514,6 +1625,73 @@
       on($('btnExportKif'), 'click', () => doExport('kif'));
       on($('btnExportCsa'), 'click', () => doExport('csa'));
 
+      // ---- 分享当前局面：复制 SFEN（局面）或带 ?ply=N 的复盘深链 ----
+      const shareModal = $('shareModal');
+
+      /** 当前手 SFEN：优先用回放接口随局面下发的 sfen；仅初始局面可退回 startSfen */
+      function currentSfen() {
+        const pos = positions[cursor];
+        if (pos && typeof pos.sfen === 'string' && pos.sfen) return pos.sfen;
+        if (cursor === 0 && review && review.startSfen) return review.startSfen;
+        return '';
+      }
+
+      function closeShareModal() {
+        if (!shareModal || shareModal.style.display === 'none') return;
+        shareModal.style.display = 'none';
+        const trigger = $('btnSharePosition');
+        if (trigger && trigger.focus) trigger.focus(); // 关闭后焦点回到触发按钮
+      }
+
+      function openShareModal() {
+        if (!review || !shareModal) return;
+        if (freeMode) return toast('请先退出自由摆放，再分享棋谱局面');
+        $('sharePly').textContent = tr('第 {n} 手', { n: cursor });
+        $('shareSfen').value = currentSfen();
+        $('shareLink').value = buildShareLink(global.location.origin, recordId, cursor);
+        shareModal.style.display = 'flex';
+        const sfenEl = $('shareSfen');
+        if (sfenEl) { sfenEl.focus(); try { sfenEl.select(); } catch (_) {} }
+      }
+
+      /** 复制文本：优先 Clipboard API，失败时回退到选中只读输入框 + execCommand('copy') */
+      async function copyToClipboard(text, inputEl, okMsg) {
+        if (!text) return toast('暂无可复制的局面 SFEN');
+        let ok = false;
+        try {
+          if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
+            await global.navigator.clipboard.writeText(text);
+            ok = true;
+          }
+        } catch (_) { ok = false; }
+        if (!ok && inputEl) {
+          try {
+            inputEl.focus();
+            if (inputEl.select) inputEl.select();
+            if (inputEl.setSelectionRange) inputEl.setSelectionRange(0, text.length);
+            ok = !!(document.execCommand && document.execCommand('copy'));
+          } catch (_) { ok = false; }
+        }
+        if (ok) return toast(okMsg);
+        if (inputEl && inputEl.select) { try { inputEl.select(); } catch (_) {} }
+        toast('复制失败，请手动选择文本复制');
+      }
+
+      on($('btnSharePosition'), 'click', openShareModal);
+      on($('shareClose'), 'click', closeShareModal);
+      on($('shareModal'), 'click', (e) => { if (e.target === shareModal) closeShareModal(); });
+      onDoc('keydown', (e) => {
+        if (e.key === 'Escape' && shareModal && shareModal.style.display !== 'none') closeShareModal();
+      });
+      on($('btnCopySfen'), 'click', () => {
+        const el = $('shareSfen');
+        copyToClipboard((el && el.value) || '', el, '已复制');
+      });
+      on($('btnCopyLink'), 'click', () => {
+        const el = $('shareLink');
+        copyToClipboard((el && el.value) || '', el, '已复制');
+      });
+
       // §S6：复盘视角翻转（先手 ⇄ 后手）——与对局页观战视角同一套 FreeBoard.setViewpoint
       on($('btnFlipView'), 'click', () => {
         viewpoint = viewpoint === 'b' ? 'w' : 'b';
@@ -1571,6 +1749,9 @@
       H.rvDeleteComment(Number(el.getAttribute('data-no')), el.getAttribute('data-id'));
     }
   });
+
+  // 纯函数挂到 View 上供 node:test 直接验证边界（不参与渲染）
+  View._pure = { clampPly, parseJumpPly, buildShareLink };
 
   global.Views.review = View;
 })(window);

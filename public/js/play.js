@@ -32,6 +32,19 @@
     '10sec': { name: '10秒快棋' },
   };
 
+  // 联机可靠性参数（2026-12-20）：
+  //  - 真实对局的服务端每秒广播 clock，因此“对局中长时间无任何消息”可以判定为半开连接；
+  //  - 走子/认输等动作在途期间锁定操作，收到 state / 报错 / 超时对账后再解锁；
+  //  - 进入或重连后若等不到 state，主动重发 request_state，而不是让页面停在旧局面。
+  const RELIABILITY = {
+    SYNC_TIMEOUT_MS: 6000,      // 请求/重连后等待首个 state 的时限
+    SYNC_MAX_RETRIES: 3,        // 自动重发进入/状态请求的次数
+    MOVE_SLOW_MS: 500,          // 走子发出后多久仍无回执才提示“确认中…”（避免快网闪烁）
+    MOVE_ACK_TIMEOUT_MS: 8000,  // 走子/动作超过此时限仍无回执 → 主动 request_state 对账
+    SILENCE_MS: 8000,           // 对局进行中超过此时长无任何服务端消息 → 判定假死并强制重连
+    WATCHDOG_MS: 2000,          // 假死检测轮询间隔
+  };
+
   const View = {
     title: '对局 · TDShogi',
 
@@ -217,6 +230,8 @@
       const $ = (id) => UI.$(id);
       const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
+      // 动态拼接文案（带数字/变量）无法靠 i18n 的 DOM 整段匹配翻译，必须在调用点走 t()
+      const tr = (s, vars) => ((global.I18N && global.I18N.t) ? global.I18N.t(s, vars) : s);
 
       // 元素事件统一登记（unmount 一并解绑，双保险）
       const on = (el, ev, fn) => {
@@ -281,6 +296,27 @@
       let lastMoveCount = 0;          // 上次已知手数（用于音效触发）
       let lastPieceCount = null;      // 上次棋盘棋子总数（吃子判定）；null = 尚未收到首帧
 
+      // ---- 联机可靠性状态（断线/重连/在途操作）----
+      // connState: init（首次进入，等待连接）→ online ⇄ offline → syncing → online
+      //            syncFailed（自动重试耗尽，等用户点“重试”或下一次 open）
+      let connState = 'init';
+      let connAttempt = 0;            // 当前重连第几次尝试（来自 api 的 reconnecting）
+      let offlineSince = 0;           // 本次断线开始时间（用于展示已断开秒数）
+      let connEl = null;              // #playConnState（JS 注入到 #roomTop 的 .room-meta）
+      let connText = '';              // 当前连接提示文案（调试句柄/测试可读）
+      let offlineTimer = null;
+      let syncTimer = null;           // 同步等待计时器
+      let syncAttempt = 0;            // 本轮同步已自动重试次数
+      let movePending = null;         // 在途走子：{ usi, baseMoves, errorSeen, resyncRequested, sentAt }
+      let moveSlow = false;           // 在途走子是否已慢到需要提示
+      let moveSlowTimer = null;
+      let moveAckTimer = null;
+      let actionPending = null;       // 在途动作：{ type: 'resign'|'declare_nyugyoku', timer }
+      let watchdogTimer = null;
+      let lastStateAt = 0;
+      let replacedByOther = false;    // 已被同身份其他窗口顶替 → 停止一切自动操作
+      let disposed = false;           // unmount 后的异步回调保护
+
       // confirmLeave / unmount 在闭包外也要读到这几个关键状态 → 镜像到实例属性
       self._state = null;
       self._isPlayer = false;
@@ -341,6 +377,11 @@
           get mySeat() { return mySeat; },
           get isPlayer() { return isPlayer; },
           get fb() { return fb; },
+          // 联机状态只读视图：棋盘可交互 / 按钮可点的统一口径（视图层默认缺省为“在线”）
+          get online() { return connState === 'online' && api.isConnected() && !replacedByOther; },
+          get movePending() { return !!movePending; },
+          get actionPending() { return actionPending ? actionPending.type : null; },
+          get promotePending() { return !!pendingPromote; },
           get spectatorViewpoint() { return spectatorViewpoint; },
           // ⚠️ 写回也必须走 ctx：视图层里的 `ctx.spectatorViewpoint = ...`（切观战视角）
           // 若没有 setter，在 'use strict' 下会直接抛 TypeError —— 那是一个"点了没反应"的静默故障。
@@ -356,6 +397,18 @@
         chat: global.PlayChat,
         demo: global.PlayDemo,
         views,
+        reliability: RELIABILITY,
+        // 只读调试句柄（联机状态 / 在途操作），便于排查与自动化测试断言
+        conn: {
+          get state() { return connState; },
+          get text() { return connText; },
+          get el() { return connEl; },
+          get attempt() { return connAttempt; },
+          get pendingMove() { return movePending ? movePending.usi : null; },
+          get actionPending() { return actionPending ? actionPending.type : null; },
+          get pendingPromote() { return pendingPromote ? pendingPromote.promoteUsi : null; },
+          get syncAttempt() { return syncAttempt; },
+        },
       };
 
       // 棋钟已抽到 play-clock.js（PLAN §M5）：此处只做一次依赖注入。
@@ -380,9 +433,348 @@
       });
 
       // ==================================================================
+      // 联机可靠性：连接状态提示 / 重连后同步 / 在途操作锁 / 假死看门狗
+      //
+      // 背景（真实对局里踩过/可复现的痛点）：
+      //  1. 断线时棋盘仍可点：走子被 api.send 悄悄塞进离线队列，重连后先于 request_state
+      //     补发 → 服务端按旧绑定报“你不在对局中”或直接按旧局面走子，用户以为已经走成；
+      //  2. 走子发出到 state 回来之间棋盘仍可交互 → 连点/连拖会发第二手，回来一条
+      //     “还没轮到你”的错误，且没有任何“上一手在途”的视觉反馈；
+      //  3. 重连/进房后若 request_state 没回执，页面会永远停在旧局面；断线时也没有
+      //     “正在重连/已断开多久”的持续提示（旧版只在对手断线时提示）；
+      //  4. 断开后 socket 可能半开（navigator.onLine 仍为 true、收不到任何消息），
+      //     只靠 onclose 可能要等很久。对局中服务端每秒广播 clock，可用“静默”判定假死。
+      // 处理原则：**服务端 state 是唯一权威**——在途操作不乐观改盘面，只锁定输入；
+      // 任何不明确的结果（报错/超时/断线）都通过 request_state 对账后再解锁。
+      // ==================================================================
+      function ensureConnUi() {
+        if (connEl) return connEl;
+        const roomTop = $('roomTop');
+        const meta = roomTop && roomTop.querySelector ? roomTop.querySelector('.room-meta') : null;
+        const parent = meta || roomTop;
+        if (!parent || !document.createElement || !parent.appendChild) return null;
+        const el = document.createElement('span');
+        el.id = 'playConnState';
+        el.setAttribute('role', 'status');
+        el.setAttribute('aria-live', 'polite');
+        el.style.cssText = 'font-size:12px;line-height:1.5;padding:2px 8px;border-radius:6px;'
+          + 'background:var(--bg-3);color:var(--gold-light);display:none;';
+        try { parent.appendChild(el); } catch (_) { return null; }
+        connEl = el;
+        return el;
+      }
+
+      function connLabel() {
+        switch (connState) {
+          case 'connecting': return '正在连接服务器…';
+          case 'offline': {
+            const sec = offlineSince ? Math.max(1, Math.round((Date.now() - offlineSince) / 1000)) : 0;
+            if (sec > 0 && connAttempt > 0) {
+              return tr('⚠️ 连接已断开，正在重连…（已断开 {sec} 秒 · 第 {attempt} 次尝试）', { sec, attempt: connAttempt });
+            }
+            if (connAttempt > 0) {
+              return tr('⚠️ 连接已断开，正在重连…（第 {attempt} 次尝试）', { attempt: connAttempt });
+            }
+            return '⚠️ 连接已断开，正在重连…';
+          }
+          case 'syncing':
+            return syncAttempt > 0
+              ? tr('正在重新获取对局状态（第 {n} 次重试）…', { n: syncAttempt })
+              : '已连接，正在同步对局…';
+          case 'syncFailed': return '⚠️ 对局状态同步失败';
+          case 'replaced': return '此身份已在其他窗口登录，本页已断开';
+          case 'ending': return '即将返回大厅…';
+          default: return '';
+        }
+      }
+
+      function renderConnUi() {
+        let text = connLabel();
+        let color = 'var(--gold-light)';
+        if (!text && connState === 'online' && movePending && moveSlow) {
+          text = tr('走子已发送（{usi}），等待服务器确认…', { usi: movePending.usi });
+          color = 'var(--text-dim)';
+        }
+        if (connState === 'offline' || connState === 'syncFailed' || connState === 'replaced') {
+          color = 'var(--red-light)';
+        }
+        connText = text;
+        const el = ensureConnUi();
+        if (!el) return;
+        el.style.display = text ? 'inline-flex' : 'none';
+        el.style.alignItems = 'center';
+        el.style.gap = '6px';
+        el.style.color = color;
+        // 用 textContent 清空旧子节点（含上一轮的“重试”按钮），再按需追加
+        el.textContent = text;
+        if (connState === 'syncFailed') {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.id = 'btnPlayResync';
+          btn.className = 'btn btn-ghost btn-sm';
+          btn.textContent = '重试';
+          btn.addEventListener('click', () => { retrySync(); });
+          el.appendChild(btn);
+        }
+      }
+
+      function startOfflineTicker() {
+        if (offlineTimer !== null) return;
+        offlineTimer = setInterval(() => {
+          if (connState === 'offline') renderConnUi();
+        }, 1000);
+      }
+
+      function stopOfflineTicker() {
+        if (offlineTimer !== null) {
+          clearInterval(offlineTimer);
+          offlineTimer = null;
+        }
+      }
+
+      function refreshGuards() {
+        if (views && typeof views.refreshActionGuards === 'function') {
+          try { views.refreshActionGuards(); } catch (_) { /* 守卫失败不应影响连接状态展示 */ }
+        }
+      }
+
+      /** 棋盘可交互的统一口径：在线 + 轮到自己 + 没有在途走子/动作/升变选择 */
+      function syncBoardInteractive() {
+        if (!fb) return;
+        const canMove = !!(state && isPlayer && state.status === 'PLAYING'
+          && mySeat === state.turn
+          && connState === 'online' && api.isConnected() && !replacedByOther
+          && !movePending && !actionPending && !pendingPromote);
+        fb.setInteractive(canMove);
+      }
+
+      function setConnState(next) {
+        if (disposed) return;
+        if (connState === next) {
+          renderConnUi();
+          return;
+        }
+        connState = next;
+        if (next === 'offline') {
+          if (!offlineSince) offlineSince = Date.now();
+          startOfflineTicker();
+        } else {
+          stopOfflineTicker();
+          if (next !== 'syncing') offlineSince = 0;
+          connAttempt = 0;
+        }
+        renderConnUi();
+        syncBoardInteractive();
+        refreshGuards();
+      }
+
+      function clearSyncTimer() {
+        if (syncTimer !== null) {
+          clearTimeout(syncTimer);
+          syncTimer = null;
+        }
+      }
+
+      function armSyncTimer() {
+        clearSyncTimer();
+        syncTimer = setTimeout(onSyncTimeout, RELIABILITY.SYNC_TIMEOUT_MS);
+      }
+
+      /**
+       * 同步失败的“重试”：自动重试 3 次仍无任何回执，多半是连接半开（isConnected 仍为 true
+       * 但收不到数据）→ 直接换一条新连接，由 open 事件统一重新 sync；若本就不在线则等重连。
+       */
+      function retrySync() {
+        if (typeof api.reconnectNow === 'function') {
+          // 无论当前 socket 是否还自称在线，都换一条新连接重新同步（半开连接自愈）
+          api.reconnectNow('sync_retry');
+        } else {
+          enterRoom();
+        }
+      }
+
+      /** 向服务端重发“取当前状态”（仅玩家路径；观战者的重连走 enterRoom → spectate） */
+      function sendResyncRequest() {
+        if (!api.isConnected()) return false;
+        const rid = (state && state.roomId) || roomParam || '';
+        return api.trySend({ type: 'request_state', data: rid ? { roomId: rid } : {} });
+      }
+
+      /** 状态/进入请求发送失败：若 API 还自称在线（半开连接）就主动换连接，否则切到离线提示 */
+      function recoverFromSendFailure() {
+        if (api.isConnected()) api.reconnectNow('send_failed');
+        else setConnState('offline');
+      }
+
+      function onSyncTimeout() {
+        syncTimer = null;
+        if (disposed || replacedByOther) return;
+        if (!api.isConnected()) { setConnState('offline'); return; }
+        syncAttempt += 1;
+        if (syncAttempt > RELIABILITY.SYNC_MAX_RETRIES) {
+          // 自动重试耗尽：不静默卡死，展示“同步失败”并给“重试”按钮（既有 .btn 控件）
+          setConnState('syncFailed');
+          toast('对局状态同步失败，请检查网络后重试');
+          return;
+        }
+        const ok = sendEnterRequest();
+        if (!ok) { recoverFromSendFailure(); return; }
+        renderConnUi(); // 保持 syncing，更新“第 N 次重试”
+        armSyncTimer();
+      }
+
+      function clearActionPending() {
+        if (!actionPending) return;
+        if (actionPending.timer !== null) clearTimeout(actionPending.timer);
+        actionPending = null;
+      }
+
+      function clearMovePending() {
+        if (moveSlowTimer !== null) { clearTimeout(moveSlowTimer); moveSlowTimer = null; }
+        if (moveAckTimer !== null) { clearTimeout(moveAckTimer); moveAckTimer = null; }
+        movePending = null;
+        moveSlow = false;
+      }
+
+      function onMoveAckTimeout() {
+        moveAckTimer = null;
+        if (disposed || !movePending || movePending.resyncRequested) return;
+        if (!api.isConnected()) return; // 断线由 close 流程接管，重连后 state 会给出权威结果
+        movePending.resyncRequested = true;
+        moveSlow = false;
+        if (!sendResyncRequest()) { recoverFromSendFailure(); return; }
+        clearSyncTimer();
+        syncAttempt = 0;
+        setConnState('syncing');
+        armSyncTimer();
+        renderConnUi();
+        toast('走子确认超时，正在重新同步对局状态…');
+      }
+
+      function onActionTimeout() {
+        if (!actionPending) return;
+        actionPending.timer = null;
+        if (disposed || !api.isConnected()) return;
+        actionPending.resyncRequested = true;
+        if (!sendResyncRequest()) { recoverFromSendFailure(); return; }
+        clearSyncTimer();
+        syncAttempt = 0;
+        setConnState('syncing');
+        armSyncTimer();
+        toast('操作确认超时，正在重新同步对局状态…');
+      }
+
+      /**
+       * 在途走子：发送前先落锁，收到权威 state / 明确报错 / 超时对账后才解锁。
+       * ⚠️ 不要用 api.send（离线会排队）；未连接时直接拒绝并提示，绝不发旧手。
+       */
+      function submitMove(usi) {
+        if (disposed || replacedByOther) return false;
+        if (!state || !isPlayer || state.status !== 'PLAYING') return false;
+        if (state.turn !== mySeat) return false;
+        if (movePending || actionPending || pendingPromote) return false; // 在途/升变选择中不重复发
+        if (connState !== 'online' || !api.isConnected()) {
+          toast('当前未连接服务器，走子未发送，请稍后重试');
+          return false;
+        }
+        const sent = api.trySend({ type: 'move', data: { usi } });
+        if (!sent) {
+          toast('网络刚刚中断，走子未发送，请稍后重试');
+          return false;
+        }
+        selected = null;
+        targets = [];
+        clearHighlights();
+        movePending = {
+          usi,
+          baseMoves: (state.moves || []).length,
+          errorSeen: false,
+          resyncRequested: false,
+          sentAt: Date.now(),
+        };
+        moveSlow = false;
+        renderConnUi();
+        syncBoardInteractive(); // 立即锁棋盘，防止在 state 回来前发出第二手
+        refreshGuards();
+        moveSlowTimer = setTimeout(() => {
+          moveSlowTimer = null;
+          if (movePending && connState === 'online') {
+            moveSlow = true;
+            renderConnUi();
+          }
+        }, RELIABILITY.MOVE_SLOW_MS);
+        moveAckTimer = setTimeout(onMoveAckTimeout, RELIABILITY.MOVE_ACK_TIMEOUT_MS);
+        return true;
+      }
+
+      /**
+       * 在途动作（认输 / 入玉宣言）：与走子同一套锁与对账规则，防连点重复提交。
+       */
+      function submitAction(type) {
+        if (disposed || replacedByOther) return false;
+        if (actionPending || movePending) {
+          toast('上一项操作仍在确认中，请稍候…');
+          return false;
+        }
+        if (connState !== 'online' || !api.isConnected()) {
+          toast('当前未连接服务器，操作未发送，请稍后重试');
+          return false;
+        }
+        const sent = api.trySend({ type });
+        if (!sent) {
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+          return false;
+        }
+        actionPending = { type, timer: null, errorSeen: false, resyncRequested: false };
+        actionPending.timer = setTimeout(onActionTimeout, RELIABILITY.MOVE_ACK_TIMEOUT_MS);
+        syncBoardInteractive(); // 动作在途也锁住棋盘，避免认输/宣言尚未确认时又落子
+        refreshGuards();
+        return true;
+      }
+
+      function checkSilentConnection() {
+        if (disposed || replacedByOther || connState !== 'online' || !api.isConnected()) return;
+        if (!state || state.status !== 'PLAYING') return;
+        const last = api.lastMessageAt || lastStateAt || 0;
+        if (!last) return;
+        if (Date.now() - last > RELIABILITY.SILENCE_MS) {
+          // 对局进行中服务端每秒广播 clock（玩家与观战者都收）；长时间无消息 = 半开连接
+          api.reconnectNow('silence');
+        }
+      }
+
+      function startWatchdog() {
+        if (watchdogTimer !== null) return;
+        watchdogTimer = setInterval(checkSilentConnection, RELIABILITY.WATCHDOG_MS);
+      }
+
+      function stopAllReliabilityTimers() {
+        clearSyncTimer();
+        stopOfflineTicker();
+        clearMovePending();
+        clearActionPending();
+        if (watchdogTimer !== null) {
+          clearInterval(watchdogTimer);
+          watchdogTimer = null;
+        }
+      }
+
+      // 页面可见性恢复时立即检查一次（后台标签页定时器会被浏览器节流）
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') checkSilentConnection();
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      teardown.push(() => document.removeEventListener('visibilitychange', onVisibilityChange));
+      teardown.push(() => {
+        disposed = true;
+        stopAllReliabilityTimers();
+      });
+
+      // ==================================================================
       // 走子交互
       // ==================================================================
       function onSelectPiece(pieceName, color) {
+        if (connState !== 'online' || movePending || pendingPromote) return;
         if (color !== mySeat) return;      // 只能操作自己持驹
         if (state.turn !== mySeat) return; // 未轮到自己
         const sym = global.DROP_SYMBOLS && Object.keys(global.DROP_SYMBOLS).find((k) => global.DROP_SYMBOLS[k] === pieceName);
@@ -423,14 +815,8 @@
       // ⚠️ 审查 P3：原 `bindBoardClicks` / `handleTarget` 旧走子交互簇**经全仓 grep 确认无任何调用点**
       // （棋盘交互已统一由 FreeBoard 承担，见 play-demo.js / freeboard.js），属死代码，已删除。
       // 其中 `setSelection` / `reapplySelection` 仍被 `onSelectPiece`（持驹点选，被 play-views.js 引用）调用，保留。
-      // `sendMove` 仍被升变/打子按钮复用，保留于此。
-      function sendMove(usi) {
-        api.send({ type: 'move', data: { usi } });
-        selected = null;
-        targets = [];
-        // 立即移除本地高亮（否则走子后绿点/方块残留直到服务器推送）
-        clearHighlights();
-      }
+      // 走子发送统一走 submitMove()（联机可靠性块）：立即锁棋盘 + 在途跟踪 + 超时对账；
+      // 旧 `sendMove` 直接 api.send（离线会排队、可重复发送）已移除。
 
       /** 清除棋盘上的选中/目标/方块高亮类 */
       function clearHighlights() {
@@ -448,6 +834,7 @@
         pendingPromote = null;
         if (selected) { selected = null; targets = []; clearHighlights(); }
         hidePromoteOverlay();
+        syncBoardInteractive(); // 取消升变后恢复可交互（若仍在线且轮到自己）
       }
       function showPromoteOverlay() {
         const el = $('promoteOverlay');
@@ -463,21 +850,25 @@
       }
 
       // 升变按钮（对局走子 / 感想战演示共用弹层）
-      // 感想战分支必须走 demo_move 通道（带光标 index）；sendMove() 硬编码 type:'move' 不能复用
+      // 感想战分支必须走 demo_move 通道（带光标 index）；对局走子统一走 submitMove()。
       on($('btnPromote'), 'click', () => {
         // §M5：感想战的升变选择存放在 play-demo.js，用 takePendingPromo() 取出并清空
         const demoPromo = global.PlayDemo.takePendingPromo();
-        if (demoPromo) global.PlayDemo.sendMove(demoPromo.usiPromote);
-        else if (pendingPromote) sendMove(pendingPromote.promoteUsi);
-        hidePromoteOverlay();
+        const choice = pendingPromote;
         pendingPromote = null;
+        hidePromoteOverlay();
+        if (demoPromo) { global.PlayDemo.sendMove(demoPromo.usiPromote); return; }
+        if (choice) submitMove(choice.promoteUsi);
+        syncBoardInteractive();
       });
       on($('btnNoPromote'), 'click', () => {
         const demoPromo = global.PlayDemo.takePendingPromo();
-        if (demoPromo) global.PlayDemo.sendMove(demoPromo.usiMove);
-        else if (pendingPromote) sendMove(pendingPromote.nonPromoteUsi);
-        hidePromoteOverlay();
+        const choice = pendingPromote;
         pendingPromote = null;
+        hidePromoteOverlay();
+        if (demoPromo) { global.PlayDemo.sendMove(demoPromo.usiMove); return; }
+        if (choice) submitMove(choice.nonPromoteUsi);
+        syncBoardInteractive();
       });
       on($('btnPromoteCancel'), 'click', cancelPromote);
 
@@ -494,11 +885,11 @@
       };
 
       on($('btnResign'), 'click', () => {
-        if (confirm('确定认输吗？')) api.send({ type: 'resign' });
+        if (confirm('确定认输吗？')) submitAction('resign');
       });
       // 入玉宣言（§P1 R-d）：条件一律由服务端判定，成功即宣言方胜；失败会收到具体原因
       on($('btnDeclare'), 'click', () => {
-        api.send({ type: 'declare_nyugyoku' });
+        submitAction('declare_nyugyoku');
       });
 
       // ==================================================================
@@ -562,6 +953,34 @@
         // confirmLeave / unmount 在闭包外读取 → 同步镜像
         self._state = data;
         self._isPlayer = isPlayer;
+        // ---- 联机可靠性：收到权威 state → 结束同步等待、解除在途操作锁 ----
+        lastStateAt = Date.now();
+        // 升变选择期间若对局已结束/手番已不在自己（例如己方超时判负），必须收起弹层，
+        // 否则弹层会盖在终局横幅/感想战之上，点「成/不成」也只会走一步已失效的旧走子。
+        if (pendingPromote && (data.status !== 'PLAYING' || data.turn !== mySeat)) {
+          cancelPromote();
+        }
+        syncAttempt = 0;
+        clearSyncTimer();
+        // 在途动作（认输/入玉宣言）成功的标志是终局；若只是对手断线等无关 state 推送，
+        // 不能把仍在确认中的动作当成已完成（否则按钮恢复可点，可重复提交）。
+        if (actionPending && (data.status !== 'PLAYING' || actionPending.errorSeen
+            || actionPending.resyncRequested)) {
+          clearActionPending();
+        }
+        if (movePending) {
+          // 只有“局面/手番发生位移，或此前已报错/已发对账请求”才解除锁定；
+          // 对手断线、改名等无关推送（手数/手番不变）不能把在途走子误判为已确认。
+          const movesNow = (data.moves || []).length;
+          const resolved = movesNow !== movePending.baseMoves
+            || data.turn !== mySeat || data.status !== 'PLAYING'
+            || movePending.errorSeen || movePending.resyncRequested;
+          if (resolved) clearMovePending();
+        }
+        if (connState !== 'online') setConnState(api.isConnected() ? 'online' : 'syncing');
+        else renderConnUi();
+        // 再来一局已生效（新对局 PLAYING）：复位「已请求」禁用态（重连漏掉 game_start 也能恢复）
+        if (data.status === 'PLAYING' && typeof views.resetRematch === 'function') views.resetRematch();
         global.PlayClock.resetTick(); // 以"此刻"为倒计时基准（原 `lastTickTs = Date.now()`）
         views.scrollBoardIntoViewOnce(); // §S2：手机端首屏直接落到棋盘
         // §U4 对局 BGM：进行中开、终局停（刷新/中途进房也走这里）
@@ -625,11 +1044,14 @@
           onMove: (usi) => {
             // §M5：感想战走子（带光标 index）由 play-demo.js 负责
             if (global.PlayDemo.isActive()) global.PlayDemo.sendMove(usi);
-            else api.send({ type: 'move', data: { usi } });
+            else submitMove(usi); // 对局走子：上锁 + 在途跟踪 + 超时对账（绝不离线排队）
           },
           onPromoteChoice: ({ usiMove, usiPromote }) => {
             if (global.PlayDemo.isActive()) global.PlayDemo.setPendingPromo({ usiMove, usiPromote });
-            else pendingPromote = { promoteUsi: usiPromote, nonPromoteUsi: usiMove };
+            else {
+              pendingPromote = { promoteUsi: usiPromote, nonPromoteUsi: usiMove };
+              syncBoardInteractive(); // 升变弹层期间锁住棋盘，避免弹层背后的第二次落子
+            }
             showPromoteOverlay();
           },
         });
@@ -693,11 +1115,45 @@
         teardown.push(() => clearTimeout(t));
       }));
       teardown.push(api.on('error', (data) => {
-        if (data && data.message) notify(data.message);
+        // ws.onerror 触发的 error 事件没有 data.message；真正的服务端错误（走子被拒/需要在别处处理）
+        // 一定带 message。无文案的底层错误交给紧随其后的 close/重连流程，别误当成走子被拒去对账。
+        if (!data || !data.message) return;
+        notify(data.message);
+        // 在处理中的动作/走子遇到任何服务端报错：标记错误并主动 request_state 对账。
+        // 走子被拒时服务端只回 error、不推 state（见 protocol/handlers/game.js），
+        // 所以必须对账，否则本地停在旧局面、用户还以为自己还在等待；
+        // 对账期间仍保持锁定（按钮/棋盘），收到权威 state（或无法对账时）才解除。
+        const hadAction = !!actionPending;
+        if (actionPending) actionPending.errorSeen = true;
+        if (movePending) {
+          movePending.errorSeen = true;
+          moveSlow = false;
+        }
+        let reconciling = false;
+        if ((movePending || hadAction) && api.isConnected()
+            && !(movePending && movePending.resyncRequested)) {
+          if (movePending) movePending.resyncRequested = true;
+          if (actionPending) actionPending.resyncRequested = true;
+          if (sendResyncRequest()) {
+            reconciling = true;
+            clearSyncTimer();
+            syncAttempt = 0;
+            setConnState('syncing');
+            armSyncTimer();
+          }
+        }
+        // 无法对账（例如连接刚断/发送失败）：直接释放在途锁，交给断线重连流程处理
+        if (hadAction && !reconciling) {
+          clearActionPending();
+          refreshGuards();
+        }
+        renderConnUi();
         // 私人房观战需要密码（PLAN §T2）：本页没有密码输入框 → 提示后回大厅的
         // 「👁 观战」入口补填密码（那里有房间码与密码框）。否则用户只会停在一片空白对局页。
-        if (data && data.needPassword) {
+        if (data.needPassword) {
+          clearSyncTimer();
           self._forceLeave = true; // 服务端权威指示离开 → 不再弹离开确认
+          setConnState('ending');
           const t = setTimeout(() => { global.Router.navigate('lobby.html'); }, 1200);
           teardown.push(() => clearTimeout(t));
         }
@@ -709,6 +1165,11 @@
       // 现在改为明确告知 + 送返大厅（与上面 needPassword 的处理风格一致）。
       teardown.push(api.on('no_room', () => {
         notify('该对局已结束或不存在，即将返回大厅');
+        clearSyncTimer();
+        syncAttempt = 0;
+        clearMovePending();
+        clearActionPending();
+        setConnState('ending');
         self._forceLeave = true; // 房间已没了 → 自动跳转不弹离开确认
         const t = setTimeout(() => { global.Router.navigate('lobby.html'); }, 1600);
         teardown.push(() => clearTimeout(t));
@@ -716,6 +1177,12 @@
       // 同身份在别处登录：本页被顶替，提示并停止操作
       teardown.push(api.on('replaced', () => {
         toast('此身份已在其他窗口登录，本页已断开');
+        replacedByOther = true;
+        clearSyncTimer();
+        clearMovePending();
+        clearActionPending();
+        stopOfflineTicker();
+        setConnState('replaced');
         self._forceLeave = true; // 旧会话不再向服务端发 leave，避免误伤新窗口的对局
         board.setInteractive(false);
       }));
@@ -735,31 +1202,104 @@
       const isSpectate = !!pick('spectate');
       const isTournamentJoin = !!pick('join');
       const roomParam = pick('room');
-      function enterRoom() {
-        if (isSpectate) {
-          // 私人房间观战密码（PLAN §T2）：由大厅放进 sessionStorage，随本连接提交。
-          // 取完即删——避免残留在会话里被下一次观战误用。
-          let pw = '';
-          try {
-            pw = window.sessionStorage.getItem('tdshogi_spectate_pw') || '';
-            if (pw) window.sessionStorage.removeItem('tdshogi_spectate_pw');
-          } catch (_) { /* 隐私模式下 sessionStorage 可能不可用，忽略即可 */ }
-          api.send({ type: 'spectate', data: { roomId: roomParam, password: pw } });
-        } else if (isTournamentJoin) {
-          // 赛事对局：玩家主动进入（建局时可能不在线）
-          api.send({ type: 'join_tournament_match', data: { roomId: roomParam } });
-        } else {
-          // 请求当前状态（可能是重连，也可能是玩家跳转进来）；
-          // 带 URL 里的 roomId：服务端回位优先绑定该房间（重新匹配后不被旧对局的
-          // 复盘中座位按插入顺序劫持——幽灵房修复）
-          api.send({ type: 'request_state', data: roomParam ? { roomId: roomParam } : {} });
-        }
+      // 私人房间观战密码（PLAN §T2）：只在本页挂载期间留在内存里供重连/重试复用；
+      // sessionStorage 取完即删（不把密码留在会话里被下一次观战误用）。
+      // 旧实现每次 enterRoom 都重新读 sessionStorage → 断线重连时密码已空，密码房观战必被踢回大厅。
+      let spectatePw = '';
+      if (isSpectate) {
+        try {
+          spectatePw = window.sessionStorage.getItem('tdshogi_spectate_pw') || '';
+          if (spectatePw) window.sessionStorage.removeItem('tdshogi_spectate_pw');
+        } catch (_) { /* 隐私模式下 sessionStorage 可能不可用，忽略即可 */ }
       }
+
+      /** 发送进入/恢复房间的请求。必须用 trySend：离线时由连接状态机接管，不能排队补发。 */
+      function sendEnterRequest() {
+        if (!api.isConnected()) return false;
+        if (isSpectate) {
+          return api.trySend({ type: 'spectate', data: { roomId: roomParam, password: spectatePw } });
+        }
+        if (isTournamentJoin) {
+          // 赛事对局：玩家主动进入（建局时可能不在线）
+          return api.trySend({ type: 'join_tournament_match', data: { roomId: roomParam } });
+        }
+        // 请求当前状态（可能是重连，也可能是玩家跳转进来）；
+        // 带 URL 里的 roomId：服务端回位优先绑定该房间（重新匹配后不被旧对局的
+        // 复盘中座位按插入顺序劫持——幽灵房修复）
+        return api.trySend({ type: 'request_state', data: roomParam ? { roomId: roomParam } : {} });
+      }
+
+      /**
+       * 进入房间 / 重连后重新同步。
+       * - 已连接：发请求 + 启动 state 等待计时（超时自动重发、耗尽后给“重试”按钮）；
+       * - 未连接：显示连接状态并等待 open 事件，绝不把请求塞进离线队列。
+       */
+      function enterRoom() {
+        if (disposed || replacedByOther) return false;
+        clearSyncTimer();
+        syncAttempt = 0;
+        if (!api.isConnected()) {
+          if (connState !== 'offline') {
+            setConnState(api.reconnectAttempts > 0 ? 'offline' : 'connecting');
+          }
+          return false;
+        }
+        if (!sendEnterRequest()) {
+          recoverFromSendFailure();
+          return false;
+        }
+        setConnState('syncing');
+        armSyncTimer();
+        return true;
+      }
+
+      // 断线：立即锁棋盘/按钮、关闭升变弹层、清选中，展示“正在重连…”（带已断开秒数）。
+      // 在途走子/动作标记为“需对账”，但先不当作成功：重连后的 state 才是权威结果。
+      teardown.push(api.on('close', () => {
+        if (disposed || replacedByOther) return;
+        clearSyncTimer();
+        if (movePending) {
+          movePending.resyncRequested = true;
+          moveSlow = false;
+        }
+        if (actionPending) actionPending.resyncRequested = true;
+        if (pendingPromote) cancelPromote();
+        else if (selected || (targets && targets.length)) {
+          selected = null;
+          targets = [];
+          clearHighlights();
+        }
+        if (connState !== 'offline') {
+          offlineSince = Date.now();
+          connAttempt = 0;
+          setConnState('offline');
+        } else {
+          renderConnUi();
+        }
+        syncBoardInteractive();
+        refreshGuards();
+      }));
+      // 重连排程更新：展示第 N 次尝试（初始连接失败也从“连接中…”切到“已断开”）
+      teardown.push(api.on('reconnecting', (ev) => {
+        if (disposed || replacedByOther) return;
+        connAttempt = (ev && ev.attempt) || 0;
+        if (connState === 'connecting') {
+          offlineSince = Date.now();
+          setConnState('offline');
+        } else if (connState === 'offline') {
+          renderConnUi();
+        }
+      }));
       // WS 首次连接与断线重连统一在此进入房间；
       // 观战者重连后服务端不会主动重推 state，必须重新发起 spectate/request_state。
       // ⚠️ SPA：外壳持有唯一 WS，本页挂载时连接**早已建立**（open 不会再触发）→
       // mount 主动 enterRoom() 一次；`api.on('open')` 专管断线重连后的重新进房（重拉状态）。
-      teardown.push(api.on('open', enterRoom));
+      teardown.push(api.on('open', () => {
+        if (disposed || replacedByOther) return;
+        connAttempt = 0;
+        enterRoom();
+      }));
+      startWatchdog();
       enterRoom();
       // 设置变更 → 重渲染棋盘（坐标 §S4 / 图集 §S5 / 上一步高亮，PLAN §S1）
       if (global.Settings) {

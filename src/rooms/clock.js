@@ -10,16 +10,44 @@
  *
  * 注入方式：`applyClock(RoomManager)` 挂到 prototype 上，`this.*` 调用链不变。
  * 依赖：`rooms/config` 的 `TICK_MS`。
+ *
+ * ⚠️ 2026-12-20 权威计时修正（本次改动，均有 `tests/rooms-pro.test.js` 覆盖）：
+ *  1. **走子时先结算再落子**：`makeMove()` 在 `applyMove()` 前调用 `_chargeClock()`。
+ *     旧实现只在每秒 tick 里扣时，走子落在两次 tick 之间时这一手耗时被抹掉；
+ *     更严重的是「时钟其实已经在上一拍耗尽、但 tick 还没来得及跑」时走子仍会被接受
+ *     （下一拍才判负）→ 现在直接用 `時間切れ` 判负、走子无效。
+ *  2. **按 `_clockRef`（已结算到的时刻）精确扣时**：tick 用真实经过时间 `now - _clockRef`，
+ *     不再用 `_clockTurn` 做「手番切换首拍只记基准」的特判 —— 那会每次都白送最多一拍。
+ *     走子/开局/重开/恢复都会重置 `_clockRef`，因此不会把上一局/停机前的时间算到新一手上。
+ *  3. **本时→读秒跨段不丢时间**：`_chargeClock()` 把本时耗尽后的剩余 elapsed 继续扣进读秒，
+ *     而不是把那一拍剩余时间白送掉。
+ *  4. **终局必须真正停表**：`_checkGameOver()` 之前误传 `room`（对象）给 `_stopClock(roomId)`，
+ *     定时器从未被清掉（FINISHED 房间每秒空转，长期泄漏）。现改为 `_stopClock(room.id)`。
+ *  5. 定时器 `unref()`：与其他后台定时器一致，不阻止进程退出。
  */
 'use strict';
 
 const { TICK_MS } = require('./config');
+const log = require('../logger');
 
 module.exports = function applyClock(X) {
   Object.assign(X.prototype, {
-    _startClock(room) {
+    /**
+     * 启动棋钟。
+     * @param {object} room
+     * @param {number} [now] 仅测试/恢复用：本拍的基准时刻（默认 Date.now()）
+     */
+    _startClock(room, now = Date.now()) {
       this._stopClock(room.id);
-      const timer = setInterval(() => this._tick(room.id), TICK_MS);
+      // 新一手的计时基准：旧实现只换了 interval，`_clockTickTs` 还停留在上一局/恢复前，
+      // 重开后第一拍会把这段空档算到新先手头上（最多白扣 10 秒）。
+      room._clockRef = now;
+      // 定时器回调里若抛异常（例如终局推送/落盘时某个依赖抛错）会成为未捕获异常直接带崩进程；
+      // 包一层兜错并记日志（下一拍仍会继续尝试；`_checkGameOver`/`_finalize` 均幂等）。
+      const timer = setInterval(() => {
+        try { this._tick(room.id); } catch (err) { log.error('rooms', '棋钟 tick 异常', { err, roomId: room.id }); }
+      }, TICK_MS);
+      if (timer.unref) timer.unref();
       this._clockTimers.set(room.id, timer);
     },
 
@@ -29,58 +57,93 @@ module.exports = function applyClock(X) {
       this._clockTimers.delete(roomId);
     },
 
-    _tick(roomId) {
-      const room = this._room(roomId);
-      if (!room || room.status !== 'PLAYING') return;
+    /**
+     * 把 `elapsed` 毫秒真实耗时记到**当前手番**头上（本时 → 读秒，跨段连续扣）。
+     * 纯状态推进，不判终局、不广播；调用方（`_tick` / `makeMove` / 恢复）负责后续处理。
+     *
+     * @param {object} room
+     * @param {number} elapsed 经过的毫秒数（≥0）
+     * @returns {{expired:boolean, changed:boolean}} expired=该方时间已耗尽（应判時間切れ）
+     */
+    _chargeClock(room, elapsed) {
       const turn = room.game.turn;
       const byoyomi = room.byoyomi || 0;
+      let remaining = Math.max(0, elapsed);
+      let changed = false;
+      if (!room.clock) room.clock = { b: 0, w: 0 };
+      if (!room.inByoyomi) room.inByoyomi = { b: false, w: false };
+      if (!room.curByoyomi) room.curByoyomi = { b: 0, w: 0 };
 
-      // ⚠️ 2026-10-02 审查 P3：按**真实经过时间**递减，而非固定 -TICK_MS。
-      // 事件循环被拖慢 / tick 抖动时，固定递减会「多送时间」给玩家（钟面与真实耗时漂移）。
-      const now = Date.now();
-      if (room._clockTurn !== turn) { room._clockTurn = turn; room._clockTickTs = now; return; } // 手番切换：本拍不计、重置基准
-      const elapsed = Math.max(0, Math.min(now - (room._clockTickTs || now), TICK_MS * 10)); // 上限防一次性补扣过多
-      room._clockTickTs = now;
-
+      // ① 本时
       if (room.clock[turn] > 0) {
-        // 本时消耗
-        room.clock[turn] -= elapsed;
+        const used = Math.min(room.clock[turn], remaining);
+        room.clock[turn] -= used;
+        remaining -= used;
+        changed = changed || used > 0;
         if (room.clock[turn] <= 0) {
           room.clock[turn] = 0;
-          if (byoyomi > 0) {
-            // 本时耗尽 → 进入读秒：给当前手完整的 byoyomi
+          if (byoyomi > 0 && !room.inByoyomi[turn]) {
+            // 本时刚好耗尽（possibly 本拍内）→ 进入读秒，给当前手完整 byoyomi；
+            // remaining 里剩下的那部分时间继续在下面扣（跨段不白送）。
             room.inByoyomi[turn] = true;
             room.curByoyomi[turn] = byoyomi;
-            this._broadcast(roomId, { type: 'clock', data: this._clockData(room) });
-          } else {
-            // 包干：本时用尽即判负
-            const game = room.game;
-            game.result = turn === 'b' ? 'w' : 'b';
-            game.resultDetail = '時間切れ';
-            this._checkGameOver(room);
+            changed = true;
           }
-        } else {
-          this._broadcast(roomId, { type: 'clock', data: this._clockData(room) });
-        }
-      } else if (byoyomi > 0) {
-        // 本时已为 0（含 0+10 快棋：初始即读秒）
-        if (!room.inByoyomi[turn]) {
-          room.inByoyomi[turn] = true;
-          room.curByoyomi[turn] = byoyomi;
-        }
-        // 读秒中
-        room.curByoyomi[turn] -= elapsed;
-        if (room.curByoyomi[turn] <= 0) {
-          room.curByoyomi[turn] = 0;
-          const game = room.game;
-          game.result = turn === 'b' ? 'w' : 'b';
-          game.resultDetail = '時間切れ';
-          this._checkGameOver(room);
-        } else {
-          this._broadcast(roomId, { type: 'clock', data: this._clockData(room) });
         }
       }
-      // byoyomi === 0 且 clock === 0 的包干情况：已在上一分支 clock 耗尽时判负，无需处理
+
+      // ② 读秒（本时已为 0 且 byoyomi>0；含 0+10 快棋开局即读秒）
+      if (room.clock[turn] <= 0 && byoyomi > 0) {
+        if (!room.inByoyomi[turn]) {
+          // 新一手/旧快照（上一手走子后 inByoyomi 尚未置位）：从满读秒开始
+          room.inByoyomi[turn] = true;
+          room.curByoyomi[turn] = byoyomi;
+          changed = true;
+        }
+        if (remaining > 0) {
+          const before = room.curByoyomi[turn] || 0;
+          room.curByoyomi[turn] = Math.max(0, before - remaining);
+          changed = changed || room.curByoyomi[turn] !== before;
+        }
+      }
+
+      const expired = room.clock[turn] <= 0
+        && (byoyomi <= 0 || (room.inByoyomi[turn] && (room.curByoyomi[turn] || 0) <= 0));
+      return { expired, changed };
+    },
+
+    /**
+     * 以「時間切れ」结束当前手番方：判其负并走统一终局出口（幂等）。
+     * 若局面已有结果（理论上不会走到这里）则不覆盖既有 result。
+     */
+    _adjudicateTimeout(room) {
+      const game = room.game;
+      if (!game.isGameOver()) {
+        const turn = game.turn;
+        game.result = turn === 'b' ? 'w' : 'b';
+        game.resultDetail = '時間切れ';
+      }
+      this._checkGameOver(room);
+    },
+
+    /**
+     * 每秒 tick。`now` 可注入仅用于测试（默认 Date.now()）。
+     */
+    _tick(roomId, now = Date.now()) {
+      const room = this._room(roomId);
+      if (!room || room.status !== 'PLAYING' || room.game.isGameOver()) return;
+      const ref = room._clockRef || now;
+      room._clockRef = now;
+      const elapsed = Math.max(0, now - ref);
+      if (elapsed <= 0) return;
+
+      const { expired } = this._chargeClock(room, elapsed);
+      if (expired) {
+        // 到点即判负；_checkGameOver 会停表、推终局 state、落盘并广播 game_over
+        this._adjudicateTimeout(room);
+        return;
+      }
+      this._broadcast(roomId, { type: 'clock', data: this._clockData(room) });
     },
 
     _clockData(room) {

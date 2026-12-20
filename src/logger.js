@@ -27,6 +27,13 @@
  *   `LOG_LEVEL`  = debug | info | warn | error（默认 info）
  *   `LOG_FORMAT` = text | json（默认 text）
  *
+ * 运行可观测性/安全约定（2026-12 运维加固）：
+ *  - **敏感字段自动脱敏**：结构化字段名里含 password / passwd / pwd / secret / token /
+ *    authorization / cookie 的（以及精确的 `key` / `apiKey` / `guestKey` 等），
+ *    值统一替换为 `[REDACTED]`（包括嵌套的普通对象/数组）；Error 对象仍保留结构化堆栈。
+ *    只处理**字段名**，不改写 msg 文案——`admin.js` 首次生成随机管理口令时必须把口令打印给运维。
+ *  - **JSON 模式带 `pid`**：多进程/容器日志聚合时一眼看出是哪条进程写的（text 模式保持原格式不变）。
+ *
  * ⚠️ 约定：**scope（模块名）是第一个参数**，用来替代旧代码里手写的 `[rooms]` 前缀。
  * 迁移老代码时把 `[x]` 去掉、把 x 作为 scope 传入，**不要**在消息里再写一遍前缀。
  */
@@ -68,6 +75,46 @@ function toMessage(msg) {
   return typeof msg === 'string' ? msg : String(msg);
 }
 
+/** 敏感字段名：命中即脱敏（按"包含敏感词"或精确键名判断，宁可多脱也不漏脱） */
+const SENSITIVE_WORDS = /(?:password|passwd|pwd|secret|token|authorization|cookie)/i;
+const SENSITIVE_KEYS = new Set([
+  'key', 'apikey', 'api_key', 'guestkey', 'guest_key', 'adminkey', 'admin_key',
+  'sessionkey', 'session_key', 'privatekey', 'private_key', 'signingkey', 'signing_key',
+  'set-cookie', 'x-guest-key',
+]);
+const REDACTED = '[REDACTED]';
+
+function isSensitiveKey(key) {
+  const s = String(key);
+  return SENSITIVE_KEYS.has(s.toLowerCase()) || SENSITIVE_WORDS.test(s);
+}
+
+/**
+ * 递归脱敏普通对象/数组中的敏感字段。Error / Date / Buffer 等非普通对象原样保留
+ * （Error 的序列化由 write() 统一处理，不能在这里转成 plain object）。
+ */
+function redactValue(value, seen = new WeakSet(), depth = 0) {
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Error || value instanceof Date || Buffer.isBuffer(value)) return value;
+  if (depth > 6) return '[Object]';
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((item) => redactValue(item, seen, depth + 1));
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    const out = {};
+    for (const k of Object.keys(value)) {
+      const v = value[k];
+      if (v === undefined) continue;
+      out[k] = isSensitiveKey(k) ? REDACTED : redactValue(v, seen, depth + 1);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function emit(level, line) {
   if (state.output) { state.output(level, line); return; }
   const stream = (level === 'warn' || level === 'error') ? process.stderr : process.stdout;
@@ -81,11 +128,19 @@ function write(level, scope, msg, fields, baseCtx) {
   if (LEVELS[level] < LEVELS[state.levelName]) return;
   const now = new Date();
   const merged = Object.assign({}, baseCtx, fields || {});
+  // 先按字段名脱敏，再分格式输出：两种格式共用同一份安全数据，避免某个分支漏脱。
+  const safe = {};
+  for (const key of Object.keys(merged)) {
+    const raw = merged[key];
+    if (raw === undefined) continue;
+    safe[key] = isSensitiveKey(key) ? REDACTED : redactValue(raw);
+  }
 
   if (state.format === 'json') {
-    const rec = { ts: now.toISOString(), level, ctx: scope, msg: toMessage(msg) };
-    for (const key of Object.keys(merged)) {
-      const v = merged[key];
+    // `pid` 便于多进程/容器日志聚合时定位进程；与自定义字段同名时以调用方传入为准（见下方循环）。
+    const rec = { ts: now.toISOString(), level, ctx: scope, msg: toMessage(msg), pid: process.pid };
+    for (const key of Object.keys(safe)) {
+      const v = safe[key];
       if (v === undefined) continue;
       rec[key] = v instanceof Error ? serializeError(v) : v;
     }
@@ -96,8 +151,8 @@ function write(level, scope, msg, fields, baseCtx) {
   // text：`HH:mm:ss.SSS LEVEL [scope] msg key=value ...`，Error 堆栈另起缩进行
   const parts = [];
   const errors = [];
-  for (const key of Object.keys(merged)) {
-    const v = merged[key];
+  for (const key of Object.keys(safe)) {
+    const v = safe[key];
     if (v === undefined) continue;
     if (v instanceof Error) {
       parts.push(`${key}=${JSON.stringify(v.message)}`);

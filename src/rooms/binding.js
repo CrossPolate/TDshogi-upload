@@ -40,7 +40,13 @@ module.exports = function applyBinding(X) {
       // 例外：本连接正是该房选手时直接放行（下面的「座位回位」路径要允许他们自己进来，含终局复盘）。
       const seatInfoNow = this.clientToPlayer.get(clientId);
       const seatedHere = !!(seatInfoNow && seatInfoNow.roomId === roomId);
-      if (room.isPrivate && !seatedHere && !roomPassword.verify(room.passwordHash, password)) {
+      // ⚠️ 2026-12-20 修复：还要按**持久身份 playerId** 认人。
+      // 选手掉线/刷新后新连接还没有 clientToPlayer 映射（断线时已清掉），但下面第 65 行起的
+      // "掉线重进回位"正是要按 playerId 把他绑回座位 —— 然而旧的密码门禁只查了当前连接映射，
+      // 私人房选手重进自己的对局会被要求输入房间密码（且此时他根本不知道该密码）。
+      // 选手身份来自握手后的 playerId（与座位 playerId 比对），不依赖可伪造的连接态。
+      const seatedByIdentity = !!playerId && ['b', 'w'].some((s) => room.players[s] && room.players[s].playerId === playerId);
+      if (room.isPrivate && !seatedHere && !seatedByIdentity && !roomPassword.verify(room.passwordHash, password)) {
         return {
           ok: false,
           needPassword: true, // 结构化标志：前端据此提示输入密码
@@ -154,6 +160,19 @@ module.exports = function applyBinding(X) {
       this.clientToPlayer.set(clientId, { roomId, seat });
       const room = this._room(roomId);
       if (room && room.players[seat]) {
+        // ⚠️ 2026-12-20：同一座位若还挂着**另一条**连接（刷新/多标签竞态：新连接先绑定、旧连接后 close），
+        // 在这里就把旧连接的玩家绑定解除掉。否则旧连接稍后 close 走 `_unbindClient` 时仍以为
+        // 自己占着座位，会把已重连成功的座位重新标成 connected=false、删掉 playerToClient，
+        // 并起一个 60 秒判负计时（对手看到"已断线"，重连方反被判负）。
+        // `_unbindClient` 里另有 p.clientId === clientId 的终检，两层一起保证旧 close 是 no-op。
+        const prevClientId = room.players[seat].clientId;
+        if (prevClientId && prevClientId !== clientId) {
+          const prevSeat = this.clientToPlayer.get(prevClientId);
+          if (prevSeat && prevSeat.roomId === roomId && prevSeat.seat === seat) {
+            this.clientToPlayer.delete(prevClientId);
+            this.clientToRoom.delete(prevClientId);
+          }
+        }
         this.playerToClient.set(room.players[seat].playerId, clientId);
         // 关键：必须更新座位记录的 clientId，否则 _pushState 广播会发到已断开的旧连接
         // 修复：原先 reconnect() 显式设置 p.clientId，bindToActiveGame() 也设置，
@@ -198,7 +217,12 @@ module.exports = function applyBinding(X) {
       const seat = this.clientToPlayer.get(clientId);
       if (seat) {
         const room = this._room(seat.roomId);
-        if (room && room.players[seat.seat]) {
+        // ⚠️ 2026-12-20：**只有该座位当前仍由本连接占着**才做断线处理。
+        // 若座位已被新连接接管（p.clientId 已是别人），这条迟到的 close 必须是无操作：
+        // 否则会把 connected 改回 false / 删 playerToClient / 排 60s 判负计时 / 报"已离开页面"，
+        // 直接破坏刚成功的重连（典型的"刷新后显示断线，然后被判负"竞态）。
+        const ownedSeat = room && room.players[seat.seat];
+        if (ownedSeat && ownedSeat.clientId === clientId) {
           this.playerToClient.delete(room.players[seat.seat].playerId);
           room.players[seat.seat].connected = false;
           // 对局中玩家断线：启动宽限期计时，超时未重连则判负

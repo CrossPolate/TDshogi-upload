@@ -1183,39 +1183,48 @@
         }
 
         // ---- 试听（BGM 小按钮） ----
-        let previewEl = null;
-        function stopPreview() {
-          if (previewEl) { try { previewEl.pause(); } catch (_) {} previewEl = null; }
+        // 播放/互斥/恢复主 BGM 统一由 Sound.playBgmPreview 接管（BGM 单通道独占）：
+        // 试听期间主页 BGM 暂时静音，停止/播完后自动恢复；音效不受影响。
+        let previewSrc = null;
+        function resetPreviewButtons() {
           container.querySelectorAll('.shop-preview.playing').forEach((b) => {
             b.classList.remove('playing');
             b.textContent = '▶';
             b.title = '试听';
             b.setAttribute('aria-label', '试听');
           });
-          // 试听结束 → 恢复 BGM（2026-10-08：试听时停 BGM）
-          if (window.Sound && window.Sound.bgmResumeFromPreview) window.Sound.bgmResumeFromPreview();
+        }
+        function stopPreview() {
+          if (previewSrc === null) return;
+          previewSrc = null;
+          if (window.Sound && window.Sound.stopBgmPreview) window.Sound.stopBgmPreview();
+          resetPreviewButtons();
         }
         function togglePreview(btn, src) {
-          if (previewEl && previewEl._pvSrc === src) { stopPreview(); return; }
-          stopPreview();
-          // 2026-10-08：试听前先停 BGM，避免叠音
-          if (window.Sound && window.Sound.bgmPauseForPreview) window.Sound.bgmPauseForPreview();
-          try {
-            const a = new Audio(encodeURI(src));
-            a._pvSrc = src;
-            // 试听音量 = 用户设置的 BGM 音量（2026-10-11 修：此前写死 0.7，比正式 BGM 响一倍）
-            a.volume = (window.Sound && window.Sound.bgmVolumeValue)
-              ? window.Sound.bgmVolumeValue() : 0.35;
-            a.onended = stopPreview;
-            a.onerror = () => { stopPreview(); note('试听失败：音频不可用', true); };
-            const p = a.play();
-            if (p && p.catch) p.catch(() => { stopPreview(); note('试听被浏览器拦截，请再点一次', true); });
-            previewEl = a;
-            btn.classList.add('playing');
-            btn.textContent = '■';
-            btn.title = '停止试听';
-            btn.setAttribute('aria-label', '停止试听');
-          } catch (_) { note('试听失败', true); stopPreview(); }
+          if (previewSrc === src) { stopPreview(); return; }
+          previewSrc = src;
+          resetPreviewButtons();
+          const onError = (reason) => {
+            if (previewSrc !== src) return;
+            previewSrc = null;
+            resetPreviewButtons();
+            note(reason === 'blocked' ? '试听被浏览器拦截，请再点一次' : '试听失败：音频不可用', true);
+          };
+          const ok = (window.Sound && window.Sound.playBgmPreview)
+            ? window.Sound.playBgmPreview(src, {
+                onEnded: () => {
+                  if (previewSrc !== src) return;
+                  previewSrc = null;
+                  resetPreviewButtons();
+                },
+                onError,
+              })
+            : false;
+          if (!ok) { previewSrc = null; resetPreviewButtons(); note('试听失败：音频不可用', true); return; }
+          btn.classList.add('playing');
+          btn.textContent = '■';
+          btn.title = '停止试听';
+          btn.setAttribute('aria-label', '停止试听');
         }
         // SPA：切页时停掉试听、恢复 BGM（否则音频会跟到别的页面继续响）
         td.push(stopPreview);

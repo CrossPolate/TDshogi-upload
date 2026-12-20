@@ -327,8 +327,9 @@ module.exports = function applyLifecycle(X) {
       }
       // ========== ③ 入队与按「时制 + 分数带」配对 ==========
       // 先清理**失效的队列残留**：身份切换（游客→账号）后旧连接可能已消失或换了 id，
-      // 死条目若留着会一直占位、毒化后续配对。队列只保留「仍在 playerRegistry 里的连接」。
-      this.matchQueue = this.matchQueue.filter((e) => this.playerRegistry(e.clientId));
+      // 死条目若留着会一直占位、毒化后续配对。队列只保留「仍在 playerRegistry 里的连接」，
+      // 且该身份此刻没有坐在任何未结束的房间里（等待房/对局中都不该再被匹配进第二局）。
+      this.matchQueue = this.matchQueue.filter((e) => this.playerRegistry(e.clientId) && !this._activeRoomFor(e.playerId));
       // 同一身份已在队列 → 拒绝（账号 + 来源 guestId 都算同一人，防止自己打自己）。
       if (this.matchQueue.some((e) => this._shareIdentity(e.playerId, player.playerId))) {
         return { ok: false, error: '同一身份已在匹配队列中——不能自己和自己对弈' };
@@ -357,7 +358,12 @@ module.exports = function applyLifecycle(X) {
      * 会一直挂在队列里，等待时间变长也不会重新评估。
      */
     _sweepMatchQueue(now = Date.now()) {
-      this.matchQueue = this.matchQueue.filter((e) => this.playerRegistry(e.clientId));
+      // 每次扫描前都剔除已失效/已落座的条目：
+      //  · 连接已注销（playerRegistry 查不到）→ 旧实现会滤掉；
+      //  · 该身份已经坐在 WAITING/PLAYING 房间里（例如另一标签页建房/被约战拉走）→
+      //    继续拿它配对会造出同一 playerId 的第二局（旧的等待房/对局变成幽灵）。
+      //    这个不变量以前只靠各入口「记得」调用 _cancelAllMatchesFor 维持，这里按事实状态兜底。
+      this.matchQueue = this.matchQueue.filter((e) => this.playerRegistry(e.clientId) && !this._activeRoomFor(e.playerId));
       let paired = true;
       while (paired && this.matchQueue.length >= 2) {
         paired = false;
@@ -437,13 +443,18 @@ module.exports = function applyLifecycle(X) {
       if (!curRoomId) return false;
       const room = this._room(curRoomId);
       if (room && room.status === 'FINISHED') {
+        let changed = false;
         // 从结束房间的座位记录中移除该客户端（避免继续广播到此连接）
         const seat = this.clientToPlayer.get(clientId);
         if (seat && room.players[seat.seat]) {
           this.playerToClient.delete(room.players[seat.seat].playerId);
           room.players[seat.seat] = null;   // 清空座位，房间可被再次加入（若 WAITING 已不可能，但保持干净）
+          changed = true;
         }
         this._unbindClient(clientId);
+        // 座位移除后把剩余成员（对手/观战者）看到的 state 同步一次，
+        // 否则他们的画面里仍挂着已经离开的玩家名字（直到下一次无关推送才刷新）。
+        if (changed) this._pushState(room);
         return true;
       }
       return false;
@@ -480,21 +491,106 @@ module.exports = function applyLifecycle(X) {
       }
     },
 
-    _autoLeaveAllRooms(playerId, exceptClientId = null) {
+    /**
+     * 解散该身份名下**所有等待中的房间**（可保留一个 exceptRoomId）。
+     *
+     * ⚠️ 2026-12-20 修复（同一身份同时挂在两个房间）：
+     * 旧 `_autoLeaveAllRooms()` 对 WAITING 房间直接 `continue`，于是：
+     *  标签页 A 建房后停在等待页 → 同身份的标签页 B 直接 quick_match / 加入别的房 →
+     *  旧等待房仍然留在 `rooms/byCode` 里，第三个人用旧房间码还能加入并**开局**，
+     *  而坐在这张桌上的"对手"其实正在别处下棋/已经走了 → 同一 playerId 同时出现在两局，
+     *  旧等待房里的人看到的是一张永远不走的空壳对局（幽灵房）。
+     * 进入任何新房间/匹配队列前必须把旧等待房解散（并通知仍在里面的连接 room_closed）。
+     *
+     * @param {string} playerId
+     * @param {string|null} [exceptRoomId] 保留的房间（如当前连接正绑定的等待房，由调用方后续处理）
+     */
+    _leaveWaitingRoomsFor(playerId, exceptRoomId = null) {
       if (!playerId) return;
-      const keepRoomId = exceptClientId ? this.clientToRoom.get(exceptClientId) : null;
+      for (const room of [...this.rooms.values()]) {
+        if (room.status !== 'WAITING' || room.id === exceptRoomId) continue;
+        const holds = ['b', 'w'].some((s) => room.players[s] && room.players[s].playerId === playerId);
+        if (!holds) continue;
+        this._broadcast(room.id, { type: 'room_closed', data: { roomId: room.id, reason: 'identity_switched' } });
+        this._dissolveRoom(room.id, 'waiting_identity_switched');
+      }
+    },
+
+    /**
+     * 该身份当前是否已坐在某个**未结束**的房间（默认含 WAITING 与 PLAYING）里；是则返回该 room。
+     * 用于「同一身份同一时刻只能有一局/一间房」的不变量守护（匹配扫描 / 赛事建房）。
+     * @param {string} playerId
+     * @param {boolean} [includeWaiting=true] false 时只看 PLAYING（赛事建房要解散旧等待房而非拒绝）
+     * @returns {object|null}
+     */
+    _activeRoomFor(playerId, includeWaiting = true) {
+      if (!playerId) return null;
       for (const room of this.rooms.values()) {
-        if (room.restored) continue;               // 恢复局由 _abandonRestoredFor 专门处理
-        if (keepRoomId && room.id === keepRoomId) continue;
+        if (room.status === 'PLAYING' || (includeWaiting && room.status === 'WAITING')) {
+          if ((room.players.b && room.players.b.playerId === playerId)
+            || (room.players.w && room.players.w.playerId === playerId)) return room;
+        }
+      }
+      return null;
+    },
+
+    /**
+     * 清掉该身份在「等待中」与「已结束（含感想战复盘）」房间里的旧座位；**绝不触碰任何 PLAYING 对局**。
+     *
+     * 用于赛事建房/进入赛事对局：选手可能刚从一局结束的复盘房（或残留等待房）过来。
+     * 旧 FINISHED 房若仍挂着该玩家的 clientId：
+     *  · 旧房会一直把它算成"在线成员"（延迟回收）；
+     *  · 更要命的是：旧房之后按 TTL/无成员被 `_dissolveRoom` 清理时，会按 `p.clientId` 删除
+     *    `clientToRoom` / `clientToPlayer` 与 `playerToClient` —— 而那已经是**新房间**的绑定了
+     *    → 新对局收不到推送、重连回不了位。
+     * 所以在绑新房间之前，必须先把旧等待房解散、旧 FINISHED 座位摘掉。
+     *
+     * @param {string} playerId
+     * @param {string|null} [exceptRoomId] 保留的房间（如当前目标房）
+     */
+    _leaveIdleSeatsFor(playerId, exceptRoomId = null) {
+      if (!playerId) return;
+      this._leaveWaitingRoomsFor(playerId, exceptRoomId);
+      for (const room of [...this.rooms.values()]) {
+        if (room.status !== 'FINISHED' || room.id === exceptRoomId) continue;
         for (const seat of ['b', 'w']) {
           const p = room.players[seat];
           if (!p || p.playerId !== playerId) continue;
-          if (room.status === 'PLAYING' && !room.game.isGameOver()) {
+          if (room.demo && room.demo.demonstratorSeat === seat) {
+            room.demo.demonstratorSeat = null;
+            room.demo.updatedAt = Date.now();
+            this._broadcastDemo(room);
+          }
+          if (p.clientId) {
+            this.clientToRoom.delete(p.clientId);
+            this.clientToPlayer.delete(p.clientId);
+          }
+          this.playerToClient.delete(playerId);
+          room.players[seat] = null;
+          this._pushState(room);
+        }
+      }
+    },
+
+    _autoLeaveAllRooms(playerId, exceptClientId = null) {
+      if (!playerId) return;
+      const keepRoomId = exceptClientId ? this.clientToRoom.get(exceptClientId) : null;
+      // 旧等待房先解散、旧 FINISHED 座位先清掉：
+      // 不能像旧实现那样对 WAITING 直接 continue（见 _leaveWaitingRoomsFor 注释）。
+      this._leaveIdleSeatsFor(playerId, keepRoomId);
+      for (const room of [...this.rooms.values()]) {
+        if (room.restored) continue;               // 恢复局由 _abandonRestoredFor 专门处理
+        if (keepRoomId && room.id === keepRoomId) continue;
+        if (room.status !== 'PLAYING') continue;   // 等待房 / FINISHED 旧座位已由 _leaveIdleSeatsFor 处理
+        for (const seat of ['b', 'w']) {
+          const p = room.players[seat];
+          if (!p || p.playerId !== playerId) continue;
+          if (!room.game.isGameOver()) {
             room.game.result = seat === 'b' ? 'w' : 'b';
             room.game.resultDetail = '投了';
             this._checkGameOver(room);
           }
-          if (room.status !== 'FINISHED') continue; // WAITING 房间由既有换房/销毁逻辑处理
+          if (room.status !== 'FINISHED') continue;
           if (room.demo && room.demo.demonstratorSeat === seat) {
             room.demo.demonstratorSeat = null;
             room.demo.updatedAt = Date.now();
@@ -553,6 +649,7 @@ module.exports = function applyLifecycle(X) {
 
     _startGame(room) {
       room.status = 'PLAYING';
+      room._finalized = false; // 新对局：结算守卫复位（正常建房时为 undefined，显式置位便于理解）
       room.lastMoveTs = Date.now();
       room.gameStartedAt = Date.now(); // P3：本局起点（durationSec 用；此前只有 rematch 设过 → 首局时长会算成整个房龄）
       room.demo = null;      // 新对局开始：清除上一局的感想战演示状态
@@ -578,8 +675,28 @@ module.exports = function applyLifecycle(X) {
      */
     createTournamentMatch(tournamentId, playerIds, arenaId = null, timeControlId = DEFAULT_TIME_CONTROL) {
       if ((!tournamentId && !arenaId) || !Array.isArray(playerIds) || playerIds.length !== 2) return null;
+      // ⚠️ 2026-12-20 修复（同一身份同时挂两局 / 静默劫持旧局）：
+      // 旧实现不检查两位选手是否正在别的对局里，直接新建房并 `_bindClient()` 把在线连接抢过来：
+      //  · 发起人正在普通对局时点「开始赛事」→ 他的连接被绑到赛事房，旧局仍在走钟却收不到走子，
+      //    旧对手干等，同一 playerId 同时出现在两张 PLAYING 桌子上；
+      //  · 对手正在别处下棋 → 同理被强制拉进赛事局。
+      // 赛事走的是「约战制」：选手应打完手头对局后由 startMatch 重试。这里直接拒绝建房（返回 null，
+      // 由 tournaments.startMatch 回「创建对局失败，请稍后重试」），不破坏任何既有对局。
+      for (const pid of playerIds) {
+        if (this._activeRoomFor(pid, false)) return null;
+      }
+      // 记下"此刻在线的连接"：下面解散旧等待房会清掉 playerToClient 映射，
+      // 必须在清理前捕获，否则建房后玩家会被当成离线座位（还要等 60s 自愈判负）。
+      const onlineClients = new Map();
+      for (const pid of playerIds) {
+        const cid = this.playerToClient.get(pid);
+        if (cid) onlineClients.set(pid, cid);
+      }
       // 双方一旦进入赛事对局，就不能同时被快速匹配进另一局
       for (const pid of playerIds) this._cancelAllMatchesFor(pid);
+      // 清掉残留旧等待房 + 已结束复盘房里的旧座位（详见 _leaveIdleSeatsFor 注释）：
+      // 旧等待房不散 → 第三人可加入并与"空壳"开局；旧 FINISHED 房不摘 → 之后它被回收时会误删新局绑定。
+      for (const pid of playerIds) this._leaveIdleSeatsFor(pid);
       const code = this._genRoomCode();
       const roomId = genId();
       const tc = TIME_CONTROLS[timeControlId] || TIME_CONTROLS[DEFAULT_TIME_CONTROL];
@@ -605,7 +722,7 @@ module.exports = function applyLifecycle(X) {
       };
       // 绑定双方（若在线；不在线则由其主动 joinTournamentMatch 进入）
       const attach = (seat, playerId) => {
-        const clientId = this.playerToClient.get(playerId);
+        const clientId = onlineClients.get(playerId) || null;
         if (clientId) {
           room.players[seat] = { clientId, playerId, name: this._playerName(playerId), connected: true };
           this._bindClient(clientId, roomId, seat);
@@ -615,16 +732,23 @@ module.exports = function applyLifecycle(X) {
       };
       const seatB = Math.random() < 0.5 ? playerIds[0] : playerIds[1];
       const seatW = seatB === playerIds[0] ? playerIds[1] : playerIds[0];
-      attach('b', seatB);
-      attach('w', seatW);
+      // ⚠️ 2026-12-20 顺序修正：必须先 `rooms.set/byCode.set` 再 `attach`。
+      // `attach()` 里的 `_bindClient()` 会 `this._room(roomId)` 取房间写 `playerToClient`/
+      // 更新座位连线；旧顺序在房间入表前 attach → `_bindClient` 找不到 room，整个
+      // `if (room && room.players[seat])` 分支被跳过 → 在线选手的 playerToClient 映射缺失
+      //（之后按 playerId 找他/改绑都拿不到 clientId，只有 `clientToPlayer` 是半套的）。
       this.rooms.set(roomId, room);
       this.byCode.set(code, roomId);
+      attach('b', seatB);
+      attach('w', seatW);
       this._startClock(room);
       this._broadcast(roomId, { type: 'game_start', data: { roomId, code } });
       this._pushState(room);
-      // ⚠️ P1-4（2026-10-10）：离线座位立即启动断线判负计时（同 _startGame 504-509）。
-      // 否则双方都离线时，房间会被 no_members_cleanup 静默销毁且跳过 onMatchFinished，赛程永久卡死。
-      // 断线判负 → _checkGameOver → _finalize → onMatchFinished 推进赛程；宽限期内选手仍可 joinTournamentMatch 回来。
+      // ⚠️ P1-4（2026-10-10）的原始意图：离线座位立即启动断线判负计时（同 _startGame）。
+      // ⚠️ 2026-12-20 备注：`_scheduleDisconnectLoss()` 自 2026-10-11 起对 `tournamentId` 房直接返回
+      //（约战制：赛事局不做断线判负，选手可随时离开/回来，由主办人 void/取消）。
+      // 因此对纯赛事房这里的调用实际是 no-op；Arena 房（tournamentId 为 null）仍会排断线判负。
+      // 保留调用是为了 Arena / 未来放开限制时语义一致；纯赛事房双方都离线时的回收由赛事生命周期负责。
       for (const seat of ['b', 'w']) {
         const p = room.players[seat];
         if (p && !p.connected && !room.game.isGameOver()) {
@@ -805,6 +929,8 @@ module.exports = function applyLifecycle(X) {
       }
       // 进赛事局 = 退出匹配
       this._cancelAllMatchesFor(playerId);
+      // 同一身份的残留等待房/已结束复盘房旧座位一并清理（不动 roomId 这张赛事局）
+      this._leaveIdleSeatsFor(playerId, roomId);
       const p = room.players[seat];
       p.clientId = clientId;
       p.connected = true;

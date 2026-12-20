@@ -11,7 +11,8 @@
 module.exports = {
   _hMove(clientId, player, data) {
     const res = this.rooms.makeMove(clientId, data && data.usi);
-    if (!res.ok) this._error(clientId, res.error || '走子失败');
+    // 超时判负：`makeMove` 已通过 `game_over` + state 推送告知终局，这里不再叠一条"走子失败"toast。
+    if (!res.ok && !res.timedOut) this._error(clientId, res.error || '走子失败');
   },
 
   _hResign(clientId) {
@@ -22,7 +23,8 @@ module.exports = {
   /** 入玉宣言（PLAN §P1 R-d）：玩家申请，服务端按 AJSA 规则权威判定 */
   _hDeclareNyugyoku(clientId) {
     const res = this.rooms.declareNyugyoku(clientId);
-    if (!res.ok) this._error(clientId, res.error);
+    // 与走子同口径：若本次请求触发超时判负，终局已由 game_over/state 推送，不再叠普通错误 toast。
+    if (!res.ok && !res.timedOut) this._error(clientId, res.error);
   },
 
   _hRematch(clientId) {

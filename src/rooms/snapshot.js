@@ -60,6 +60,10 @@ module.exports = function applySnapshot(X) {
         createdAt: room.createdAt,
         timeControl: room.timeControl,
         clock: { ...room.clock },
+        // 这组 clock 读数已经结算到的时刻（`_clockRef`）。恢复时据此把「快照之后直到重启完成」
+        // 的真实经过时间也扣到当前手番头上 —— 否则每 30s 一次的快照最多白送 30s，
+        // 停机期间更是完全不停表（重启即回血）。旧快照没有该字段 → 不做补扣（向后兼容）。
+        clockAt: room._clockRef || Date.now(),
         byoyomi: room.byoyomi,
         curByoyomi: room.curByoyomi ? { ...room.curByoyomi } : null,
         inByoyomi: room.inByoyomi ? { ...room.inByoyomi } : null,
@@ -76,6 +80,13 @@ module.exports = function applySnapshot(X) {
         // 对局数据：startSfen + moves 可完整重放恢复 Game
         startSfen: game.startSfen,
         moves: [...game.moves],
+        // 每手耗时（KIF 消費時間/累計時間）与本局起点（durationSec）：旧快照没存这两项，
+        // 恢复后继续下完的棋谱会丢掉已走手数的用时、并把时长算成整个房龄（createdAt 起）。
+        moveTimes: [...(room.moveTimes || [])],
+        gameStartedAt: room.gameStartedAt || room.createdAt || Date.now(),
+        // 当前手开始思考的时刻（lastMoveTs）与活跃时刻：恢复后续算"本手耗时"/清理 TTL 用
+        lastMoveTs: room.lastMoveTs || null,
+        lastActiveAt: room.lastActiveAt || Date.now(),
         result: game.result,
         resultDetail: game.resultDetail,
         // 玩家（仅持久身份，不存 clientId）
@@ -126,13 +137,13 @@ module.exports = function applySnapshot(X) {
      * 玩家重连时由 protocol.reconnect 找到恢复的房间。
      * @returns {number} 恢复的房间数
      */
-    restoreSnapshots() {
+    restoreSnapshots(now = Date.now()) {
       let restored = 0;
       let snapshots = [];
       try { snapshots = require('../storage').listGameSnapshots(); } catch (_) { return 0; }
       for (const { roomId, data } of snapshots) {
         try {
-          const room = this._restoreRoom(data);
+          const room = this._restoreRoom(data, now);
           if (!room) { this._clearSnapshot(roomId); continue; }
           this.rooms.set(room.id, room);
           this.byCode.set(room.code, room.id);
@@ -164,20 +175,35 @@ module.exports = function applySnapshot(X) {
             continue;
           }
           if (room.status === 'PLAYING') {
-            this._startClock(room);
+            // ⚠️ 2026-12-20：走法重放后局面已分胜负（如最后一手将死/千日手），或停机期间棋钟已耗尽
+            // → 恢复时必须直接走统一结算出口，而不是塞进时钟/等着 60s 断线自愈：
+            // 旧实现会把这类房间恢复成 PLAYING 且不排任何计时（game.isGameOver() 为真时也不排断线计时），
+            // 变成永远结束不了、快照永久残留的幽灵局。
+            if (room.game.isGameOver()) {
+              log.info('rooms', `恢复局 ${room.id}（${room.code}）恢复时已终局（${room.game.resultDetail || '终局'}），直接结算`);
+              this._checkGameOver(room);
+              restored++;
+              continue;
+            }
+            this._startClock(room, now);
             const offlineSeats = [];
+            const timedSeats = [];
             for (const seat of ['b', 'w']) {
               const p = room.players[seat];
               if (p && p.connected === false && !room.game.isGameOver()) {
                 this._scheduleDisconnectLoss(room.id, seat);
                 offlineSeats.push(seat);
+                // 赛事对局按约战制不做断线判负（_scheduleDisconnectLoss 对 tournamentId 直接返回），
+                // 日志只把**真的排上计时**的座位算进去，避免排障时误以为已排自愈。
+                if ((this._disconnectTimers.get(room.id) || new Map()).has(seat)) timedSeats.push(seat);
               }
             }
             // 可观测：恢复局的**座位连接态**与是否已排**自愈计时**（排障时一眼看出谁没回来）
             log.info('rooms', `恢复局 ${room.id}（${room.code}）`
               + ` b=${room.players.b && room.players.b.connected ? 'on' : 'off'}`
               + ` w=${room.players.w && room.players.w.connected ? 'on' : 'off'}`
-              + (offlineSeats.length ? `，已为 ${offlineSeats.join('/')} 排自愈计时` : ''));
+              + (offlineSeats.length ? `，离线座位 ${offlineSeats.join('/')}` : '')
+              + (timedSeats.length ? `，已排自愈计时 ${timedSeats.join('/')}` : ''));
           }
           restored++;
         } catch (err) {
@@ -188,8 +214,12 @@ module.exports = function applySnapshot(X) {
       return restored;
     },
 
-    /** 从快照重建房间对象（Game 用 startSfen+moves 重放） */
-    _restoreRoom(snap) {
+    /**
+     * 从快照重建房间对象（Game 用 startSfen+moves 重放）。
+     * @param {object} snap
+     * @param {number} [now] 仅测试/恢复用："恢复时刻"（用于结算停机期间经过的棋钟时间）
+     */
+    _restoreRoom(snap, now = Date.now()) {
       if (!snap || !snap.id) return null;
       const game = newGame(snap.startSfen || STARTING_SFEN, [
         snap.players && snap.players.b ? snap.players.b.name : '先手',
@@ -217,8 +247,11 @@ module.exports = function applySnapshot(X) {
         byoyomi: snap.byoyomi || 0,
         curByoyomi: snap.curByoyomi ? { ...snap.curByoyomi } : { b: 0, w: 0 },
         inByoyomi: snap.inByoyomi ? { ...snap.inByoyomi } : { b: false, w: false },
-        lastMoveTs: Date.now(),
-        lastActiveAt: Date.now(),
+        // 每手耗时 / 本局起点 / 当前手开始时刻：旧快照缺省时退回兼容值
+        moveTimes: Array.isArray(snap.moveTimes) ? [...snap.moveTimes] : [],
+        gameStartedAt: snap.gameStartedAt || snap.createdAt || now,
+        lastMoveTs: snap.lastMoveTs || now,
+        lastActiveAt: snap.lastActiveAt || now,
         result: snap.result || null,
         resultDetail: snap.resultDetail || null,
         rated: snap.rated !== false,
@@ -229,6 +262,20 @@ module.exports = function applySnapshot(X) {
         tournamentId: snap.tournamentId || null,
         arenaId: snap.arenaId || null,
       };
+      // 棋钟补扣：快照的 clock 读数对应 `clockAt` 时刻；从那一刻到恢复时刻的真实经过时间
+      // （含正常快照间隔内的零头 + 停机时长）继续记到当前手番。若因此耗尽 → 直接判時間切れ，
+      // 由 restoreSnapshots 检测 game.isGameOver() 后走 _checkGameOver 结算。
+      const clockAt = Number(snap.clockAt);
+      const elapsed = Number.isFinite(clockAt) && clockAt > 0 ? Math.max(0, now - clockAt) : 0;
+      if (elapsed > 0 && !game.isGameOver()) {
+        const { expired } = this._chargeClock(room, elapsed);
+        if (expired) {
+          game.result = game.turn === 'b' ? 'w' : 'b';
+          game.resultDetail = '時間切れ';
+        }
+      }
+      // 恢复完成后，后续的 tick/走子从 `now` 起算（不重复扣同一段时间）
+      room._clockRef = now;
       return room;
     },
   });

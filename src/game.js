@@ -9,6 +9,8 @@
  *  2. 升变候选：为每个 from→to 判断是否存在"成 / 不成"两种走法。
  *  3. 结果判定：王手、将死、千日手、入玉（持将棋）。
  *  4. 局面快照：输出前端渲染所需的统一结构。
+ *  5. 轻量重放：`applyMoveFast` / `replayMoves` 与 `applyMove` 共用同一套走法校验与落子，
+ *     但把「逐手枚举全部合法着法」省掉、改为增量千日手检测；供练习/复盘/快照恢复使用。
  *
  * 对外只暴露 USI 走法字符串，前端不直接触碰 shogi.js。
  */
@@ -20,6 +22,17 @@ const {
 } = require('./coords');
 
 const STARTING_SFEN = 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1';
+
+/**
+ * 取 SFEN 末位的手数（下一手序号）；缺省/非法时按 1。
+ * 标准 SFEN 第 4 段表示「下一手序号」，用于 `state().sfen` 与回放/分享时的局面编号。
+ * 注意：千日手 key 比较时始终去掉末位手数，绝不受此影响。
+ */
+function parseSfenMoveNumber(sfen) {
+  const m = /(?:^|\s)(\d+)\s*$/.exec(String(sfen == null ? '' : sfen).trim());
+  const n = m ? parseInt(m[1], 10) : 1;
+  return Number.isFinite(n) && n >= 1 ? n : 1;
+}
 
 // shogi.js Kind 与中文/英文名称、CSA 符号映射
 const KIND_NAME = {
@@ -55,10 +68,17 @@ function findKing(shi, color) {
  * @param {{type:string, from?:string, to:string, promote?:boolean, piece?:string}} mv 待验证走法
  */
 function isMoveLegal(shi, mv, noUchifuzume = false) {
+  if (!shi || !mv || typeof mv !== 'object') return false;
+  if (mv.type !== 'move' && mv.type !== 'drop') return false;
   // 服务端权威（Bug1）：shogi.js 的 `move(..., promote=true)` 会**无条件升变**、不做任何
   // 合法性校验。因此「无权升变却请求升变」必须在执行前拦下——否则手工构造的 USI
   // 能让金/王/已成子升变，甚至让阵外→阵外的移动凭空升变。
   if (!promotionAllowed(shi, mv)) return false;
+  // 行き所のない駒（歩/香到底线、桂到最下两段）必须升变：shogi.js 的 move(..., false)
+  // 对此类着法会**静默自动升变**，不报错。若不在 isMoveLegal 里拦下，就会与
+  // legalMovesUsi / applyMove 的口径不一致（isMoveLegal 说合法，applyMove 却拒绝）。
+  // 规则只有一处实现：lacksRequiredPromotion，applyMove 用的也是它（保留专属报错文案）。
+  if (lacksRequiredPromotion(shi, mv)) return false;
   const clone = cloneBoard(shi);
   try {
     if (mv.type === 'drop') {
@@ -69,7 +89,12 @@ function isMoveLegal(shi, mv, noUchifuzume = false) {
       // 故在此补上。规则定义：打的这枚歩若直接造成对手詰み（被将且无任何合法应对），该打歩非法。
       // ⚠️ noUchifuzume 用于断掉递归：isCheckmate 枚举对手应对时会再进 isMoveLegal，
       //    若那层又查打歩詰会无限嵌套——打歩詰只需判一层，故枚举时置 true。
-      if (!noUchifuzume && DROP_TO_KIND[mv.piece] === 'FU' && isCheckmate(clone)) {
+      // ⚠️ 打ち歩詰め的定义是「**打出的歩**将军且造成无法解消的詰み」。必须确认是这枚
+      //    歩本身在将军：若原局面里对方早已被别的棋子将军（只可能来自非法 SFEN），
+      //    打一枚不将军的歩凑成「无步可走」并不属于打歩詰め，不应禁止。
+      if (!noUchifuzume && DROP_TO_KIND[mv.piece] === 'FU'
+        && pawnDropGivesCheck(clone, to, oppositeColor(clone.turn))
+        && isCheckmate(clone)) {
         return false;
       }
     } else {
@@ -203,6 +228,139 @@ function mustPromote(rawKind, toY, color) {
   return false;
 }
 
+/**
+ * 待验证着法是否属于「行き所のない駒」的不成请求：未成の歩/香/桂 走到（或打到）
+ * 己方底线/最下两段时必须升变。`isMoveLegal` 与 `applyMove` 共用，保证口径唯一。
+ * 已成子（と金/成香/成桂）不受此限（它们走到底线是合法着法，见 R-b 回归）。
+ *
+ * @param {Shogi} shi 局面
+ * @param {{type:string, from?:string, to:string, promote?:boolean}} mv
+ * @returns {boolean} true = 这是必须升变却请求不升变的着法
+ */
+function lacksRequiredPromotion(shi, mv) {
+  if (!mv || mv.type !== 'move' || mv.promote) return false;
+  let from; let to;
+  try {
+    from = usiSquareToXY(mv.from);
+    to = usiSquareToXY(mv.to);
+  } catch (_) {
+    return false; // 非法坐标交给后续解析/执行分支拒绝
+  }
+  const piece = shi.get(from.x, from.y);
+  if (!piece || piece.color !== shi.turn) return false;
+  if (Piece.isPromoted(piece.kind)) return false;
+  return mustPromote(Piece.unpromote(piece.kind), to.y, piece.color);
+}
+
+/**
+ * 刚打下的歩（位于 `to`，打入方为 `moverColor`）是否正在直接将军。
+ * 仅用于打ち歩詰め判定：歩的攻击是正前方一格（先手 y-1 / 后手 y+1）。
+ *
+ * @param {Shogi} shi 打入后的局面
+ * @param {{x:number, y:number}} to 歩的落点
+ * @param {Color} moverColor 打入方颜色
+ */
+function pawnDropGivesCheck(shi, to, moverColor) {
+  const king = findKing(shi, oppositeColor(moverColor));
+  if (!king) return false;
+  const dy = moverColor === Color.Black ? -1 : 1;
+  return king.x === to.x && king.y === to.y + dy;
+}
+
+/** 千日手判定用的局面 key：盘面 + 手番 + 双方持驹（SFEN 去掉末位手数）。 */
+function repetitionKeyOf(shi) {
+  return shi.toSFENString().replace(/\s+\d+\s*$/, '');
+}
+
+/**
+ * 增量千日手追踪器（`detectRepetition` 与 `applyMoveFast` / `replayMoves` 共用同一份判定）。
+ *
+ * 记录从 startSfen 起（含初始局面）每个局面出现于第几手之后，以及每一手是否将军。
+ * 规则（日本将棋连盟对局规则第 10 条第 10 项、CSA 第 27 条）：
+ *   - 同一局面（盘面 + 双方持驹 + 手番）第 4 次出现 → 千日手成立；
+ *   - 若历史上多个局面都满 4 次，取「第 4 次出现最早」的那个作为成立局面；
+ *   - 看「该局面第 1 次与第 4 次出现之间」的全部着法：若恰有一方每一步都将军，
+ *     该方连续王手负；否则（含双方都每步将军的罕见情形）为普通千日手（和棋）。
+ */
+class RepetitionTracker {
+  /**
+   * @param {string} startSfen
+   * @param {string[]} [moves] 已经走过的着法（完整重放以建立计数；非法历史会抛错）
+   */
+  constructor(startSfen, moves = []) {
+    this.startSfen = startSfen;
+    this.size = 0;
+    this.positions = new Map(); // key -> number[]（出现于第几手之后；0 = 初始局面）
+    this.steps = [];            // 第 i 手：{ mover:'b'|'w', gaveCheck:boolean }
+    const replay = new Shogi();
+    replay.initializeFromSFENString(startSfen);
+    this.positions.set(repetitionKeyOf(replay), [0]);
+    for (let i = 0; i < moves.length; i++) {
+      const mover = replay.turn === Color.Black ? 'b' : 'w';
+      const mv = parseUsiMove(moves[i]);
+      if (mv.type === 'drop') {
+        const to = usiSquareToXY(mv.to);
+        replay.drop(to.x, to.y, DROP_TO_KIND[mv.piece]);
+      } else {
+        const from = usiSquareToXY(mv.from);
+        const to = usiSquareToXY(mv.to);
+        replay.move(from.x, from.y, to.x, to.y, mv.promote);
+      }
+      // 走完后手番交给对方 → 对方若被将，说明这一步是将军
+      this.record(mover, replay.isCheck(replay.turn), repetitionKeyOf(replay));
+    }
+  }
+
+  /**
+   * 追加一手（已落子后的局面信息）。
+   * @param {'b'|'w'} mover 刚走子的一方
+   * @param {boolean} gaveCheck 该手是否将军（走完后对方被将）
+   * @param {string} key 走完后的局面 key
+   */
+  record(mover, gaveCheck, key) {
+    this.size += 1;
+    this.steps.push({ mover, gaveCheck });
+    let list = this.positions.get(key);
+    if (!list) { list = []; this.positions.set(key, list); }
+    list.push(this.size);
+  }
+
+  /**
+   * @returns {{repeated:boolean, perpCheckBy:('b'|'w'|null)}} perpCheckBy = 连续王手的那一方
+   */
+  result() {
+    // 正常逐手判定时，只有「刚走到」的局面才可能刚满 4 次；但若调用方在终局后仍追加了
+    // 走法再事后调用，可能有多个局面都出现 ≥4 次。此时取**第 4 次出现最早**的 key ——
+    // 那才是实际最先成立的千日手，与逐手 updateResult 的结论一致。
+    let first = -1;
+    let fourth = Infinity;
+    for (const list of this.positions.values()) {
+      if (list.length < 4) continue;
+      const f = list[0]; // 该 key 首次出现
+      const t = list[3]; // 该 key 第 4 次出现
+      if (t < fourth || (t === fourth && f < first)) { first = f; fourth = t; }
+    }
+    if (first < 0) return { repeated: false, perpCheckBy: null };
+
+    const movesBy = { b: 0, w: 0 };
+    const checksBy = { b: 0, w: 0 };
+    for (let i = first; i < fourth; i++) {
+      const s = this.steps[i];
+      if (!s) continue;
+      movesBy[s.mover] += 1;
+      if (s.gaveCheck) checksBy[s.mover] += 1;
+    }
+    const perpB = movesBy.b > 0 && checksBy.b === movesBy.b;
+    const perpW = movesBy.w > 0 && checksBy.w === movesBy.w;
+    // 仅当「一方每步都将军、另一方不是」才认定为连续王手；双方都满足（罕见）按普通千日手处理
+    /** @type {null|'b'|'w'} */
+    let perpCheckBy = null;
+    if (perpB && !perpW) perpCheckBy = 'b';
+    else if (perpW && !perpB) perpCheckBy = 'w';
+    return { repeated: true, perpCheckBy };
+  }
+}
+
 class Game {
   constructor(startSfen = STARTING_SFEN, names = ['先手', '後手']) {
     this.startSfen = startSfen;
@@ -212,7 +370,11 @@ class Game {
       this.shogi.initializeFromSFENString(startSfen);
     } catch (err) {
       this.shogi = new Shogi(); // 兜底回平手
+      // 回退时把起点 SFEN 一并归一到 STARTING_SFEN：否则 startSfen 是坏串而盘面是平手，
+      // 之后按 startSfen+moves 重放（快照/复盘）会对不上，千日手重放也会直接失效。
+      this.startSfen = STARTING_SFEN;
     }
+    this.startMoveNumber = parseSfenMoveNumber(this.startSfen);
     this.moves = [];            // USI 走法历史
     this.result = null;         // 'b' | 'w' | '-' | null
     // ⚠️ 2026-10-02 体验修复（零散笔误）：原注释只列到 '入玉'，而实现写的是 '入玉宣言'
@@ -285,37 +447,35 @@ class Game {
    */
   promotionChoice(from, to) {
     const cands = this.legalTargets(from).filter((t) => t.to === to);
-    const usis = cands.map((c) => c.usi);
-    if (usis.length >= 2) return usis;
+    const plain = cands.filter((c) => !c.promote).map((c) => c.usi);
+    const promoted = cands.filter((c) => c.promote).map((c) => c.usi);
+    // 返回顺序按文档约定：[不成usi, 成usi]。此前按 candidateMovesFrom 的生成顺序
+    // 直接返回，实际是 [成, 不成]，与 JSDoc 相反（调用方若按 [0]/[1] 取会用反）。
+    if (plain.length && promoted.length) return [...plain, ...promoted];
+    if (cands.length >= 2) return cands.map((c) => c.usi);
     return null;
   }
 
   /**
-   * 执行一步走子。
+   * 走法校验 + 落子 + 历史记录（不判定结果）。
+   *
+   * `applyMove` 与 `applyMoveFast` 共用这一份实现，保证两个入口的合法性口径完全一致：
+   * 强制升变 / 升变权限 / 王手自杀 / 打步诘 / 二步 / 行き所のない駒。
+   * 失败时保证局面、手番、moves、lastMove、result 均不被改动。
+   *
    * @param {string} usi
    * @returns {{ok:boolean, error?:string}}
    */
-  applyMove(usi) {
+  _applyValidatedMove(usi) {
     let mv;
     try { mv = parseUsiMove(usi); } catch (_) { return { ok: false, error: '无法解析走法' }; }
     // 强制升变校验（R-b）：歩/香 到底线、桂 到最下两段时必须带 '+'。
     // 防御性校验——正常前端只会发候选走法（已过滤过），此处拦的是手工构造的 USI。
-    if (mv.type === 'move' && !mv.promote) {
-      const from = usiSquareToXY(mv.from);
-      const to = usiSquareToXY(mv.to);
-      const piece = this.shogi.get(from.x, from.y);
-      // ⚠️ **已成子要排除**（2026-09-20 修）：と金/成香/成桂 不能再升变，
-      // "强制升变"规则对它们根本不适用。但 `mustPromote` 看的是**原始种类**
-      // （`Piece.unpromote(piece.kind)`），拿已成子去问必然得到"必须升变" ——
-      // 于是把「と金进底线」这种**终盘常见**的合法着法判成非法：
-      // 前端 `candidateMovesFrom` 明确把已成子排除在 `canPromote` 之外（只给"不成"一种），
-      // 玩家点了却被服务端拒绝，还回一句对と金毫无意义的"该棋子必须升变"。
-      // 两处口径必须一致：这里加的条件与 `candidateMovesFrom` 的 `canPromote` 同源。
-      if (piece && piece.color === this.shogi.turn
-        && !Piece.isPromoted(piece.kind)
-        && mustPromote(Piece.unpromote(piece.kind), to.y, piece.color)) {
-        return { ok: false, error: '该棋子走到此位置必须升变' };
-      }
+    // ⚠️ **已成子要排除**（2026-09-20 修）：と金/成香/成桂 走底线是合法着法，不适用强制升变。
+    // 规则统一由 `lacksRequiredPromotion` 判断（`isMoveLegal` 也调用它，避免口径漂移）；
+    // 这里先拦一道是为了保留专属报错文案。
+    if (lacksRequiredPromotion(this.shogi, mv)) {
+      return { ok: false, error: '该棋子走到此位置必须升变' };
     }
     // 合法性校验（含王手过滤）
     if (!isMoveLegal(this.shogi, mv)) {
@@ -335,7 +495,69 @@ class Game {
     }
     this.moves.push(usi);
     this.lastMove = usi;
+    return { ok: true };
+  }
+
+  /**
+   * 执行一步走子并判定结果（正式对局入口）。
+   * @param {string} usi
+   * @returns {{ok:boolean, error?:string}}
+   */
+  applyMove(usi) {
+    const r = this._applyValidatedMove(usi);
+    if (!r.ok) return r;
     this.updateResult();
+    return { ok: true };
+  }
+
+  /**
+   * 轻量走子（练习 / 复盘 / 快照等「从 startSfen + moves 重放」的高频场景）：
+   *  - 走法校验、落子、历史记录与 `applyMove` 完全同一实现（`_applyValidatedMove`）；
+   *  - **不**做将死/困毙的全量合法着法枚举（那是 `updateResult` 的职责，重放结束调用一次即可）；
+   *  - 但每手以增量方式维护千日手计数，一旦成立千日手 / 连续王手千日手就立即定终局
+   *    （与 `updateResult` 的 `detectRepetition` 共用 `RepetitionTracker`，口径唯一）；
+   *  - 已终局（含前一手刚成的千日手）后再走 → 拒绝；因此可识别「终局后还有后续着法」的非法历史；
+   *  - 若历史与 `applyMove` 混用，会在下一次调用时自动从 startSfen+moves 重建计数。
+   *
+   * ⚠️ 本方法不判定「将死 / 困毙」：若当前局面已无合法着法，下一手会因走法校验失败被拒；
+   *    需要最终结果时请调用 `updateResult()`（`replayMoves` 已代为调用一次）。
+   *
+   * @param {string} usi
+   * @returns {{ok:boolean, error?:string}}
+   */
+  applyMoveFast(usi) {
+    if (this.result) return { ok: false, error: '对局已结束' };
+    const r = this._applyValidatedMove(usi);
+    if (!r.ok) return r;
+
+    let tracker = this._repTracker;
+    if (!tracker || tracker.startSfen !== this.startSfen || tracker.size !== this.moves.length - 1) {
+      // 首次调用 / 之前混用过普通 applyMove / startSfen 被改写 → 从完整历史重建一次
+      try {
+        tracker = new RepetitionTracker(this.startSfen, this.moves);
+      } catch (_) {
+        this._repTracker = null;
+        return { ok: true }; // 历史无法重放（不应发生）：不做千日手判定，不影响本手
+      }
+    } else {
+      // 增量：走完后手番交给对方；对方被将 ⇔ 刚走的一方将军
+      tracker.record(
+        this.shogi.turn === Color.Black ? 'w' : 'b',
+        this.shogi.isCheck(this.shogi.turn),
+        repetitionKeyOf(this.shogi),
+      );
+    }
+    this._repTracker = tracker;
+    const ev = tracker.result();
+    if (ev.repeated) {
+      if (ev.perpCheckBy) {
+        this.result = ev.perpCheckBy === 'b' ? 'w' : 'b';
+        this.resultDetail = '連続王手の千日手';
+      } else {
+        this.result = '-';
+        this.resultDetail = '千日手';
+      }
+    }
     return { ok: true };
   }
 
@@ -343,6 +565,9 @@ class Game {
    * 判定并更新结果。
    */
   updateResult() {
+    // 对局一旦结束（詰み / 困毙 / 千日手 / 投了 / 入玉宣言），结果即固定：
+    // 低层 applyMove 为兼容回放仍允许在终局后继续落子，但绝不能把既有 result 清空或改判。
+    if (this.result) return;
     const color = this.shogi.turn; // 当前轮到的一方
     const opp = oppositeColor(color);
 
@@ -393,72 +618,25 @@ class Game {
    * 在此基础上区分：
    *  - 这 4 次之间的走子里，**同一方每一步都在将军**（另一方不满足）→ 连续王手千日手
    *  - 否则为普通千日手
+   * 若有多个局面都出现 ≥4 次（只可能来自终局后追加的走法），取「第 4 次出现最早」者；
+   * 实现集中在 RepetitionTracker，与 applyMoveFast / replayMoves 共用同一份判定。
    *
    * @returns {{repeated:boolean, perpCheckBy:('b'|'w'|null)}} perpCheckBy = 连续王手的那一方
    */
   detectRepetition() {
-    const replay = new Shogi();
     try {
-      replay.initializeFromSFENString(this.startSfen);
+      return new RepetitionTracker(this.startSfen, this.moves).result();
     } catch (_) {
       return { repeated: false, perpCheckBy: null };
     }
-    const keyOf = (shi) => shi.toSFENString().replace(/ \d+$/, ''); // 去掉手数字段
-    const positions = new Map(); // key -> [{ index }]（出现位置）
-    const steps = [];            // 第 i 步：{ mover, gaveCheck }
-    positions.set(keyOf(replay), [{ index: 0 }]);
-
-    for (let i = 0; i < this.moves.length; i++) {
-      const mv = parseUsiMove(this.moves[i]);
-      const mover = replay.turn === Color.Black ? 'b' : 'w';
-      try {
-        if (mv.type === 'drop') {
-          const to = usiSquareToXY(mv.to);
-          replay.drop(to.x, to.y, DROP_TO_KIND[mv.piece]);
-        } else {
-          const from = usiSquareToXY(mv.from);
-          const to = usiSquareToXY(mv.to);
-          replay.move(from.x, from.y, to.x, to.y, mv.promote);
-        }
-      } catch (_) {
-        return { repeated: false, perpCheckBy: null };
-      }
-      // 走完后手番交给对方 → 对方若被将，说明这一步是将军
-      const gaveCheck = replay.isCheck(replay.turn);
-      steps.push({ mover, gaveCheck });
-      const key = keyOf(replay);
-      if (!positions.has(key)) positions.set(key, []);
-      positions.get(key).push({ index: i + 1 });
-    }
-
-    for (const list of positions.values()) {
-      if (list.length < 4) continue;
-      const first = list[0].index;   // 首次出现（步数位置）
-      const fourth = list[3].index;  // 第 4 次出现
-      const movesBy = { b: 0, w: 0 };
-      const checksBy = { b: 0, w: 0 };
-      for (let i = first; i < fourth; i++) {
-        const s = steps[i];
-        if (!s) continue;
-        movesBy[s.mover] += 1;
-        if (s.gaveCheck) checksBy[s.mover] += 1;
-      }
-      const perpB = movesBy.b > 0 && checksBy.b === movesBy.b;
-      const perpW = movesBy.w > 0 && checksBy.w === movesBy.w;
-      // 仅当「一方每步都将军、另一方不是」才认定为连续王手；双方都满足（罕见）按普通千日手处理
-      /** @type {null|'b'|'w'} */
-      let perpCheckBy = null;
-      if (perpB && !perpW) perpCheckBy = 'b';
-      else if (perpW && !perpB) perpCheckBy = 'w';
-      return { repeated: true, perpCheckBy };
-    }
-    return { repeated: false, perpCheckBy: null };
   }
 
   /**
    * 认输（当前手番方认输）。
    */
   resign() {
+    // 已终局的对局不得被再次认输覆盖结果（例如千日手和棋后误点认输不应改判胜负）。
+    if (this.result) return;
     const color = this.shogi.turn;
     this.result = color === Color.Black ? 'w' : 'b';
     this.resultDetail = '投了';
@@ -495,7 +673,10 @@ class Game {
       rows.push(row);
     }
     return {
-      sfen: shi.toSFENString(),
+      // 标准 SFEN 末位是「下一手序号」：初始 = startSfen 手数，每落一手 +1。
+      // 旧实现恒传默认值 1，导致第 N 手后的快照/分享 SFEN 手数永远为 1（复盘/分享错位）。
+      // 千日手 key 始终忽略手数，不受影响。
+      sfen: shi.toSFENString(this.startMoveNumber + this.moves.length),
       turn: this.turn,
       board: rows,
       hands: this.hands(),
@@ -559,6 +740,7 @@ class Game {
    * @returns {{ok:boolean, reason?:string, points?:number, count?:number}}
    */
   canDeclareNyugyoku(color) {
+    if (color !== 'b' && color !== 'w') return { ok: false, reason: '无效的宣言方' };
     const shi = this.shogi;
     const col = color === 'b' ? Color.Black : Color.White;
     if (this.result) return { ok: false, reason: '对局已结束' };
@@ -619,12 +801,67 @@ function newGame(startSfen = STARTING_SFEN, names = ['先手', '後手']) {
   return new Game(startSfen, names);
 }
 
+/**
+ * 官方轻量重放入口：从 `startSfen` 逐手校验并落子，返回重放后的 Game。
+ *
+ * 用途：练习棋盘、快照恢复、复盘回放等「已有完整 moves、需要重建局面」的场景。
+ * - 走法校验/落子与 `applyMove` 完全同一实现（`_applyValidatedMove`）：强制升变、升变权限、
+ *   王手自杀、打步诘、二步、行き所のない駒全部一致；
+ * - 中途每手只做增量千日手检测（不枚举全部合法着法）；千日手 / 连续王手千日手一旦成立，
+ *   若历史里还有后续着法则判定为非法（ok:false）——不会让「终局后还继续走」的历史混过去；
+ * - 将死/困毙不需要中途枚举：终局后的下一手必然无合法着法，会在那一手被拒绝；
+ * - 最后统一调用一次 `updateResult()` 做完整判定（詰み / 困毙 / 千日手）。
+ *
+ * 与「`newGame` 后逐手 `applyMove`」的最终 result/resultDetail 完全一致，但快得多。
+ *
+ * @param {string[]} moves USI 着法数组（不会被修改）
+ * @param {string} [startSfen=STARTING_SFEN]
+ * @param {string[]} [names=['先手', '後手']]
+ * @returns {{ok:true, game:Game}|{ok:false, error:string, index:number, game:Game|null}}
+ *   index = 出错着法的 0-based 下标；-1 表示参数或起始局面错误。
+ */
+function replayMoves(moves, startSfen = STARTING_SFEN, names = ['先手', '後手']) {
+  if (!Array.isArray(moves)) {
+    return { ok: false, error: '着法记录必须是数组', index: -1, game: null };
+  }
+  const game = new Game(startSfen, names);
+  // Game 对无法解析的 SFEN 会兜底回平手并把 startSfen 归一为 STARTING_SFEN；
+  // 重放入口不能把坏起点静默当成平手（那会重放出另一盘棋）。
+  if (game.startSfen !== startSfen) {
+    return { ok: false, error: '起始局面 SFEN 无效', index: -1, game: null };
+  }
+  for (let i = 0; i < moves.length; i++) {
+    if (game.isGameOver()) {
+      return {
+        ok: false,
+        error: `对局已在第 ${game.moves.length} 手结束，之后仍有走法`,
+        index: i,
+        game,
+      };
+    }
+    const r = game.applyMoveFast(moves[i]);
+    if (!r.ok) {
+      return {
+        ok: false,
+        error: `第 ${i + 1} 手（${String(moves[i])}）非法：${r.error || '非法走法'}`,
+        index: i,
+        game,
+      };
+    }
+  }
+  game.updateResult(); // 最终一次完整判定：詰み / 困毙（千日手已由 applyMoveFast 判出并冻结）
+  return { ok: true, game };
+}
+
 module.exports = {
   Game,
   newGame,
+  replayMoves,
   STARTING_SFEN,
   KIND_NAME,
   kindToString,
   // 供单测直接验证「服务端升变合法性」这条不变量（Bug1）
   isMoveLegal,
+  // 供规则测试直接构造/核对千日手窗口与优先级（正常调用请用 detectRepetition / replayMoves）
+  RepetitionTracker,
 };

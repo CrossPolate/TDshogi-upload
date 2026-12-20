@@ -21,64 +21,60 @@
     title: 'TDShogi · 在线将棋对战平台',
 
     render() {
-      // —— 原 index.html 的 <main class="container"> … </main> 主体，逐字保留 ——
       return `
-  <main class="container">
+  <main class="container dojo-home">
     <!-- Hero 区 -->
     <section class="hero">
-      <h1 class="hero-title">天锻将棋 道场</h1>
+      <div class="dojo-kicker" aria-hidden="true">TD SHOGI  &nbsp; / &nbsp;  DOJO</div>
+      <h1 class="hero-title">天锻将棋道场</h1>
       <p class="hero-sub">日本将棋 · 在线实时对战 · 免注册即刻对局</p>
       <div class="hero-actions">
-        <a class="btn btn-primary btn-lg" href="lobby.html">⚔️ 开始对局</a>
-        <button class="btn btn-ghost btn-lg" id="btnRandomWatch">🎲 随机观战</button>
+        <a class="btn btn-primary btn-lg" href="lobby.html"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#play"/></svg>开始对局</a>
+        <button class="btn btn-ghost btn-lg" id="btnRandomWatch"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#watch"/></svg>随机观战</button>
       </div>
     </section>
 
     <!-- 平台数据条 -->
     <section class="live-strip" id="statStrip" aria-label="平台实时数据">
-      <div class="live-pill"><span class="dot"></span>在线<span class="num" id="statOnline">–</span></div>
-      <div class="live-pill">⚔️ 对局中<span class="num" id="statPlaying">–</span></div>
-      <div class="live-pill">🕐 等待对局<span class="num" id="statWaiting">–</span></div>
-      <div class="live-pill">🎤 复盘中<span class="num" id="statReviewing">–</span></div>
-      <div class="live-pill">📜 累计棋谱<span class="num" id="statRecords">–</span></div>
+      <div class="live-pill"><span><span class="dot"></span>在线</span><span class="num" id="statOnline">–</span></div>
+      <div class="live-pill"><span>对局中</span><span class="num" id="statPlaying">–</span></div>
+      <div class="live-pill"><span>等待对局</span><span class="num" id="statWaiting">–</span></div>
+      <div class="live-pill"><span>复盘中</span><span class="num" id="statReviewing">–</span></div>
+      <div class="live-pill"><span>累计棋谱</span><span class="num" id="statRecords">–</span></div>
     </section>
+
+    <div class="home-status" id="homeStatus" role="status" aria-live="polite" hidden></div>
+
+    <div class="dojo-portals">
+      <a class="card" href="practice.html">
+        <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#play"/></svg>
+        <span><strong>练习棋盘</strong><small>同屏对弈，随时悔棋</small></span>
+      </a>
+      <a class="card" href="tournaments.html">
+        <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#cup"/></svg>
+        <span><strong>棋手赛事</strong><small>查看赛程、报名与对阵</small></span>
+      </a>
+      <a class="card" href="gallery.html">
+        <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#book"/></svg>
+        <span><strong>棋谱广场</strong><small>浏览公开棋谱，逐手复盘</small></span>
+      </a>
+      <a class="card" href="profile.html">
+        <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#player"/></svg>
+        <span><strong>个人主页</strong><small>管理账号、战绩与装扮</small></span>
+      </a>
+    </div>
 
     <!-- 主内容 + 侧栏 两栏 Dashboard -->
     <div class="dash-grid">
       <!-- 左：主内容 -->
       <div class="dash-main">
-        <!-- 新手三步引导 -->
-        <section class="section-block" aria-label="三步开始">
-          <div class="section-title">三步开始你的将棋之旅</div>
-          <div class="steps-grid">
-            <a class="card step-card" href="lobby.html">
-              <span class="step-no">STEP 1</span>
-              <div class="step-emoji">⚔️</div>
-              <div class="step-title">立即开局</div>
-              <div class="step-desc">无需注册，打开就能玩。快速匹配在线对手，或生成房间码邀请好友来一局。</div>
-            </a>
-            <a class="card step-card" href="profile.html">
-              <span class="step-no">STEP 2</span>
-              <div class="step-emoji">🔐</div>
-              <div class="step-title">登记账号</div>
-              <div class="step-desc">注册正式账号，ELO 评级、胜绩与全部棋谱永久保存，游客数据可一键升级迁移。</div>
-            </a>
-            <a class="card step-card" href="profile.html#records">
-              <span class="step-no">STEP 3</span>
-              <div class="step-emoji">📈</div>
-              <div class="step-title">复盘精进</div>
-              <div class="step-desc">每局自动存为标准 KIF/CSA 棋谱，复盘器支持书签、评论与变着研究。</div>
-            </a>
-          </div>
-        </section>
-
         <!-- 最新对局战报 -->
         <section class="card pad-card">
-          <div class="section-title">
+          <h2 class="section-title">
             <span>最新对局战报</span>
             <span class="spacer"></span>
             <a class="section-link" href="profile.html#records">查看我的棋谱 →</a>
-          </div>
+          </h2>
           <div id="recentBattles"></div>
         </section>
       </div>
@@ -87,35 +83,41 @@
       <aside class="dash-side">
         <!-- 系统公告 -->
         <section class="card pad-card">
-          <div class="section-title">系统公告</div>
+          <h2 class="section-title">系统公告</h2>
           <div id="announcements"></div>
         </section>
 
         <!-- ELO 排行榜 -->
         <section class="card pad-card">
-          <div class="section-title">ELO 排行榜</div>
-          <div id="leaderboard"></div>
+          <h2 class="section-title">ELO 排行榜</h2>
+          <div class="lb-tabs" id="leaderboardTabs" role="tablist" aria-label="排行榜时制">
+            <button type="button" class="lb-tab active" id="lbTabOverall" data-lb-category="overall" role="tab" aria-selected="true" aria-controls="leaderboard">总榜</button>
+            <button type="button" class="lb-tab" id="lbTabStandard" data-lb-category="standard" role="tab" aria-selected="false" aria-controls="leaderboard" tabindex="-1">标准</button>
+            <button type="button" class="lb-tab" id="lbTabUltra" data-lb-category="ultra" role="tab" aria-selected="false" aria-controls="leaderboard" tabindex="-1">极速</button>
+          </div>
+          <div class="lb-status" id="leaderboardStatus" role="status" aria-live="polite" hidden></div>
+          <div id="leaderboard" role="tabpanel" aria-labelledby="lbTabOverall"></div>
         </section>
       </aside>
     </div>
 
     <!-- 将棋规则速查 -->
     <section class="card rule-card pad-card">
-      <div class="section-title">将棋规则速查</div>
+      <h2 class="section-title">将棋规则速查</h2>
       <details>
-        <summary>🎯 目标：将死对方的王（玉将）</summary>
+        <summary>目标：将死对方的王（玉将）</summary>
         <div class="rule-body">轮流走子，攻击对方的王使其无路可逃即为「詰み」（将死）获胜。被将军时必须应将；本平台服务端自动判定王手与将死。</div>
       </details>
       <details>
-        <summary>⬆️ 升变：进入敌阵可强化棋子</summary>
+        <summary>升变：进入敌阵可强化棋子</summary>
         <div class="rule-body">棋子进入、离开或在对方三段阵地内移动时可以选择升变（翻面）：飞车→龙王、角行→龙马、银将/桂马/香车/步兵均获得金将走法。玉与金不能升变。</div>
       </details>
       <details>
-        <summary>🖐️ 打入：吃掉的棋子归你使用</summary>
+        <summary>打入：吃掉的棋子归你使用</summary>
         <div class="rule-body">吃掉的对方棋子放入自己的驹台，之后可在任意空格「打入」重新上战场——这是将棋最独特的规则（二步、打步詰等禁手已由服务端校验）。</div>
       </details>
       <details>
-        <summary>⏱ 持钟：包干与本手持读秒</summary>
+        <summary>棋钟：包干与每手读秒</summary>
         <div class="rule-body">常规时制为每方「10+0」包干用时；快棋采用「0+10」形式——不设总时长，每手棋 10 秒读秒，超时即负。时间耗尽前留意读秒提示音。</div>
       </details>
     </section>
@@ -149,18 +151,290 @@
       }));
       if (btnWatch) this._teardown.push(() => btnWatch.removeEventListener('click', onWatch));
 
-      // 加载首页数据（5s 轮询：数据条/公告/排行/战报）
-      const loadHome = async () => {
+      // ---- 首页动态数据 / 时制榜状态 ----
+      const doc = global.document || null;
+      const LEADERBOARD_CATEGORIES = ['overall', 'standard', 'ultra'];
+      const POLL_MS = 5000;
+      const LB_TAB_IDS = { overall: 'lbTabOverall', standard: 'lbTabStandard', ultra: 'lbTabUltra' };
+      const tabsEl = $('leaderboardTabs');
+      const lbStatusEl = $('leaderboardStatus');
+      const lbEl = $('leaderboard');
+      const homeStatusEl = $('homeStatus');
+      const lbTabs = tabsEl && typeof tabsEl.querySelectorAll === 'function'
+        ? Array.prototype.slice.call(tabsEl.querySelectorAll('[data-lb-category]'))
+        : [];
+      let alive = true;
+      let activeCategory = 'overall';
+      let homeReqId = 0;          // 只认最新一次 /api/home 请求
+      let lbReqId = 0;            // 只认最新一次时制榜请求（切页签 / 卸载后自增，作废旧响应）
+      let homeInFlight = false;
+      let lbInFlight = false;
+      let lbInFlightCategory = null;
+      let lbRenderedCategory = null; // 当前 #leaderboard 里的行属于哪个时制
+      let lbRenderedSignature = null; // 已渲染数据的指纹：同榜同数据不重建 DOM
+      let overallLb = null;          // 最近一次 /api/home 返回的总榜（切回总榜时复用）
+      let overallLbLoaded = false;
+      let lbStatusKind = 'none';     // none | loading | error
+      let homeStatusKind = 'none';   // none | error
+      let pollTimer = null;
+      // 先登记失效：unmount 后任何在途响应都不能再改 DOM
+      this._teardown.push(() => {
+        alive = false;
+        homeReqId += 1;
+        lbReqId += 1;
+      });
+
+      const isPageHidden = () => !!(doc && (doc.visibilityState === 'hidden' || doc.hidden === true));
+
+      // ---- 状态提示（首页接口 / 排行榜接口各自独立，可单独重试与恢复） ----
+      function paintHomeStatus(kind) {
+        if (!homeStatusEl || kind === homeStatusKind) return;
+        homeStatusKind = kind;
+        if (kind === 'error') {
+          homeStatusEl.hidden = false;
+          homeStatusEl.classList.add('is-error');
+          homeStatusEl.innerHTML = '<span class="home-status-text">首页数据加载失败，请稍后重试</span><button type="button" class="home-retry" data-home-retry>重试</button>';
+        } else {
+          homeStatusEl.hidden = true;
+          homeStatusEl.classList.remove('is-error');
+          homeStatusEl.innerHTML = '';
+        }
+      }
+
+      function paintLbStatus(kind) {
+        if (!lbStatusEl || kind === lbStatusKind) return;
+        lbStatusKind = kind;
+        lbStatusEl.classList.toggle('is-loading', kind === 'loading');
+        lbStatusEl.classList.toggle('is-error', kind === 'error');
+        if (kind === 'none') {
+          lbStatusEl.hidden = true;
+          lbStatusEl.innerHTML = '';
+          return;
+        }
+        lbStatusEl.hidden = false;
+        lbStatusEl.innerHTML = kind === 'loading'
+          ? '<span class="lb-status-text">正在加载排行榜…</span>'
+          : '<span class="lb-status-text">排行榜加载失败，请稍后重试</span><button type="button" class="lb-retry" data-lb-retry>重试</button>';
+      }
+
+      function showBoardLoading(category) {
+        if (lbRenderedCategory !== category) {
+          if (lbEl) lbEl.innerHTML = '';
+          lbRenderedCategory = null;
+          lbRenderedSignature = null;
+        }
+        paintLbStatus('loading');
+        if (lbEl) lbEl.setAttribute('aria-busy', 'true');
+      }
+
+      function showBoardError() {
+        if (lbEl) {
+          lbEl.setAttribute('aria-busy', 'false');
+          if (lbRenderedCategory !== activeCategory) {
+            lbEl.innerHTML = '';
+            lbRenderedCategory = null;
+            lbRenderedSignature = null;
+          }
+        }
+        paintLbStatus('error');
+      }
+
+      // 成功拿到某个时制的数据：同榜同数据时 renderLeaderboard 会直接复用旧 DOM（不重建、不丢焦点）
+      function showLeaderboard(lb, category) {
+        renderLeaderboard(lb, myPlayerId, category);
+        paintLbStatus('none');
+        if (lbEl) lbEl.setAttribute('aria-busy', 'false');
+      }
+
+      // ---- 请求（乱序：只接受最新请求；首页与榜单互不覆盖） ----
+      async function loadHome(opts) {
+        const force = !!(opts && opts.force);
+        if (!alive) return;
+        if (homeInFlight && !force) return; // 轮询不叠加；手动重试可强制发起
+        const reqId = ++homeReqId;
+        homeInFlight = true;
         try {
           const data = await global.ApiUtils.get('/api/home');
+          if (!alive || reqId !== homeReqId) return; // 已卸载 / 已被更新的请求取代
+          if (!data || typeof data !== 'object') throw new Error('bad home payload');
           renderStats(data.stats, data.recordsTotal);
           renderAnnouncements(data.announcements);
-          renderLeaderboard(data.leaderboard, myPlayerId);
           renderRecent(data.recentBattles || []);
+          // 总榜复用 /api/home 的返回，不再额外请求 /api/leaderboard?category=overall
+          overallLb = data.leaderboard || { list: [], self: null };
+          overallLbLoaded = true;
+          if (activeCategory === 'overall') showLeaderboard(overallLb, 'overall');
+          paintHomeStatus('none');
         } catch (e) {
+          if (!alive || reqId !== homeReqId) return;
           console.error('load home failed', e);
+          paintHomeStatus('error');
+          // 总榜还没有任何可用数据时，让榜单区域也明确报错，而不是停在加载中
+          if (activeCategory === 'overall' && !overallLbLoaded) showBoardError();
+        } finally {
+          if (reqId === homeReqId) homeInFlight = false;
+        }
+      }
+
+      async function loadLeaderboard(category, opts) {
+        const o = opts || {};
+        // 总榜只从 /api/home 取；这里只负责标准 / 极速两个分时制榜
+        if (!alive || (category !== 'standard' && category !== 'ultra')) return;
+        if (!o.force && lbInFlight && lbInFlightCategory === category) return;
+        const reqId = ++lbReqId;
+        lbInFlight = true;
+        lbInFlightCategory = category;
+        if (o.showLoading) showBoardLoading(category);
+        try {
+          const data = await global.ApiUtils.get('/api/leaderboard?category=' + encodeURIComponent(category));
+          if (!alive || reqId !== lbReqId || category !== activeCategory) return;
+          if (!data || typeof data !== 'object' || !Array.isArray(data.list)) throw new Error('bad leaderboard payload');
+          showLeaderboard(data, category);
+        } catch (e) {
+          if (!alive || reqId !== lbReqId || category !== activeCategory) return;
+          console.error('load leaderboard failed', e);
+          showBoardError();
+        } finally {
+          if (reqId === lbReqId) {
+            lbInFlight = false;
+            lbInFlightCategory = null;
+          }
+        }
+      }
+
+      // ---- 时制页签（总榜 / 标准 / 极速） ----
+      function paintTabs() {
+        lbTabs.forEach((tab) => {
+          const on = tab.getAttribute('data-lb-category') === activeCategory;
+          tab.classList.toggle('active', on);
+          tab.setAttribute('aria-selected', on ? 'true' : 'false');
+          tab.setAttribute('tabindex', on ? '0' : '-1');
+        });
+        if (lbEl) lbEl.setAttribute('aria-labelledby', LB_TAB_IDS[activeCategory] || 'lbTabOverall');
+      }
+
+      function focusTab(category) {
+        const tab = lbTabs.find((t) => t.getAttribute('data-lb-category') === category);
+        if (tab && typeof tab.focus === 'function') { try { tab.focus(); } catch (_) {} }
+      }
+
+      function switchCategory(category, opts) {
+        const o = opts || {};
+        if (!alive || LEADERBOARD_CATEGORIES.indexOf(category) < 0) return;
+        if (category === activeCategory) {
+          if (o.focus) focusTab(category);
+          return;
+        }
+        activeCategory = category;
+        // 作废旧时制在途的榜单请求：切回总榜后，旧的标准/极速响应不得写回
+        lbReqId += 1;
+        lbInFlight = false;
+        lbInFlightCategory = null;
+        paintTabs();
+        if (o.focus) focusTab(category);
+        if (category === 'overall') {
+          if (overallLbLoaded) {
+            // 总榜已有缓存：立即显示，不闪加载态；再静默刷新一次首页数据
+            showLeaderboard(overallLb, 'overall');
+            loadHome();
+          } else {
+            showBoardLoading('overall');
+            loadHome();
+          }
+          return;
+        }
+        loadLeaderboard(category, { showLoading: true, force: true });
+      }
+
+      const onTabsClick = (ev) => {
+        const target = ev && ev.target;
+        const tab = target && typeof target.closest === 'function' ? target.closest('[data-lb-category]') : null;
+        if (!tab) return;
+        switchCategory(tab.getAttribute('data-lb-category'));
+      };
+
+      const onTabsKeydown = (ev) => {
+        const key = ev && ev.key;
+        if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
+        const current = LEADERBOARD_CATEGORIES.indexOf(activeCategory);
+        if (current < 0) return;
+        let next = current;
+        if (key === 'ArrowLeft') next = (current - 1 + LEADERBOARD_CATEGORIES.length) % LEADERBOARD_CATEGORIES.length;
+        else if (key === 'ArrowRight') next = (current + 1) % LEADERBOARD_CATEGORIES.length;
+        else if (key === 'Home') next = 0;
+        else next = LEADERBOARD_CATEGORIES.length - 1;
+        if (ev.preventDefault) ev.preventDefault();
+        if (next === current) { focusTab(activeCategory); return; }
+        switchCategory(LEADERBOARD_CATEGORIES[next], { focus: true });
+      };
+
+      // ---- 轮询 / 可见性：后台暂停，回到前台立即刷新并续上 ----
+      function runPoll() {
+        if (!alive || isPageHidden()) return;
+        loadHome();
+        // 总榜由 /api/home 一并刷新；只有切到标准/极速时才额外拉分时制榜
+        if (activeCategory !== 'overall') loadLeaderboard(activeCategory);
+      }
+
+      function startPolling() {
+        if (!alive || pollTimer != null || isPageHidden()) return;
+        pollTimer = setInterval(runPoll, POLL_MS);
+      }
+
+      function stopPolling() {
+        if (pollTimer != null) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      const onVisibilityChange = () => {
+        if (!alive) return;
+        if (isPageHidden()) { stopPolling(); return; }
+        runPoll();
+        startPolling();
+      };
+
+      // ---- 事件绑定（统一记入 teardown） ----
+      const onHomeStatusClick = (ev) => {
+        const target = ev && ev.target;
+        if (!target || typeof target.closest !== 'function' || !target.closest('[data-home-retry]')) return;
+        if (activeCategory === 'overall' && !overallLbLoaded) showBoardLoading('overall');
+        loadHome({ force: true });
+      };
+      const onLbStatusClick = (ev) => {
+        const target = ev && ev.target;
+        if (!target || typeof target.closest !== 'function' || !target.closest('[data-lb-retry]')) return;
+        if (activeCategory === 'overall') {
+          showBoardLoading('overall');
+          loadHome({ force: true });
+        } else {
+          loadLeaderboard(activeCategory, { showLoading: true, force: true });
         }
       };
+      if (tabsEl) {
+        tabsEl.addEventListener('click', onTabsClick);
+        tabsEl.addEventListener('keydown', onTabsKeydown);
+        this._teardown.push(() => {
+          tabsEl.removeEventListener('click', onTabsClick);
+          tabsEl.removeEventListener('keydown', onTabsKeydown);
+        });
+      }
+      if (homeStatusEl) {
+        homeStatusEl.addEventListener('click', onHomeStatusClick);
+        this._teardown.push(() => homeStatusEl.removeEventListener('click', onHomeStatusClick));
+      }
+      if (lbStatusEl) {
+        lbStatusEl.addEventListener('click', onLbStatusClick);
+        this._teardown.push(() => lbStatusEl.removeEventListener('click', onLbStatusClick));
+      }
+      if (doc && typeof doc.addEventListener === 'function') {
+        doc.addEventListener('visibilitychange', onVisibilityChange);
+        this._teardown.push(() => {
+          if (typeof doc.removeEventListener === 'function') doc.removeEventListener('visibilitychange', onVisibilityChange);
+        });
+      }
+      this._teardown.push(stopPolling);
 
       // ---- 平台数据条 ----
       function renderStats(stats, recordsTotal) {
@@ -190,13 +464,31 @@
       }
 
       // ---- ELO 排行榜 ----
-      function renderLeaderboard(lb, myId) {
+      // 数据指纹：同榜 + 同数据 + 同身份 → 不重写 innerHTML，避免轮询销毁行 DOM / 抢走焦点
+      function leaderboardSignature(lb, myId) {
+        const list = (lb && lb.list) || [];
+        const self = (lb && lb.self) || null;
+        const g = (global.NAV && global.NAV.getGuest) ? global.NAV.getGuest() : guest;
+        return JSON.stringify({
+          myId,
+          myName: (g && g.name) || '',
+          list: list.map((r) => [r.id, r.name == null ? null : r.name, r.rating]),
+          self: self ? [self.rank, self.rating] : null,
+        });
+      }
+
+      function renderLeaderboard(lb, myId, category) {
         const el = $('leaderboard');
-        if (!el) return;
+        if (!el) return false;
+        const cat = category || activeCategory;
+        const sig = leaderboardSignature(lb, myId);
+        if (lbRenderedCategory === cat && lbRenderedSignature === sig) return false;
         const list = (lb && lb.list) || [];
         if (!list.length) {
           el.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">暂无对局记录</div>';
-          return;
+          lbRenderedCategory = cat;
+          lbRenderedSignature = sig;
+          return true;
         }
         // guest 是 mount 时读到的快照；hello 改名后 localStorage/对象已更新，
         // 这里按当前身份取名字，避免显示旧名或「我 ()」
@@ -219,6 +511,9 @@
         </div>
       `);
         }
+        lbRenderedCategory = cat;
+        lbRenderedSignature = sig;
+        return true;
       }
 
       // ---- 最新对局战报 ----
@@ -252,9 +547,11 @@
         }).join('');
       }
 
-      loadHome();
-      const pollTimer = setInterval(loadHome, 5000); // 数据条/排行/公告/战报定时刷新
-      this._teardown.push(() => clearInterval(pollTimer));
+      // 初始加载：默认只请求 /api/home（总榜复用其 leaderboard）；标准/极速按需再拉
+      paintTabs();
+      showBoardLoading('overall');
+      loadHome({ force: true });
+      startPolling();
     },
 
     unmount() {

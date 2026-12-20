@@ -55,19 +55,34 @@ module.exports = function applyCleanup(X) {
       this.rooms.delete(roomId);
       this.byCode.delete(room.code);
       this._stopClock(roomId);
-      // 清理所有玩家绑定（先于清座位，避免 unbind 误判）
+      // 清理所有玩家绑定（先于清座位，避免 unbind 误判）。
+      // ⚠️ 2026-12-20：只在 p.clientId **确实仍绑定在本房**时才删共享映射。
+      // FINISHED 房的座位在玩家离开/转去别的房间后仍保留旧 clientId（`leave()`/`_unbindClient` 不清它），
+      // 之后本房按 TTL/无成员回收时，旧实现会无条件 `clientToRoom.delete(p.clientId)` /
+      // `playerToClient.delete(p.playerId)` —— 而那条连接早已绑定到**新房间/新观战**上了，
+      // 被旧房一回收就丢绑定（新局收不到 state、观战聊天报"不在任何房间"）。
+      // 这里以 clientToPlayer 是否仍指向本房为判据（ownsClient），旧房回收对"已转移的连接"必须无操作。
       for (const seat of ['b', 'w']) {
         const p = room.players[seat];
-        if (p && p.clientId) {
-          this.clientToRoom.delete(p.clientId);
+        if (!p) continue;
+        const cp = p.clientId ? this.clientToPlayer.get(p.clientId) : null;
+        const ownsClient = !!(cp && cp.roomId === roomId);
+        if (p.clientId && ownsClient) {
           this.clientToPlayer.delete(p.clientId);
+          if (this.clientToRoom.get(p.clientId) === roomId) this.clientToRoom.delete(p.clientId);
         }
-        if (p && p.playerId) this.playerToClient.delete(p.playerId);
+        if (p.playerId && p.clientId && ownsClient && this.playerToClient.get(p.playerId) === p.clientId) {
+          this.playerToClient.delete(p.playerId);
+        }
       }
       // 观战者
       const specs = this.spectatorsByRoom.get(roomId);
       if (specs) {
-        for (const sid of specs) this.clientToRoom.delete(sid);
+        for (const sid of specs) {
+          // 只解绑"仍指向本房"的观战连接（防止陈旧观众 id 误删它在别处的绑定）
+          if (this.clientToRoom.get(sid) === roomId) this.clientToRoom.delete(sid);
+          this.spectatorNames.delete(sid);
+        }
         this.spectatorsByRoom.delete(roomId);
       }
       // 清理该房间的所有定时器
@@ -121,22 +136,29 @@ module.exports = function applyCleanup(X) {
       // ⚠️ graceMs **可注入**（默认仍 RECONNECT_GRACE_MS=60s）：测试要能在秒级观察自愈，
       //    生产语义完全不变。
       const timer = setTimeout(() => {
-        const cur = this._room(roomId);
-        if (!cur || cur.status !== 'PLAYING' || cur.game.isGameOver()) return;
-        const p = cur.players[seat];
-        // 仍未重连 → 判该座位负（接続切断，与主动投了区分）
-        if (p && !p.connected) {
-          cur.game.result = seat === 'b' ? 'w' : 'b';
-          cur.game.resultDetail = '接続切断';
-          // 聊天区留痕（2026-09-20）：宽限期到了才判负——与「刚掉线」区分开，
-          // 否则用户会以为"一掉线就判负了"。
-          this._sysChat(cur, `⏱ ${p.name || '对手'} 掉线超过宽限期未回归，判负`, 'player-timeout');
-          // 可观测：自愈计时真正触发（谁、超时多久）
-          log.info('rooms', `自愈判负：房间 ${roomId} 座位 ${seat} 掉线超过 ${Math.round(graceMs / 1000)}s 未回归`);
-          this._checkGameOver(cur);
+        try {
+          const cur = this._room(roomId);
+          if (!cur || cur.status !== 'PLAYING' || cur.game.isGameOver()) return;
+          const p = cur.players[seat];
+          // 仍未重连 → 判该座位负（接続切断，与主动投了区分）
+          // ⚠️ 终检仍以 seat 当前持有的连接为准（combined with _bindClient/_unbindClient 的归属校验）：
+          // 即便计时器已在队列里、重连刚发生，只要 p.connected === true 就不会误判。
+          if (p && !p.connected) {
+            cur.game.result = seat === 'b' ? 'w' : 'b';
+            cur.game.resultDetail = '接続切断';
+            // 聊天区留痕（2026-09-20）：宽限期到了才判负——与「刚掉线」区分开，
+            // 否则用户会以为"一掉线就判负了"。
+            this._sysChat(cur, `⏱ ${p.name || '对手'} 掉线超过宽限期未回归，判负`, 'player-timeout');
+            // 可观测：自愈计时真正触发（谁、超时多久）
+            log.info('rooms', `自愈判负：房间 ${roomId} 座位 ${seat} 掉线超过 ${Math.round(graceMs / 1000)}s 未回归`);
+            this._checkGameOver(cur);
+          }
+        } catch (err) {
+          log.error('rooms', '断线宽限判负异常', { err, roomId, seat });
+        } finally {
+          timers.delete(seat);
+          if (timers.size === 0) this._disconnectTimers.delete(roomId);
         }
-        timers.delete(seat);
-        if (timers.size === 0) this._disconnectTimers.delete(roomId);
       }, graceMs);
       timers.set(seat, timer);
       this._disconnectTimers.set(roomId, timers);

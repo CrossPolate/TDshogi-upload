@@ -33,6 +33,7 @@
 
 const tournaments = require('./tournaments'); // 建房工厂注入（见 constructor）
 const arenas = require('./arenas'); // Arena-lite：建房工厂 / 空闲检查注入（见 constructor）
+const log = require('./logger');
 
 // §M1：时间控制 / 超时常量 / 打子符号表 / `initClockState()` 均在 `rooms/config.js`；
 // 本骨架只用到房间码字母表与快照间隔。
@@ -131,13 +132,18 @@ class RoomManager {
     const room = this._room(roomId);
     if (!room) return;
     const ids = new Set();
-    if (room.players.b) ids.add(room.players.b.clientId);
-    if (room.players.w) ids.add(room.players.w.clientId);
+    if (room.players.b && room.players.b.clientId) ids.add(room.players.b.clientId);
+    if (room.players.w && room.players.w.clientId) ids.add(room.players.w.clientId);
     const specs = this.spectatorsByRoom.get(roomId) || new Set();
     for (const sid of specs) ids.add(sid);
     for (const cid of ids) {
       if (exceptClientId && cid === exceptClientId) continue;
-      this.broadcaster(cid, payload);
+      // 逐连接兜错：单个连接的 broadcaster 抛错不得中断其余成员的广播，也不得让调用链（走子/终局/tick）抛出。
+      try {
+        this.broadcaster(cid, payload);
+      } catch (err) {
+        log.error('rooms', '房间广播失败', { err, roomId, clientId: cid, type: payload && payload.type });
+      }
     }
   }
 

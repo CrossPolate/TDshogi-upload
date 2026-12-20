@@ -61,9 +61,37 @@
 - 中文 / English / 日本語，导航右上角**一键轮换**（记住选择），日期也按当前语言格式化
 - 词典以**中文原文为键**（`public/js/i18n.js`），JS 渲染出来的新内容由 `MutationObserver` 兜住
 - `npm run i18n` 报告还有哪些界面文案没词条（`--locale=ja` 看日语，`--js` 连提示语一起）
-- 面向玩家的页面 **en / ja 均 100% 覆盖**（`admin.html` 只有站长用，刻意不翻）
+- 既有玩家页面 en / ja 已基本全覆盖（`admin.html` 只有站长用，刻意不翻）；新增文案以 `npm run i18n` 报告为准
 
-## 本版更新（v1.4.4）
+## 本版更新（v2.2.0）
+
+> 完整历史见 `git log`；每条的设计取舍与踩过的坑记在 `docs/PLAN.md`。
+
+- **发布与运维（本轮重点）**：
+  - 新增**非破坏性发布打包** `npm run release:pack` → `release/tdshogi-2.2.0/`（带 `release-manifest.json` +
+    `SHA256SUMS`）：只收运行时白名单，**绝不触碰** `github-upload/`、`TDshogi-upload/`、`data/`、
+    `public/uploads/`、`public/js/` 或用户文件；已有旧上传区/数据原样保留；`.npmrc` 仅允许公共配置
+    （含私有/认证配置时拒绝打包，不复制）；scripts/ 下**仅** `scripts/backup.js` 随包，
+    部署机可直接 `npm run backup`（其余开发/发布脚本不进包）；
+  - 新增只读发布预检 `npm run release:check`（版本/lock、运行时文件、静态资源引用、require 图、语法、
+    bundle 逐字节可复现、引擎完整性）；`npm run release:verify` 校验发布包完整性；`npm run release:smoke`
+    在系统临时目录做 `npm ci --omit=dev` + 起服 + `/healthz` `/readyz` `/api/home`/静态资源哈希 + 优雅停机；
+  - 健康探针拆分为 **`GET /healthz`（存活，始终 200 `{ok:true}`）** 与 **`GET /readyz`（就绪；排水/启动中/降级返回 503）**，
+    新增管理员详情 `GET /api/admin/ops/health`（需管理员令牌）；
+  - 新增**优雅停机**（SIGTERM/SIGINT/Windows IPC `{type:"shutdown"}`）：置 draining 并**立即**冻结房间计时器、
+    关闭现有 WS(1001)（与排水并行）→ 等在途请求 → 落盘 PLAYING/WAITING 快照 → WAL checkpoint → exit 0；
+    **停机本身不把进行中对局判负**（重启恢复按 `clockAt` 补扣停机耗时，已超时则在恢复时结算）；新增 `HOST`、
+    `SHUTDOWN_DRAIN_MS`、`SHUTDOWN_TIMEOUT_MS`、`EXIT_ON_UNCAUGHT`、`OPS_HEARTBEAT_MS`、`REQUIRE_STRONG_SECRETS`
+    与日志敏感字段脱敏；
+  - CI 新增 `release` job：预检 → 临时目录打包 → 包校验 + 生产冒烟。
+- **夕山主题**：全新「夕山」视觉主题（`public/css/dojo.css`、`img/evening.webp`、`img/kaya.webp`、`img/dojo.svg` 等静态资源随发布包一起分发）。
+- **首页三时制榜**：首页 ELO 排行榜可切换 **总榜 / 标准 / 极速** 三档（按分时制评级）。
+- **同屏练习**：新增 `/practice`「练习棋盘」（联网双人同屏练习；**无 AI、不计战绩/ELO**）。
+- **复盘增强**：复盘支持按手数跳转、复制当前局面 SFEN，以及带 `?ply=N` 的复盘深链分享。
+- **断线恢复**：对局页断线/重连状态更清晰，重连后可恢复对局；房间生命周期、棋钟与快照恢复的一致性同步增强。
+- **其他**：规则判定/棋谱与数据可靠性补强（详见 `git log` 与 `tests/` 新增回归）。
+
+## 历史更新（v1.4.4）
 
 > 完整历史见 `git log`；每条的设计取舍与踩过的坑记在 `docs/PLAN.md`。
 
@@ -83,47 +111,33 @@
 ## 目录结构
 
 ```
-shogiwebapp/
-├── package.json / package-lock.json
-├── server.js                  # 入口：Express(REST) + ws 同端口
-├── src/                       # 服务端 26 模块（CommonJS）
-│   ├── storage.js             # SQLite 存储层（kv/records/sessions/gamesnapshots）
-│   ├── rooms.js               # ★ 对局状态机：房间/匹配/棋钟/观战/聊天/快照/感想战
-│   ├── protocol.js            # WS 消息路由 + REST 数据聚合
-│   ├── game.js                # 规则引擎封装（shogi.js + 王手过滤/升变/判定）
-│   ├── coords.js              # USI 坐标 ↔ shogi.js (x,y)
-│   ├── records.js             # 棋谱读写 + KIF/CSA 导出 + 复盘标注 + 公开广场
-│   ├── kif.js                 # KIF 解析（导入）
-│   ├── ratings.js             # ELO 评级 + 等级（exp/level）
-│   ├── tournaments.js         # 赛事（单败淘汰 / 瑞士制）+ 权限（canManage）与荣誉统计
-│   ├── swiss.js               # 瑞士制配对与积分（轮空视同胜）
-│   ├── handicap.js            # 手合割（駒落ち让子）：11 种表 + 让子后 SFEN 生成
-│   ├── reports.js             # 玩家举报：类别 / 去重 / 配额 / 管理与处理
-│   ├── accounts.js            # 账号（注册/登录/令牌/升级迁移）
-│   ├── auth.js                # 游客会话（kv sessions/<id>.json）
-│   ├── admin.js               # 管理员鉴权（HMAC 令牌）
-│   ├── announcements.js       # 系统公告
-│   ├── net.js                 # 客户端 IP/UA 解析（反代信任）
-│   ├── audit.js               # 登录与管理员操作事件日志
-│   ├── privacy.js             # 隐私字段出口白名单（stripPrivate）
-│   ├── ipban.js               # IP 封禁（支持网段；服务端硬性拒绝"封到自己"）
-│   ├── messages.js logger.js backup.js cleanup.js room-password.js
-│   └── ratelimit.js           # 内存限流：登录防爆破 / REST 防刷 / WS 防洪泛（§Q7）
-├── public/                    # 前端（静态，无构建步骤）
-│   ├── index/lobby/play/history/gallery/review/tournaments/tournament/profile/admin .html
-│   ├── css/                   # style.css（主题+响应式）/ board.css / review.css
-│   ├── pieces/                # 木棋子图片素材（kinki.png / ryoko.png）
-│   └── js/                    # 24 个脚本
-│       ├── settings.js        # ★ 用户设置中心（单一 tdshogi_settings 键 + ⚙️ 面板，须先于 nav.js 加载）
-│       ├── api.js nav.js board.js pieces.js piece-kinds.js
-│       ├── freeboard.js       # ★ 统一棋盘组件（play/demo-rules/free/review 四模式）
-│       ├── i18n.js            # ★ 多语言（词典以中文原文为键 + DOM 扫描 + 写入熔断）
-│       ├── util.js            # 公共工具：$ / esc / toast / debugLog / paginate / avatarGlyph 等
-│       ├── home lobby play history gallery review tournaments tournament profile admin .js
-│       ├── hovercard.js sound.js
+tdshogi/
+├── package.json / package-lock.json / .npmrc   # 版本 2.2.0；依赖锁定与 ignore-scripts=true
+├── server.js                  # 入口：Express(REST/静态) + ws 同端口 + 健康探针 + 优雅停机
+├── src/                       # 服务端模块（CommonJS，按域拆分）
+│   ├── storage.js accounts.js auth.js admin.js ratings.js records.js game.js ...  # 存储/账号/规则/数据
+│   ├── rooms/                 # 对局状态机：lifecycle/gameplay/clock/snapshot/binding/cleanup/state/config/demo
+│   ├── protocol/              # WS 消息路由与 handlers
+│   ├── http/                  # context / middleware / routes（health 等）
+│   ├── items/                 # 商城与素材（.tdpack、BGM、装扮、题库）
+│   ├── tournaments/ arenas/ correspondence/ studies/ puzzles/ seasons/ ...  # 赛事/竞技场/长局/研究/诘将棋
+│   └── backup.js logger.js security-check.js ...  # 备份/日志/启动安全自检
+├── public/                    # 前端静态资源（SPA，无构建步骤）
+│   ├── app.html               # 唯一页面外壳（路由由 public/js/router.js 接管）
+│   ├── offline.html sw.js analysis-worker.js manifest.webmanifest favicon.svg
+│   ├── css/                   # style / motion / theme-pro / layout-pro / board / review / dojo
+│   ├── js/                    # 页面 View 与共享内核（scripts/pack.js 按清单拼成 app.bundle.js）
+│   ├── img/ icons/ pieces/ sound/ music/
+│   └── engine/                # 可选：Fairy-Stockfish WASM（npm run sync-engine 生成，gitignore）
+├── scripts/                   # 开发/运维脚本（仅 backup.js 随发布包）
+│   ├── pack.js                # 重建 app.bundle.js；旧 github-upload 同步（非正式发布入口）
+│   ├── release.js release-check.js release-pack.js release-verify.js lib/release*.js  # 发布流程
+│   ├── backup.js              # 随发布包：部署机 npm run backup / -- --list / -- --keep=N
+│   └── sync-engine.js e2e-*.js ...  # 仅开发仓库
 ├── tests/                     # 单元测试（node --test，纯函数、不起服）
-├── scripts/                   # e2e 回归套件与工具脚本（需起服）
-└── data/                      # 运行时生成（gitignore）：tdshogi.db
+├── docs/                      # 设计/架构/发布/运维文档（不随发布包分发）
+├── release/                   # 发布产物（npm run release:pack 生成；不进 git）
+└── data/                      # 运行时数据（gitignore）：tdshogi.db、sessions、backups…
 ```
 
 ## 快速开始
@@ -135,6 +149,13 @@ npm run dev        # --watch 自动重启
 npm test           # 单元测试（纯函数，无需起服）
 npm run e2e        # 端到端：自动起隔离实例 → 跑全部 e2e → 汇总 → 停服
 npm run lint       # eslint 静态检查
+
+# 发布（详见 docs/RELEASE.md 与 DEPLOY.md）
+npm run pack -- app      # 改了 public/js 源脚本后重建 app.bundle.js（只写 bundle）
+npm run release:check    # 发布预检（只读）
+npm run release:pack     # 非破坏性发布包 → release/tdshogi-<version>/
+npm run release:smoke    # 包校验 + 临时目录生产冒烟（npm ci --omit=dev + 起服 + 探针 + 优雅停机）
+npm run backup           # 升级前备份真实数据（SQLite）
 ```
 
 环境要求：**Node.js 22+**（better-sqlite3 v13 硬性要求）。无需 C++ 编译工具链——
@@ -163,30 +184,53 @@ node -e "const db=require('better-sqlite3')(':memory:');db.exec('create table t(
 | `FEATURE_*` | 全部关闭 | 1.6–1.9 升级功能开关（如 `FEATURE_ANALYSIS=1`）；详见 `docs/UPGRADE-PLAN.md`。关闭时旧流程完全不受影响 |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | 空 | 邮箱验证与找回的 SMTP 配置；未配置时相关接口返回 `MAIL_UNAVAILABLE`，管理员重置密码仍可兜底 |
 | `PUBLIC_BASE_URL` | `http://localhost:PORT` | 邮件内链接的站点根地址，生产必须填公网地址 |
+| `HOST` | 不设（全部网卡） | 监听地址；配合 Nginx 可设 `127.0.0.1` |
+| `REQUIRE_STRONG_SECRETS` | 不设 | 设 `1` 时启动校验 `SESSION_SECRET`/`ADMIN_SECRET`（≥32 字符）、`ADMIN_PASSWORD`（≥12 字符）及 PORT/HOST，不达标拒绝启动 |
+| `SHUTDOWN_DRAIN_MS` | `1000` | 优雅停机排水等待（0–60000；非法回退 1000；收敛到 ≤ `SHUTDOWN_TIMEOUT_MS`-500，至少留 500ms 收尾） |
+| `SHUTDOWN_TIMEOUT_MS` | `10000` | 优雅停机总超时（50–300000；非法回退 10000）；超时/二次信号/`EXIT_ON_UNCAUGHT` 触发退出码 1 |
+| `EXIT_ON_UNCAUGHT` | `0` | 默认 0：未捕获异常记日志并存活；设 `1`：触发优雅停机并退出 1 |
+| `OPS_HEARTBEAT_MS` | `0` | 0 关闭；设为 1000–3600000 毫秒后周期性输出 info 心跳日志（内存/房间/WS/HTTP 计数）；非法回退 0 |
+| `ITEMS_UPLOAD_DIR` | `public/uploads/items` | 道具/头像/BGM 上传素材目录（运行时数据，不在发布包内；容器/多实例请用持久卷） |
+| `ITEMS_PACK_DIR` | `public/uploads/packs` | `.tdpack` 扩展包安装目录（运行时数据，不在发布包内；容器/多实例请用持久卷） |
 
 ## 部署
 
 支持 PM2 / systemd / Docker / Nginx 反代，详见 `DEPLOY.md`。要点：
 
-- **单文件备份**：复制 `data/tdshogi.db` 即可还原全部数据
+- **正式发布用新流程**（`docs/RELEASE.md` 有完整步骤）：
+  ```bash
+  npm run release:check    # 只读预检：版本/lock、运行时文件、静态资源引用、require 图、语法、bundle 可复现、引擎
+  npm run release:pack     # 生成 release/tdshogi-2.2.0/（非破坏性；默认产物目录明确）
+  npm run release:smoke    # 包哈希/清单/禁止内容校验 + 临时目录 npm ci --omit=dev 起服 + 探针 + 优雅停机 + 备份脚本 --list/备份
+  ```
+  产物带 `release-manifest.json`（逐文件 SHA-256、排除清单、引擎标记）与 `SHA256SUMS`。只包含运行时白名单
+  （`package*.json` / `.npmrc` / `server.js` / `src/` / `public/` / `README.md` / `DEPLOY.md` /
+  **`scripts/backup.js`**）。`scripts/backup.js` 是唯一随包的 scripts/ 文件：部署机 `npm ci --omit=dev`
+  后可直接 `npm run backup` / `npm run backup -- --list`；其余开发/发布脚本不随包。
+  **不含** `data/`、`public/uploads/`、`node_modules/`、`.env*`、`tests/`、`docs/`、其余 `scripts/`、`github-upload/` 等；
+  打包/校验**绝不删除或覆盖** `github-upload/`、`TDshogi-upload/`、`data/`、`public/uploads/` 或用户文件。
+  旧 `npm run pack` 只是历史 `github-upload/` 同步入口（会先清空上传区），**不要**再作为部署包来源。
+- **单文件备份**：复制 `data/tdshogi.db` 即可还原全部数据（WAL 模式请用 `npm run backup` 的 `VACUUM INTO` 快照；
+  `public/uploads/` 素材不在 SQLite 里，需连同 `data/` 一起备份）
 - **WebSocket 需反代放行**：Nginx 要带 `Upgrade` / `Connection` 头
 - **走反代必配 `TRUST_PROXY=1`**，并加 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
 - **服务端任何改动都必须重启进程**，前端静态资源已设 `no-cache` 协商缓存
-- **浏览器引擎资源**：`npm run sync-engine` 把 Fairy-Stockfish WASM 复制到 `public/engine/`（GPL-3.0；该目录已 gitignore，部署包会包含）；不使用引擎复盘时可不执行
-- **部署上传区**：`npm run pack` 把要传的文件同步到 **`github-upload/`**（目录，不是压缩包）——
-  整目录拖到 GitHub 或 scp 到服务器即可，改完代码重新跑一次就同步：
-  ```bash
-  npm run pack            # 同步上传区（先清空再复制）
-  npm run pack -- --check # 只校验：对比源码与上传区是否一致，不写入
-  ```
-  内容严格按部署清单（`package.json` / `package-lock.json` / `.npmrc` / `server.js` /
-  `DEPLOY.md` / `README.md` / `src/` / `public/`），清单**只维护在 `scripts/pack.js` 一处**。
-  手抄清单的典型事故是漏掉新增文件，而漏掉的多半正是服务端启动时 `require` 的那个。
+- **浏览器引擎资源**：`npm run sync-engine` 把 Fairy-Stockfish WASM 复制到 `public/engine/`（GPL-3.0；该目录已 gitignore）；
+  `release:pack` 会把已有的 `public/engine/` 一并纳入（缺失时预检 warning，`--require-engine` 可升级为 error）；
+  不使用引擎复盘时可不执行
+- **健康探针**：`GET /healthz`（存活，始终 200 `{ok:true}`）与 `GET /readyz`（就绪，排水/启动中/降级 503）无鉴权、
+  不受 `/api` 限流；管理员详情 `GET /api/admin/ops/health`（`x-admin-token`）。Nginx/LB 用 `/readyz` 判断是否接流量。
+- **优雅停机**：SIGTERM/SIGINT（Windows 测试可用 IPC `{type:"shutdown"}`）→ 置 draining 并**立即**冻结计时器/关现有 WS(1001)
+  （与排水并行）→ 在途请求收尾 → 落盘快照 → WAL checkpoint → exit 0；`SHUTDOWN_DRAIN_MS`/`SHUTDOWN_TIMEOUT_MS` 可调。
+  systemd 的 `TimeoutStopSec` / Docker `docker stop -t` / PM2 `kill_timeout` 需大于 `SHUTDOWN_TIMEOUT_MS`（默认 10s）。
 
 ## REST API（主要）
 
 | 路径 | 方法 | 说明 |
 |---|---|---|
+| `/healthz` | GET | 存活探针：始终 200 `{ok:true}`（无鉴权、`Cache-Control: no-store`；starting/draining 也为 200） |
+| `/readyz` | GET | 就绪探针：就绪 200 `{ok:true,ready:true,state:"ready"}`；启动中/排水/降级 503 `{ok:false,ready:false,state:...}` + `Retry-After: 5` |
+| `/api/admin/ops/health` | GET | 管理员运维详情（`x-admin-token` 或既有 `token`/`adminToken` 参数；无权限 403）：db/rooms/queue/mem/http/ws/fatal/logs/shutdown/version/pid/node/uptime/startedAt/state，不含密钥/路径/令牌 |
 | `/api/home` `/api/lobby` | GET | 首页 / 大厅数据（含 version，排障可查进程版本） |
 | `/api/features` | GET | 1.6–1.9 功能开关（公开；仅用于前端入口显隐，不代替鉴权） |
 | `/api/puzzles/daily` `/api/puzzles/me` | GET | 每日诘将棋 / 连续打卡（`FEATURE_PUZZLES=1`） |
@@ -291,32 +335,36 @@ node -e "const db=require('better-sqlite3')(':memory:');db.exec('create table t(
 
 ## 开发与测试
 
-> ⚠️ **本节这些命令只在「开发仓库」里可用**：部署镜像（`github-upload/`）按部署清单打包，
-> **不含** `tests/`、`scripts/`、eslint 配置与 `docs/`。在镜像里跑 `npm test` 会得到
-> **"0 个测试通过"的假绿**（没有测试文件也算成功）、`npm run lint` 直接报错。
+> ⚠️ **本节这些命令只在「开发仓库」里可用**：正式发布包（`release/tdshogi-<version>/`）与旧上传区
+> 都按**运行时白名单**打包，**不含** `tests/`、`docs/`、eslint 配置与 devDependencies；scripts/ 下
+> 只带部署机备份用的 `scripts/backup.js`（因此发布包内 `npm run backup` 可用，但 `npm run release:*`、
+> `npm run pack`、`npm run e2e` 等开发/发布命令不可用）。
+> 在发布包里跑 `npm test` 会得到 **"0 个测试通过"的假绿**（没有测试文件也算成功）、`npm run lint` 直接报错。
 > 要跑这些请回到开发仓库（2026-09-21 审查 P2-5）。
 
 - **单元测试**：`npm test`（`tests/*.test.js`，Node 内置 `node --test`，纯函数不需起服）。
-  当前 **506 项**：棋种映射（含"吃馬得角"回归）、FreeBoard 模型变换与视角切换、坐标换算、
-  初始盘面（含駒落ち各手合割的 SFEN 生成）、`game.js` 规则引擎（含"候选着法必被接受"的不变量）、
-  赛事状态机与权限、瑞士制配对与积分、等级特权、举报、多语言词典自检（含"翻译必须收敛"回归）、
-  i18n 词条提取器（含"单行块注释吞掉后续代码"假绿回归）、设置 SCHEMA/归一化/`file:` 音频选项
-  （落子音默认真实棋子敲击，`default` 才走合成音；文件音效失败保持静音）、音效与 BGM 音频链路
-  （Audio 桩验 URL 映射/循环/切曲/总开关/BGM 默认静音）、
-  棋钟、限流、隐私脱敏、浏览器引擎评分归一化/棋谱归属等
+  覆盖棋种映射、FreeBoard 模型变换与视角切换、坐标换算、初始盘面（含駒落ち各手合割 SFEN）、
+  `game.js` 规则引擎（含"候选着法必被接受"不变量）、对局房间/棋钟/重连/快照、赛事状态机与权限、
+  瑞士制/循环赛、等级与评级、举报/隐私/限流、多语言词典自检（含"翻译必须收敛"回归）、
+  i18n 提取器、设置/音效/BGM 音频链路、棋谱与复盘、发布质量门禁（`tests/release-pro.test.js`：
+  临时副本验证预检/非破坏打包/校验/拒绝覆盖）等。以 `npm test` 实际输出为准。
 - **静态检查**：`npm run lint`（eslint；`no-undef` 正是"路由层漏 require 导致接口 500"那类事故的克星）
+  与 `npm run typecheck`（`tsc -p jsconfig.json --noEmit`）
 - **多语言**：`npm run i18n` 报告**还有哪些界面文案没有词条**（`--locale=ja` 看日语，
   `--js` 连提示语一起报）。词典在 `public/js/i18n.js`，**以中文原文为键**；
   导航右上角的 `中/EN/JA` 按钮点一下轮换一种语言。
-  当前 **en 与 ja 面向玩家的页面都已 100% 覆盖**（`admin.html` 刻意不翻），见 `docs/PLAN.md` §Z5 / §Z7
-- **CI**：`.github/workflows/ci.yml`（语法检查 + lint + 单测 + e2e 冒烟）
+  既有 en / ja 玩家页面覆盖情况见 `npm run i18n` 报告与 `docs/PLAN.md` §Z5 / §Z7（`admin.html` 刻意不翻）
+- **CI**：`.github/workflows/ci.yml` —— `static-and-unit`（全量 JS 语法检查 + lint + typecheck + 单测）、
+  `e2e`（隔离实例跑完整套）、`release`（`sync-engine` → 只读预检 `release:check` → 临时目录
+  `release:pack` → `release:verify --smoke` 包校验 + 生产冒烟）
 - **e2e 回归**：`npm run e2e` —— **自动起隔离实例**（临时 `DATA_DIR` + `ADMIN_PASSWORD=admin123`）
-  后跑完整套，**17 个脚本 / 265 项断言**，末尾汇总并停服。
+  后跑完整套，末尾汇总并停服（脚本/断言数量以实际输出为准）。
   ⚠️ 其中 2 个脚本**自带服务器**（`e2e-snapshot.js` 重启进程验快照、`e2e-freeboard.js` 起 demo 服），
   会与本实例抢端口，需单独跑。
   ⚠️ 别手搓"先起服再 `node scripts/e2e-xxx.js`"：**漏掉 `ADMIN_PASSWORD` 就会卡在
   "Admin 等待 admin_logged_in 超时"**，看起来像代码坏了——这正是把前提固化成一键入口的原因。
-- **文档**：`docs/UPGRADE-PLAN.md`（**2026-10 升级改造计划**）/ `docs/PLAN.md`（历史设计与踩坑）/
+- **文档**：`docs/RELEASE.md`（**发布流程：预检/打包/校验/生产冒烟/回滚**）/ `docs/UPGRADE-PLAN.md`
+  （2026-10 升级改造计划）/ `docs/PLAN.md`（历史设计与踩坑）/
   `docs/ARCHITECTURE.md`（架构）/ `docs/UI-PAGES.md`（页面地图）/
   `docs/HANDOFF.md`（**尚未完成、需外部协助的困难任务清单**，含验收标准、已知坑与分工建议）
 

@@ -37,8 +37,23 @@ module.exports = function applyGameplay(X) {
       const game = room.game;
       if (seat.seat !== game.turn) return { ok: false, error: '还没轮到你' };
       if (!game.isGameOver()) {
-        // 每手耗时（秒）：自该方上一手（或开局）起算——KIF 消費時間/累計時間用
         const now = Date.now();
+        // ⚠️ 2026-12-20 权威棋钟：**先结算当前手番已消耗的时间，再校验/落子**。
+        // 旧实现只在每秒 tick 里扣时：
+        //  · 走子落在两次 tick 之间时，这一手实际花掉的时间被抹掉（每手最多白送约 1 秒）；
+        //  · 更严重的是「钟其实已经在上一拍耗尽、只是 tick 还没跑」时走子仍被接受，
+        //    下一拍才判负 —— 等于超时后还能走一手。
+        // 现在：走子到达即按真实时间入账；若已耗尽 → 走子无效，直接 時間切れ 判负（走子前先判钟）。
+        const elapsed = Math.max(0, now - (room._clockRef || now));
+        room._clockRef = now;
+        const { expired } = this._chargeClock(room, elapsed);
+        if (expired) {
+          this._adjudicateTimeout(room);
+          // 终局 state / game_over 已由 _checkGameOver → _finalize 推送；此处不再报"走子失败"，
+          // handler 对 timedOut 的返回不做错误 toast（用户会直接看到超时终局）。
+          return { ok: false, error: '时间已用完', timedOut: true };
+        }
+        // 每手耗时（秒）：自该方上一手（或开局）起算——KIF 消費時間/累計時間用
         const spent = Math.max(0, Math.round((now - (room.lastMoveTs || room.createdAt)) / 1000));
         const r = game.applyMove(usi);
         if (!r.ok) return { ok: false, error: r.error || '非法走法' };
@@ -46,12 +61,17 @@ module.exports = function applyGameplay(X) {
         room.moveTimes.push(spent);
         room.lastMoveTs = now;
         room.lastActiveAt = now;
-        // 走子后重置下一手玩家的读秒（进入新回合计时）
-        if (room.inByoyomi) {
-          const nextTurn = game.turn;
-          room.inByoyomi[nextTurn] = false;
-          room.curByoyomi[nextTurn] = room.byoyomi;
-        }
+        // 走子后重置下一手玩家的读秒（进入新回合计时）：
+        //  · 每手读秒独立 → curByoyomi 回满；
+        //  · 若下一手本时已为 0（本时耗尽后的读秒局 / 0+10 快棋）→ 直接置 inByoyomi=true，
+        //    避免旧实现"钟已 0 却仍显示本时 0:00"直到下一拍才切读秒的一拍空窗。
+        const nextTurn = game.turn;
+        room.inByoyomi = room.inByoyomi || { b: false, w: false };
+        room.curByoyomi = room.curByoyomi || { b: 0, w: 0 };
+        room.inByoyomi[nextTurn] = (room.clock[nextTurn] || 0) <= 0 && (room.byoyomi || 0) > 0;
+        room.curByoyomi[nextTurn] = room.byoyomi || 0;
+        // 下一手的计时基准 = 落子这一刻（`_tick` 不会再把这一手之前的时间算到对手头上）
+        room._clockRef = now;
         this._checkGameOver(room);
         this._pushState(room);
         return { ok: true };
@@ -86,6 +106,20 @@ module.exports = function applyGameplay(X) {
       const room = this._room(seat.roomId);
       if (!room || room.status !== 'PLAYING') return { ok: false, error: '对局未在进行' };
       if (room.game.isGameOver()) return { ok: false, error: '对局已结束' };
+      // ⚠️ 2026-12-20：入玉宣言前先按真实时间结算当前手番棋钟（AJSA 条件⑤：宣言方必须还有时间）。
+      // 旧实现直接 `game.declareNyugyoku(seat)` —— 若该方钟其实已耗尽、只是 tick 还没跑到，
+      // 会先判「入玉宣言胜」而不是「時間切れ负」（超时后还能靠宣言翻盘）。与 makeMove 同口径：
+      // 先扣时；已耗尽 → 直接時間切れ判负并返回 timedOut；否则才交给规则引擎判定。
+      if (seat.seat === room.game.turn) {
+        const now = Date.now();
+        const elapsed = Math.max(0, now - (room._clockRef || now));
+        room._clockRef = now;
+        const { expired } = this._chargeClock(room, elapsed);
+        if (expired) {
+          this._adjudicateTimeout(room);
+          return { ok: false, error: '时间已用完', timedOut: true };
+        }
+      }
       const r = room.game.declareNyugyoku(seat.seat);
       if (!r.ok) return { ok: false, error: r.error };
       this._checkGameOver(room);
@@ -144,24 +178,40 @@ module.exports = function applyGameplay(X) {
       room.status = 'FINISHED';
       room.result = game.result;
       room.resultDetail = game.resultDetail;
-      this._stopClock(room);
-      // 感想战：终局自动初始化演示状态（演示权归房主，见 PLAN §G）
-      this._initDemo(room);
-      // 向全场推送终局 state（含 demo）——双方与观战者据此统一自动进入感想战；
-      // 否则只有触发终局的那个连接能进入（其余成员停在旧画面）
-      this._pushState(room);
-      // 对局结束：清理断线宽限计时器 + 清除快照（对局已落盘 records，无需恢复）
+      // ⚠️ 2026-12-20 修复：原先误传 `room`（对象）给 `_stopClock(roomId)` → 定时器从未清掉：
+      // FINISHED 房间的 interval 每秒空转（长期泄漏），"再来一局"后还会多出一个野定时器。
+      this._stopClock(room.id);
+      // 对局结束：先清理断线宽限计时器 + 快照（不依赖下面的推送/演示是否成功）
       const timers = this._disconnectTimers.get(room.id);
       if (timers) {
         for (const t of timers.values()) clearTimeout(t);
         this._disconnectTimers.delete(room.id);
       }
       this._clearSnapshot(room.id);
+      // ⚠️ 2026-12-20：终局后的"非关键步骤"（感想战初始化 / state 推送）与**结算落盘**解耦。
+      // 旧顺序里 `_initDemo` 或 `_pushState` 任一抛错都会在这里中断 → `_finalize` 永远不执行，
+      // 而 status 已是 FINISHED，后续 `_checkGameOver` 都被幂等守卫弹回 → 棋谱/ELO/赛事回调永久丢失。
+      // 现在各自兜错记日志，`_finalize` 必达（它内部各副作用也已独立兜错）。
+      try { this._initDemo(room); } catch (err) {
+        log.error('rooms', '终局感想战初始化失败', { err, roomId: room.id });
+      }
+      // 向全场推送终局 state（含 demo）——双方与观战者据此统一自动进入感想战；
+      // 否则只有触发终局的那个连接能进入（其余成员停在旧画面）
+      try { this._pushState(room); } catch (err) {
+        log.error('rooms', '终局 state 推送失败', { err, roomId: room.id });
+      }
       this._finalize(room);
     },
 
     /** 结算落盘（ELO / 经验 / 棋谱 / 赛事回调 / `game_over` 广播）——**唯一出口** */
     _finalize(room) {
+      // ⚠️ 2026-12-20 结算一次性守卫（防重复落盘）：
+      // `_checkGameOver` 已有 status==='FINISHED' 守卫，但 `_finalize` 自身的副作用
+      // （ELO/经验/积分/棋谱/赛事回调）**都不是幂等的**（`ratings.applyGameResult` 每调一次都会
+      // 再改一次分）。任何未来/异常的重入（重复调用、恢复重放、回调再触发终局）都应在这里被挡住。
+      // 在函数最前面置位：副作用只会执行一次；`rematch()` / `_startGame()` 开新一局时重置。
+      if (room._finalized) return;
+      room._finalized = true;
       const game = room.game;
       const b = room.players.b;
       const w = room.players.w;
@@ -240,7 +290,8 @@ module.exports = function applyGameplay(X) {
         }
       }
       // 广播对局结束（record 可能为 null：棋谱保存失败时仍必须广播终局）
-      this._broadcast(room.id, {
+      // 独立兜错：推送/broadcaster 抛错不得让 `_checkGameOver`（以及 tick 定时器）抛异常。
+      safe(() => this._broadcast(room.id, {
         type: 'game_over',
         data: {
           roomId: room.id,
@@ -250,8 +301,8 @@ module.exports = function applyGameplay(X) {
           recordId: record ? record.id : null,
           names: [b ? b.name : '先手', w ? w.name : '後手'],
         },
-      });
-      this._pushState(room);
+      }), 'game_over 广播');
+      safe(() => this._pushState(room), '终局 state 推送');
     },
 
     rematch(clientId) {
@@ -275,6 +326,10 @@ module.exports = function applyGameplay(X) {
         room.status = 'PLAYING';
         room.result = null;
         room.resultDetail = null;
+        // 新一局：结算守卫复位（上一局的 _finalized=true 不能挡住这一局的落盘）；
+        // 恢复局标记也清零（这已经是玩家们主动续开的新局，不再是"重启恢复的旧局"）。
+        room._finalized = false;
+        room.restored = false;
         // 先后手互换（F2）：上局先手变后手、后手变先手。
         // ⚠️ 让子局：手合（少掉的棋子）固定在 `b` 座 → 换座即「上下手一并互换」，
         //    新的先手就是新上手；前端据 `state.handicapLabel` 继续标注「上手先手 · 不计 ELO」。
@@ -284,11 +339,19 @@ module.exports = function applyGameplay(X) {
         room.lastMoveTs = Date.now();
         room.lastActiveAt = Date.now();
         room.gameStartedAt = Date.now(); // P3：本局起点（durationSec 用，避免算成整个房龄）
+        room.emptySince = null;
         room.recordId = null;
         room.moveTimes = [];
         room.demo = null; // 再来一局：退出感想战，清空推演
         room.rematchVotes = {};
         this._startClock(room);
+        // 上一局结束时 `_checkGameOver` 清掉了断线计时器；若此刻有座位仍处于断线态
+        // （典型：该玩家投了 rematch 票后连接断开），新局必须重新排宽限判负计时，
+        // 否则服务端一直以为他"在线"（不再排计时），对手要空等到棋钟走完。
+        for (const s of ['b', 'w']) {
+          const p = room.players[s];
+          if (p && p.connected === false) this._scheduleDisconnectLoss(room.id, s);
+        }
         this._broadcast(room.id, { type: 'game_start', data: { roomId: room.id, code: room.code } });
         this._pushState(room);
       } else if (!already) {
@@ -321,9 +384,13 @@ module.exports = function applyGameplay(X) {
       const pw = room.players.w;
       room.players.b = pw;
       room.players.w = pb;
-      // 用 _bindClient 重绑：顺带修正 clientToPlayer、room.players[seat].clientId、playerToClient
-      if (pw && pw.clientId) this._bindClient(pw.clientId, room.id, 'b');
-      if (pb && pb.clientId) this._bindClient(pb.clientId, room.id, 'w');
+      // 用 _bindClient 重绑：顺带修正 clientToPlayer、room.players[seat].clientId、playerToClient。
+      // ⚠️ 2026-12-20 修复：只重绑**确实在线**的连接。掉线座位的 clientId 仍保留旧连接 id
+      //（`_unbindClient` 不会清它），旧实现无条件 `_bindClient(pw.clientId,…)` 会把死连接
+      // 重新标成 connected=true → 对手看到"在线"、服务端不排断线计时、该玩家真重连时
+      // `reconnect()` 又因 connected=true 找不到座位（只能靠 request_state 兜底）。
+      if (pw && pw.clientId && pw.connected !== false) this._bindClient(pw.clientId, room.id, 'b');
+      if (pb && pb.clientId && pb.connected !== false) this._bindClient(pb.clientId, room.id, 'w');
     },
 
     leave(clientId) {

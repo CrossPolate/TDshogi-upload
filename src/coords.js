@@ -19,12 +19,16 @@
 
 // rank 字母 → y 坐标（a=1 ... i=9）
 function rankCharToY(rankChar) {
+  if (typeof rankChar !== 'string' || !/^[a-i]$/.test(rankChar)) {
+    throw new Error(`非法段字符: ${rankChar}`);
+  }
   const n = rankChar.charCodeAt(0) - 97; // a=0 ... i=8
   return n + 1;
 }
 
 // y 坐标 → rank 字母
 function yToRankChar(y) {
+  if (!Number.isInteger(y) || y < 1 || y > 9) throw new Error(`非法段号: ${y}`);
   return String.fromCharCode(97 + (y - 1)); // a ... i
 }
 
@@ -44,7 +48,9 @@ function usiSquareToXY(sq) {
  * { x, y } → USI 格子名 "7g"
  */
 function xyToUsiSquare(x, y) {
-  if (x < 1 || x > 9 || y < 1 || y > 9) throw new Error(`非法坐标: ${x},${y}`);
+  if (!Number.isInteger(x) || !Number.isInteger(y) || x < 1 || x > 9 || y < 1 || y > 9) {
+    throw new Error(`非法坐标: ${x},${y}`);
+  }
   return `${x}${yToRankChar(y)}`;
 }
 

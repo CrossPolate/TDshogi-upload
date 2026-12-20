@@ -5,18 +5,20 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>TDShogi · 离线</title>
   <style>
-    html,body{height:100%;margin:0;background:#14161a;color:#f2ebd9;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif}
-    .wrap{min-height:100%;display:flex;align-items:center;justify-content:center;padding:24px}
-    .card{max-width:420px;text-align:center;background:#1e2128;border:1px solid rgba(201,162,39,.25);border-radius:14px;padding:28px}
-    .logo{font-size:28px;font-weight:900;color:#e8c46a;letter-spacing:1px}
-    p{font-size:13px;line-height:1.8;color:#8a8f98}
-    a{display:inline-block;margin-top:14px;padding:9px 16px;border-radius:8px;background:#c9a227;color:#14161a;text-decoration:none;font-weight:700}
+    html,body{height:100%;margin:0;background:#0e1b1e;color:#f6f2e8;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif}
+    .wrap{box-sizing:border-box;min-height:100%;display:grid;place-items:center;padding:20px}
+    .card{max-width:400px;background:#172a2e;border:1px solid #344649;border-radius:16px;padding:28px}
+    .logo{font:700 22px Georgia,serif;color:#efc486;display:flex;align-items:center;gap:10px}
+    h1{font-size:24px;margin-top:32px}
+    p{font-size:15px;line-height:1.8;color:#bdcccb}
+    a{display:block;text-align:center;margin-top:24px;padding:13px;border-radius:8px;background:#efc486;color:#10272a;text-decoration:none;font-weight:700}
   </style>
 </head>
 <body>
   <div class="wrap"><div class="card">
-    <div class="logo">TDShogi</div>
-    <p>当前没有网络连接。已缓存的页面可以继续打开；对局与好友约战需要联网。</p>
+    <div class="logo"><img src="/favicon.svg" width="36" height="36" alt=""> TDShogi</div>
+    <h1>网络连接已断开</h1>
+    <p>对局中的棋钟可能仍在走。请检查网络，恢复连接后尽快返回对局。</p>
     <a href="/">重新连接</a>
   </div></div>
 </body>

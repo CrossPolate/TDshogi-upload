@@ -133,7 +133,7 @@
             ? `<div style="font-size:12px;color:var(--text-dim);margin-top:6px;line-height:1.6;">${esc(m.description)}</div>`
             : '';
           return `
-        <div class="record-item" data-href="review.html?id=${encodeURIComponent(r.id)}">
+        <div class="record-item" role="link" tabindex="0" data-href="review.html?id=${encodeURIComponent(r.id)}">
           ${title}
           <div style="font-size:14px;">${esc(names[0])} <span style="color:var(--text-dim);font-size:12px;">vs</span> ${esc(names[1])}</div>
           <div class="r-result ${r.result === 'b' || r.result === 'w' ? 'result-win' : 'result-draw'}">${esc(res)} <span style="color:var(--text-dim);font-size:12px;">（${r.moveCount} 手）</span></div>
@@ -182,7 +182,11 @@
         this._teardown.push(() => btnSearch.removeEventListener('click', onSearch));
       }
 
-      const onQKeydown = (e) => { if (e.key === 'Enter') { page = 1; load(); } };
+      // 中文输入法组词中的回车是“上屏”，不能当检索触发
+      const onQKeydown = (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') { page = 1; load(); }
+      };
       if (qEl) {
         qEl.addEventListener('keydown', onQKeydown);
         this._teardown.push(() => qEl.removeEventListener('keydown', onQKeydown));
@@ -212,6 +216,17 @@
       if (listEl) {
         listEl.addEventListener('click', onListClick);
         this._teardown.push(() => listEl.removeEventListener('click', onListClick));
+        // 记录条目可 Tab 聚焦：回车 / 空格进入复盘（复用 data-href 的点击委托）
+        const onListKeydown = (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          const item = e.target && e.target.closest && e.target.closest('.record-item');
+          if (!item) return;
+          e.preventDefault();
+          item.click();
+        };
+        listEl.addEventListener('keydown', onListKeydown);
+        this._teardown.push(() => listEl.removeEventListener('keydown', onListKeydown));
       }
 
       renderOpeningFilter();

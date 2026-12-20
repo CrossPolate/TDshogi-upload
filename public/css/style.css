@@ -2,7 +2,6 @@
    TDShogi 全局样式 — 和风传统 × 现代深色
    深墨蓝黑底衬托桧木暖色棋盘，金色点缀，卡片式圆角微动效
    ============================================================ */
-@import url('https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;700;900&family=Noto+Sans+SC:wght@400;500;700&display=swap');
 
 :root {
   /* 背景 */
@@ -534,17 +533,14 @@ input[type=file]::file-selector-button:hover {
   border: 1px solid rgba(255, 255, 255, 0.05);
   margin-bottom: 32px;
 }
-/* 插画层（2026-10-31）：将棋氛围图垫底，上半留黑给标题；文案浮在其上 */
+/* 插画与排版见 dojo.css，层本身不拦截按钮。 */
 .hero::before {
   content: '';
   position: absolute;
   inset: 0;
-  background: url('../img/hero-shogi.jpg') center 72% / cover no-repeat;
-  opacity: 0.5;
   pointer-events: none;
 }
 .hero > * { position: relative; z-index: 1; }
-.theme-light .hero::before { opacity: 0.22; }
 .hero-title {
   font-family: var(--font-serif);
   font-size: 44px;

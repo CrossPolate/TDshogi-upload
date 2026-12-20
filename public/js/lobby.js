@@ -21,28 +21,29 @@
     title: '对战 · TDShogi',
 
     render() {
-      // —— 原 lobby.html 的 <main class="container"> … </main> 主体，逐字保留 ——
       return `
-  <main class="container">
+  <main class="container dojo-lobby">
     <header class="page-head">
       <h1 class="page-title">对战大厅</h1>
-      <p class="page-sub">快速匹配在线对手，或创建房间邀请好友 —— 免注册即刻开局</p>
+      <p class="page-sub">匹配在线对手，或用房间码与好友对局。</p>
+      <a class="dojo-practice-link" href="practice.html">练习棋盘</a>
     </header>
 
     <div class="lobby-grid">
       <!-- 快速匹配 -->
-      <div class="card lobby-card">
-        <h3>⚔️ 快速匹配</h3>
-        <p>一键匹配在线对手，两人即开，实时对局。</p>
-        <div style="font-size:12px;color:var(--text-dim);margin:10px 0 6px;">⏱ 比赛时间</div>
-        <select class="select" id="matchTimeControl" style="width:100%;margin-bottom:14px;">
+      <div class="card lobby-card dojo-quick">
+        <h2><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#match"/></svg>快速匹配</h2>
+        <label for="matchTimeControl">比赛时间</label>
+        <div class="dojo-line">
+        <select class="select" id="matchTimeControl">
           <option value="10:00" selected>10 分钟包干（标准）</option>
           <option value="15+60">15 分钟 + 60 秒读秒</option>
           <option value="10+30">10 分钟 + 30 秒读秒</option>
           <option value="10sec">10 秒快棋</option>
         </select>
         <div id="matchControls">
-          <button class="btn btn-primary btn-lg" id="btnQuickMatch" style="width:100%;">开始匹配</button>
+          <button class="btn btn-primary btn-lg" id="btnQuickMatch">开始匹配</button>
+        </div>
         </div>
         <!-- 赛事约战（2026-10-11）：有可进行的赛事对局时显示，点击即与指定对手开局 -->
         <div id="tnMatchBox" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
@@ -57,11 +58,11 @@
       </div>
 
       <!-- 创建房间 -->
-      <div class="card lobby-card">
-        <h3>🏠 创建房间</h3>
+      <div class="card lobby-card dojo-create">
+        <h2><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#room"/></svg>创建房间</h2>
         <p>生成 6 位房间码，邀请好友加入对局。</p>
         <div style="margin:14px 0;">
-          <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px;">比赛时间</div>
+          <label for="roomTimeControl">比赛时间</label>
           <select class="select" id="roomTimeControl" style="width:100%;">
             <option value="10:00">10 分钟包干（标准比赛）</option>
             <option value="15+60">15 分钟 + 60 秒读秒</option>
@@ -71,7 +72,7 @@
         </div>
         <!-- 手合割（駒落ち让子）：选项由服务端 \`hello.handicaps\` 下发，前端不抄那张表 -->
         <div style="margin:0 0 14px;">
-          <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px;">手合割（让子）</div>
+          <label for="roomHandicap">手合割（让子）</label>
           <select class="select" id="roomHandicap" style="width:100%;">
             <option value="even">平手（标准开局）</option>
           </select>
@@ -97,23 +98,25 @@
       </div>
 
       <!-- 加入房间 -->
-      <div class="card lobby-card">
-        <h3>🔑 加入房间</h3>
-        <p>输入好友提供的 6 位房间码加入对局。</p>
-        <input class="input" id="joinCode" placeholder="输入房间码，如 AB3X7Q" maxlength="6" style="width:100%;text-transform:uppercase;letter-spacing:4px;margin-bottom:12px;">
+      <div class="card lobby-card dojo-join">
+        <h2><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#join"/></svg>加入房间</h2>
+        <label for="joinCode">输入 6 位房间码</label>
+        <input class="input" id="joinCode" placeholder="AB3X7Q" maxlength="6" autocomplete="off" spellcheck="false" autocapitalize="characters">
         <!-- 私人房间密码：仅在服务端回「需要密码」后出现（PLAN §T2），平时不占版面 -->
         <div id="joinPasswordWrap" style="display:none;margin-bottom:12px;">
           <input class="input" id="joinPassword" type="password" placeholder="该房间需要密码" maxlength="8" style="width:100%;">
         </div>
-        <button class="btn btn-primary btn-lg" id="btnJoinRoom" style="width:100%;">加入房间</button>
+        <div class="dojo-line">
+        <button class="btn btn-primary btn-lg" id="btnJoinRoom">加入房间</button>
         <!-- 凭房间码观战（PLAN §T2）：私人房观战需密码；赛事房/普通房直接进 -->
-        <button class="btn btn-ghost" id="btnSpectateRoom" style="width:100%;margin-top:8px;">👁 观战（用房间码）</button>
+        <button class="btn btn-ghost" id="btnSpectateRoom"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#watch"/></svg>观战</button>
+        </div>
       </div>
     </div>
 
     <!-- 进行中对局（观战） -->
     <section class="card pad-card">
-      <div class="section-title">进行中的对局（观战）</div>
+      <h2 class="section-title">进行中的对局</h2>
       <div id="activeGames"></div>
     </section>
   </main>`;
@@ -121,11 +124,14 @@
 
     mount(container) {
       this._teardown = [];
+      const self = this;
       const guest = global.NAV.getGuest();   // 铁律1：替代原 NAV.renderNav('lobby')（导航由外壳渲染）
       const api = global.API;                // 铁律2：不再 api.connect（外壳持有唯一 WS）
       const $ = (id) => UI.$(id);
       const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
+      // 动态拼接文案（带等待秒数/时制名/重试次数）无法靠 i18n 的 DOM 整段匹配翻译
+      const tr = (s, vars) => ((global.I18N && global.I18N.t) ? global.I18N.t(s, vars) : s);
 
       // 元素事件统一登记（元素虽随 DOM 销毁，仍一并记录，双保险）
       const on = (el, ev, fn) => {
@@ -133,6 +139,142 @@
         el.addEventListener(ev, fn);
         this._teardown.push(() => el.removeEventListener(ev, fn));
       };
+
+      // ------------------------------------------------------------------
+      // 联机可靠性（2026-12-20）：连接态 / 在途动作 / 匹配等待
+      //
+      // 真实对局前的痛点：
+      //  - 离线时点「开始匹配 / 创建 / 加入 / 观战」：旧 api.send 会悄悄入队，
+      //    看 spinner 以为在排队，实际重连后才发；
+      //  - 匹配中 WS 断开：服务端 _unbindClient 会立刻把本连接移出队列，
+      //    但大厅 spinner 仍一直转 —— 重连后也不会重新入队（永远等不到对手）；
+      //  - 建房/加入/观战连点会重复发请求（重复建房 / 重复加入）；
+      //  - 等待房房主断线后重连：房间还在，但大厅不知道要重新绑定，只能看到旧码。
+      // 处理：动作只在连接打开时 trySend（不排队）；在途时禁用触发按钮；关闭时
+      // 保留“仍想匹配”的意图，hello 到达后按服务端 reconnect 信息决定回对局或重新入队。
+      // ------------------------------------------------------------------
+      const OFFLINE_MSG = '当前未连接服务器，操作未发送，请稍后重试';
+      const ACTION_TIMEOUT_MS = 10000;
+      let connected = !!(api.isConnected && api.isConnected());
+      let wasDisconnected = false;
+      let offlineNotified = false;
+      let reconnectAttempt = 0;
+      let pendingAction = null;       // { type, btn, timer } — 在途的建房/加入/观战/赛事
+      let matchTC = '10:00';
+      let matchTCName = '10分钟包干（标准）';
+      let matchElapsed = 0;
+      let matchTimer = null;
+
+      /** 只发不收尾：连接未打开时返回 false（绝不进离线队列）。 */
+      function trySend(msg) {
+        if (typeof api.trySend === 'function') return api.trySend(msg);
+        if (api.isConnected && api.isConnected()) { api.send(msg); return true; }
+        return false;
+      }
+
+      function ensureMatchTip() {
+        let tip = document.getElementById('matchWaitTimer');
+        if (!tip) {
+          const wait = $('matchWait');
+          if (!wait || !document.createElement) return null;
+          tip = document.createElement('div');
+          tip.id = 'matchWaitTimer';
+          tip.style.cssText = 'margin-top:8px;font-size:13px;color:var(--text-dim);';
+          wait.appendChild(tip);
+        }
+        return tip;
+      }
+
+      function updateMatchTip() {
+        const tip = ensureMatchTip();
+        if (!tip) return;
+        if (!connected) {
+          if (reconnectAttempt > 0) {
+            tip.textContent = tr('⚠️ 连接已断开，正在重连…（第 {n} 次尝试）重连后将自动继续匹配', { n: reconnectAttempt });
+          } else {
+            tip.textContent = '⚠️ 连接已断开，正在重连…重连后将自动继续匹配';
+          }
+          return;
+        }
+        tip.textContent = tr('已等待 {n} 秒…（超过 30 秒仍未匹配可点取消后重试）', { n: matchElapsed });
+      }
+
+      function stopMatchClock() {
+        if (matchTimer !== null) {
+          clearInterval(matchTimer);
+          matchTimer = null;
+        }
+      }
+
+      function startMatchClock() {
+        if (matchTimer !== null) return;
+        matchTimer = setInterval(() => {
+          if (!self._matchActive || !connected) return; // 断线期间不计时：服务端已把本连接移出队列
+          matchElapsed += 1;
+          updateMatchTip();
+        }, 1000);
+      }
+
+      function showMatchWait(tcName) {
+        const wait = $('matchWait');
+        const controls = $('matchControls');
+        if (controls) controls.style.display = 'none';
+        if (wait) {
+          // 更新静态模板里的说明行（不重建 DOM，保留既有视觉结构）
+          const waitTitle = wait.querySelector ? wait.querySelector('div:nth-child(2)') : null;
+          if (waitTitle && waitTitle.firstChild && waitTitle.firstChild.nodeType === 3) {
+            waitTitle.firstChild.nodeValue = tr('正在寻找 {name} 对手…', { name: tcName || matchTCName });
+          }
+          wait.classList.add('show');
+        }
+        updateMatchTip();
+        startMatchClock();
+      }
+
+      function hideMatchWait() {
+        stopMatchClock();
+        const wait = $('matchWait');
+        const controls = $('matchControls');
+        if (wait) wait.classList.remove('show');
+        if (controls) controls.style.display = 'block';
+      }
+
+      /** 在途动作锁：同一时刻只允许一个建房/加入/观战/赛事请求，防止连点重复提交。 */
+      function beginAction(type, btn) {
+        if (pendingAction) return false;
+        if (!connected || typeof api.isConnected !== 'function' || !api.isConnected()) {
+          toast(OFFLINE_MSG);
+          return false;
+        }
+        pendingAction = { type, btn: btn || null, timer: null };
+        pendingAction.timer = setTimeout(() => {
+          if (!pendingAction) return;
+          endAction(true);
+        }, ACTION_TIMEOUT_MS);
+        if (btn) {
+          btn.disabled = true;
+          btn.setAttribute('aria-busy', 'true');
+        }
+        return true;
+      }
+
+      function endAction(timedOut) {
+        if (!pendingAction) return;
+        if (pendingAction.timer !== null) clearTimeout(pendingAction.timer);
+        const btn = pendingAction.btn;
+        pendingAction = null;
+        if (btn) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+        }
+        if (timedOut) {
+          toast('请求超时，请检查网络后重试');
+          // 10 秒无回执很可能是半开连接：主动换连接，避免停在一个“看起来在线”的死 socket 上
+          if (api.isConnected && api.isConnected() && typeof api.reconnectNow === 'function') {
+            api.reconnectNow('action_timeout');
+          }
+        }
+      }
 
       // ------------------------------------------------------------------
       // 服务端状态镜像（SPA 切页清理用）
@@ -147,51 +289,32 @@
 
       /** 主动结束匹配并复位 UI（取消按钮 / 转去观战 / 转去赛事共用） */
       const stopMatching = () => {
-        if (!this._matchActive) return;
-        this._matchActive = false;
-        api.send({ type: 'cancel_match' });
-        const wait = $('matchWait');
-        const controls = $('matchControls');
-        if (wait) wait.classList.remove('show');
-        if (controls) controls.style.display = 'block';
+        if (!self._matchActive) return;
+        self._matchActive = false;
+        // 取消是用户主动动作：离线时服务端已在断线瞬间把本连接移出队列，无需（也不应）排队补发。
+        trySend({ type: 'cancel_match' });
+        hideMatchWait();
       };
 
       // ---- 快速匹配 ----
       on($('btnQuickMatch'), 'click', () => {
-        this._matchActive = true;
+        if (self._matchActive || pendingAction) return;
         const sel = $('matchTimeControl');
         const timeControl = (sel && sel.value) || '10:00';
         const tcName = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : timeControl;
-        api.send({ type: 'quick_match', data: { timeControl } });
-        $('matchControls').style.display = 'none';
-        const wait = $('matchWait');
-        const waitTitle = wait.querySelector('div:nth-child(2)');
-        if (waitTitle) waitTitle.childNodes[0].nodeValue = `正在寻找 ${tcName} 对手…`;
-        wait.classList.add('show');
-        // ⚠️ 2026-10-02 体验修复：显示已等待时长（此前只有 spinner，用户无法判断是否卡死）
-        let tip = $('matchWaitTimer');
-        if (!tip) {
-          tip = document.createElement('div');
-          tip.id = 'matchWaitTimer';
-          tip.style.cssText = 'margin-top:8px;font-size:13px;color:var(--text-dim);';
-          wait.appendChild(tip);
+        if (!connected || typeof api.isConnected !== 'function' || !api.isConnected()) {
+          toast(OFFLINE_MSG);
+          return;
         }
-        let sec = 0;
-        tip.textContent = '已等待 0 秒…';
-        const iv = setInterval(() => {
-          sec += 1;
-          tip.textContent = `已等待 ${sec} 秒…（超过 30 秒仍未匹配可点取消后重试）`;
-        }, 1000);
-        // 等待 UI 一旦被隐藏（匹配成功 / 失败 / 取消），自动停表
-        const obs = new MutationObserver(() => {
-          if (!wait.classList.contains('show')) { clearInterval(iv); obs.disconnect(); }
-        });
-        obs.observe(wait, { attributes: true, attributeFilter: ['class'] });
-        // SPA：切页时也要停表/断观察（否则计时器泄漏到别的页面）
-        this._teardown.push(() => {
-          clearInterval(iv);
-          try { obs.disconnect(); } catch (_) {}
-        });
+        if (!trySend({ type: 'quick_match', data: { timeControl } })) {
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+          return;
+        }
+        matchTC = timeControl;
+        matchTCName = tcName || timeControl;
+        matchElapsed = 0;
+        self._matchActive = true; // 先按意图锁定（matching/error 回执会校准）
+        showMatchWait(tcName);
       });
       on($('btnCancelMatch'), 'click', stopMatching);
 
@@ -232,15 +355,18 @@
         $('roomPasswordWrap').style.display = e.target.checked ? 'block' : 'none';
       });
       on($('btnCreateRoom'), 'click', () => {
+        const btn = $('btnCreateRoom');
         const timeControl = $('roomTimeControl').value || '10:00';
         const isPrivate = $('roomPrivate').checked;
         const password = $('roomPassword').value.trim();
         if (isPrivate && password && (password.length < 4 || password.length > 8)) {
           return toast('房间密码需 4-8 位');
         }
+        // 在途锁：连点只发一次；断线/未连接时直接提示，不把建房请求塞进离线队列
+        if (!beginAction('create_room', btn)) return;
         lastCreatedPrivate = isPrivate;
         lastCreatedHasPassword = !!(isPrivate && password);
-        api.send({
+        const sent = trySend({
           type: 'create_room',
           data: {
             timeControl, isPrivate, password,
@@ -248,21 +374,77 @@
             handicap: $('roomHandicap').value || null,
           },
         });
+        if (!sent) {
+          endAction(false);
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+        }
       });
+
+      // ---- 复制房间码 ----
+      // 旧版按钮一直没有绑定事件（点了没反应）。优先 Clipboard API；非安全上下文/权限被拒时
+      // 选中 #roomCode 文本后用 execCommand('copy') 回退；仍失败则保持选区，提示用户手动复制。
+      // 提示全部复用既有 i18n 键：已复制 / 复制失败，请手动选择文本复制（不新增翻译）。
+      function selectRoomCodeText(el) {
+        try {
+          if (global.getSelection && document.createRange) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const sel = global.getSelection();
+            if (sel) {
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+            return true;
+          }
+        } catch (_) { /* 选区失败不阻断：至少还能给出失败提示 */ }
+        return false;
+      }
+      async function copyRoomCode() {
+        const el = $('roomCode');
+        const code = el ? String(el.textContent || '').trim() : '';
+        if (!code) return toast('复制失败，请手动选择文本复制');
+        let ok = false;
+        try {
+          if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
+            await global.navigator.clipboard.writeText(code);
+            ok = true;
+          }
+        } catch (_) { ok = false; }
+        if (!ok) {
+          // 先选中房间码本身，execCommand('copy') 才会复制到正确内容；
+          // 失败时保留选区，用户可直接 Ctrl/Cmd+C（或长按复制）。
+          selectRoomCodeText(el);
+          try {
+            ok = !!(document.execCommand && document.execCommand('copy'));
+          } catch (_) { ok = false; }
+        }
+        if (ok) return toast('已复制');
+        // 某些浏览器 execCommand 失败后会丢掉选区，再选一次供手动复制
+        selectRoomCodeText(el);
+        return toast('复制失败，请手动选择文本复制');
+      }
+      on($('btnCopyCode'), 'click', () => { copyRoomCode(); });
 
       // ---- 加入房间 ----
       on($('btnJoinRoom'), 'click', () => {
+        const btn = $('btnJoinRoom');
         const code = $('joinCode').value.trim().toUpperCase();
         if (!/^[A-Z0-9]{6}$/.test(code)) return toast('请输入 6 位有效房间码');
+        if (!beginAction('join_room', btn)) return;
         const password = $('joinPassword').value.trim();
-        api.send({ type: 'join_room', data: { code, password } });
+        if (!trySend({ type: 'join_room', data: { code, password } })) {
+          endAction(false);
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+        }
       });
 
       // ---- 凭房间码观战（PLAN §T2）----
       // 私人房：房间码 + 密码 = 房主的邀请；赛事房/普通房：直接进
       on($('btnSpectateRoom'), 'click', () => {
+        const btn = $('btnSpectateRoom');
         const code = $('joinCode').value.trim().toUpperCase();
         if (!/^[A-Z0-9]{6}$/.test(code)) return toast('请输入 6 位有效房间码');
+        if (!beginAction('spectate', btn)) return;
         const password = $('joinPassword').value.trim();
         // 密码必须随「跳到 play 页的那个新连接」一起过去（授权不跨连接）。
         // 放 sessionStorage 而非 URL：避免密码留在浏览器历史与服务端访问日志里。
@@ -275,9 +457,12 @@
         // 不先 leave 的话房主会一边观战别人、一边留下一个可被加入的幽灵房。
         if (this._waitingRoom) {
           this._waitingRoom = null;
-          api.send({ type: 'leave' });
+          trySend({ type: 'leave' });
         }
-        api.send({ type: 'spectate', data: { code, password } });
+        if (!trySend({ type: 'spectate', data: { code, password } })) {
+          endAction(false);
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+        }
       });
       // 回车直接加入（房间码 / 密码框内均可）
       ['joinCode', 'joinPassword'].forEach((id) => {
@@ -288,12 +473,10 @@
 
       // ---- WS 事件（api.on 返回退订函数 → 直接记进 teardown）----
       this._teardown.push(api.on('room_created', (data) => {
+        endAction(false);
         // 建房会离开匹配队列（服务端 _unbindClient 已移除）；等待中的 spinner 也要一起收起
         this._matchActive = false;
-        const wait = $('matchWait');
-        const controls = $('matchControls');
-        if (wait) wait.classList.remove('show');
-        if (controls) controls.style.display = 'block';
+        hideMatchWait();
         this._waitingRoom = { roomId: data.roomId, code: data.code };
         $('roomCode').textContent = data.code;
         $('roomCreated').style.display = 'block';
@@ -306,18 +489,19 @@
         // 已进入房间/观战」导致的被动退出（reason=identity_left_queue）。
         const wasActive = this._matchActive;
         this._matchActive = !!(d && d.ok);
-        const wait = $('matchWait');
-        const controls = $('matchControls');
-        if (wait) wait.classList.toggle('show', this._matchActive);
-        if (controls) controls.style.display = this._matchActive ? 'none' : 'block';
         if (this._matchActive) {
           // quick_match 成功时服务端会销毁原来的等待房 → 房间码 UI 必须一起收起，
           // 否则用户会对着一个已经失效的码发给好友。
           this._waitingRoom = null;
           const rc = $('roomCreated');
           if (rc) rc.style.display = 'none';
-        } else if (wasActive && d && d.reason === 'identity_left_queue') {
-          toast('你的身份已在另一处进入对局，已退出匹配');
+          // 重连后重新入队也会走到这里：恢复等待态/计时（不重置 matchElapsed）
+          showMatchWait(matchTCName);
+        } else {
+          hideMatchWait();
+          if (wasActive && d && d.reason === 'identity_left_queue') {
+            toast('你的身份已在另一处进入对局，已退出匹配');
+          }
         }
       }));
       this._teardown.push(api.on('room_closed', (data) => {
@@ -328,25 +512,31 @@
         toast('房间已关闭');
       }));
       this._teardown.push(api.on('room_joined', (data) => {
+        endAction(false);
         this._enteringGame = true;
         this._matchActive = false;
+        hideMatchWait();
         this._waitingRoom = null;
         toast('加入成功，对局开始！');
         const t = setTimeout(() => global.Router.navigate(`play.html?room=${data.roomId}`), 400);
         this._teardown.push(() => clearTimeout(t));
       }));
       this._teardown.push(api.on('matched', (data) => {
+        endAction(false);
         this._enteringGame = true;
         this._matchActive = false;
+        hideMatchWait();
         this._waitingRoom = null;
         toast('匹配成功！对局开始');
         const t = setTimeout(() => global.Router.navigate(`play.html?room=${data.roomId}`), 400);
         this._teardown.push(() => clearTimeout(t));
       }));
       this._teardown.push(api.on('game_start', (data) => {
+        endAction(false);
         if (location.search.includes('room')) return;
         this._enteringGame = true;
         this._matchActive = false;
+        hideMatchWait();
         this._waitingRoom = null;
         global.Router.navigate(`play.html?room=${data.roomId}`);
       }));
@@ -354,25 +544,33 @@
         // ⚠️ 2026-10-02 体验修复：观战跳转必须带 &spectate=1（与首页随机观战同口径）。
         // 否则 play 页会走 request_state → 非选手/未绑定 → 服务端回 no_room
         // → 被弹回大厅并谎报「该对局已结束或不存在」。
+        endAction(false);
         this._enteringGame = true;
+        this._matchActive = false;
+        hideMatchWait();
+        this._waitingRoom = null;
         global.Router.navigate(`play.html?room=${data.roomId}&spectate=1`);
       }));
       // 赛事约战（2026-10-11）：我方发起 或 对手发起 → 都进同一对局房。
       // 带 &join=1：play 页收到后会发 join_tournament_match 回位到座位（赛事房由系统建、需显式进座）。
       this._teardown.push(api.on('tournament_match_started', (data) => {
+        endAction(false);
         if (!data || !data.roomId) return;
         this._enteringGame = true;
+        this._matchActive = false;
+        hideMatchWait();
+        this._waitingRoom = null;
         toast(data.initiator ? '赛事对局已创建，祝好运！' : '对手发起了赛事对局，正在进入…');
         global.Router.navigate(`play.html?room=${encodeURIComponent(data.roomId)}&join=1`);
       }));
       this._teardown.push(api.on('error', (data) => {
+        endAction(false);
         if (!data || !data.message) return;
         toast(data.message);
         // 匹配失败一律复位等待 UI（此前靠 message 含「匹配」才复位，
         // 而「你正在对局中」/「同一身份不能自己和自己对弈」等文案不含「匹配」→ spinner 永远转）。
         this._matchActive = false;
-        $('matchWait').classList.remove('show');
-        $('matchControls').style.display = 'block';
+        hideMatchWait();
         // 私人房间需要密码（PLAN §T2）：服务端回的是**结构化标志** → 亮出密码框并聚焦。
         if (data.needPassword) {
           $('joinPasswordWrap').style.display = 'block';
@@ -381,9 +579,120 @@
         // 在局中被禁止观战：服务端回了 backRoomId → 引导回自己的对局（此前前端从不使用）
         if (data.backRoomId) {
           this._enteringGame = true;
+          this._waitingRoom = null;
           global.Router.navigate(`play.html?room=${encodeURIComponent(data.backRoomId)}`);
         }
       }));
+
+      // ------------------------------------------------------------------
+      // 重连后的状态对账（2026-12-20）
+      //  - hello.reconnect 报告断线期间已被拉进的 PLAYING 对局 → 直接回对局；
+      //  - 仍想匹配（_matchActive）→ 断线时服务端已把本连接移出队列，这里重新入队；
+      //  - 等待房（_waitingRoom）→ 用 request_state 让服务端重新绑定；回 state / no_room 定夺。
+      // ------------------------------------------------------------------
+      function reconcileAfterHello(d) {
+        if (self._enteringGame || pendingAction) return;
+        const rec = d && d.reconnect;
+        if (rec && rec.roomId) {
+          self._enteringGame = true;
+          self._matchActive = false;
+          self._waitingRoom = null;
+          hideMatchWait();
+          toast('已重新连接，正在返回进行中的对局…');
+          global.Router.navigate(`play.html?room=${encodeURIComponent(rec.roomId)}`);
+          return;
+        }
+        if (self._matchActive) {
+          // 重连后的重新入队：从 0 重新计等待时间（断线期间服务端队列里并没有我们）
+          matchElapsed = 0;
+          const ok = trySend({ type: 'quick_match', data: { timeControl: matchTC } });
+          if (ok) {
+            showMatchWait(matchTCName || matchTC);
+          } else {
+            self._matchActive = false;
+            hideMatchWait();
+            toast('重连后未能恢复匹配，请重新点击「开始匹配」');
+          }
+          return;
+        }
+        if (self._waitingRoom) {
+          // 等待房在断线后 20 秒内仍存活；重新绑定后服务端会回 state(WAITING) 或 no_room
+          trySend({ type: 'request_state', data: { roomId: self._waitingRoom.roomId } });
+        }
+      }
+      this._teardown.push(api.on('hello', (d) => {
+        connected = true;
+        reconcileAfterHello(d);
+      }));
+      this._teardown.push(api.on('close', () => {
+        connected = false;
+        wasDisconnected = true;
+        reconnectAttempt = 0;
+        endAction(false);
+        if (!offlineNotified) {
+          offlineNotified = true;
+          toast('连接已断开，正在重连…');
+        }
+        if (self._matchActive) {
+          stopMatchClock(); // 断线期间不计时：服务端已把本连接移出队列
+          updateMatchTip();
+        }
+      }));
+      this._teardown.push(api.on('reconnecting', (ev) => {
+        connected = false;
+        wasDisconnected = true;
+        reconnectAttempt = (ev && ev.attempt) || 0;
+        // 页面在断线后才挂载（没收到 close）或重连多次失败时，也至少提示一次“正在重连”
+        if (!offlineNotified) {
+          offlineNotified = true;
+          toast('连接已断开，正在重连…');
+        }
+        if (self._matchActive) { stopMatchClock(); updateMatchTip(); }
+      }));
+      this._teardown.push(api.on('open', () => {
+        connected = true;
+        reconnectAttempt = 0;
+        offlineNotified = false;
+        if (wasDisconnected) {
+          wasDisconnected = false;
+          toast('已重新连接');
+        }
+        // 断线期间列表可能停在失败态：重连后立刻刷新一次（5 秒轮询仍会继续）
+        lastGamesSig = '';
+        loadGames();
+        if (self._matchActive) updateMatchTip();
+      }));
+      // 等待房重连对账：服务端重新绑定后回 state（WAITING 保持 / PLAYING·FINISHED 进对局）
+      this._teardown.push(api.on('state', (data) => {
+        if (self._enteringGame || !self._waitingRoom || !data) return;
+        const rid = data.roomId || self._waitingRoom.roomId;
+        if (data.status === 'PLAYING' || data.status === 'FINISHED') {
+          self._enteringGame = true;
+          self._waitingRoom = null;
+          hideMatchWait();
+          global.Router.navigate(`play.html?room=${encodeURIComponent(rid)}`);
+          return;
+        }
+        if (data.status === 'WAITING') {
+          if (data.code) $('roomCode').textContent = data.code;
+          const rc = $('roomCreated');
+          if (rc) rc.style.display = 'block';
+        }
+      }));
+      this._teardown.push(api.on('no_room', (data) => {
+        if (!self._waitingRoom) return;
+        const rid = self._waitingRoom.roomId;
+        if (data && data.roomId && data.roomId !== rid) return;
+        self._waitingRoom = null;
+        const rc = $('roomCreated');
+        if (rc) rc.style.display = 'none';
+        toast('等待房间已失效（断线过久或房间已关闭），请重新创建');
+      }));
+      // SPA 切页清理：停表 / 释放定时器与在途锁
+      this._teardown.push(() => {
+        stopMatchClock();
+        if (pendingAction) endAction(false);
+      });
 
       // ---- 观战列表 + 赛事约战 ----
       let lastGamesSig = '';
@@ -443,9 +752,10 @@
           tnBtnBound = true;
           on(btn, 'click', () => {
             if (!myTnMatch) return;
+            if (!beginAction('start_tournament_match', btn)) return;
             // 赛事对局优先：还在快速匹配队列里就先退出，避免同时被匹配进另一局
             stopMatching();
-            api.send({
+            const sent = trySend({
               type: 'start_tournament_match',
               data: {
                 tournamentId: myTnMatch.tournamentId,
@@ -454,6 +764,10 @@
                 pairIndex: myTnMatch.pairIndex,
               },
             });
+            if (!sent) {
+              endAction(false);
+              toast('网络刚刚中断，操作未发送，请稍后重试');
+            }
           });
         }
       }

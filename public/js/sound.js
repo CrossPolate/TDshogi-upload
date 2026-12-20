@@ -8,6 +8,9 @@
  *  - playStart()     对局开始：上扬双音
  *  - playEnd()       对局结束：下行双音
  *  - bgmStart/Stop/Sync 对局 BGM（只播放管理员上架/装备的音频；没有则不播）
+ *  - playBgmPreview/stopBgmPreview 试听
+ *  - BGM 单通道独占（2026-12-19）：三轨主 BGM、试听、页面里任何原生音频（如后台
+ *    <audio controls>）同属 BGM 类，同一时刻只允许一种出声；行棋/读秒等音效不受限。
  *
  * 两种音源并存（2026-10-22 起：落子/吃子默认真实棋子敲击声；其余音效默认关闭）：
  *  - `default` 方案由 AudioContext 实时合成（仅当用户明确选择时使用）；
@@ -422,6 +425,7 @@
     } catch (_) {
       return false; // 连元素都建不出：交给调用方回退
     }
+    a._tdSfx = true;   // 音效：不参与 BGM 单通道独占（可与 BGM 同时出声）
     a.volume = opts && opts.volume != null ? opts.volume : 1;
     if (opts && opts.rate) a.playbackRate = opts.rate;
     let settled = false;
@@ -525,6 +529,9 @@
   }
 
   function bgmStartFile(url, name) {
+    // BGM 单通道：主 BGM 起播时，试听与原生音频让位（最新开始播放的胜出）
+    _dropPreview(true);
+    pauseExternalAudios(null);
     const gen = ++bgmGen;
     let settled = false;
     /** permanent=true 表示素材确实坏了（404），记下来别反复重试 */
@@ -540,6 +547,7 @@
     };
     try {
       const a = new global.Audio(encodeURI(url));
+      a._tdBgm = true;
       // ⚠️ 2026-10-08：game 轨可与对手曲交替 → 不 loop，用 onended 切下一轮
       const alt = bgmPhase === 'game' && bgmOpponentUrl && bgmPlayOpponent
         && bgmOpponentUrl !== bgmTracks.game;
@@ -586,9 +594,17 @@
     const url = wantOn ? currentTrackUrl() : null;
     const name = url ? url.split('/').pop().replace(/\.[^.]+$/, '') : bgmPhase;
 
+    if (!wantOn) {
+      // 音乐关：主 BGM 与试听一起停（BGM 类全静音）
+      bgmStopAudio();
+      _dropPreview(true);
+      return;
+    }
+
     // ⚠️ 同一首曲已在播/暂停 → 只恢复，不重建（重建会丢失播放进度）
     if (url && bgmMode === 'file' && bgmUrl === url && bgmEl) {
-      if (bgmEl.paused) {
+      // 试听 / 原生音频正在播时不要抢回来
+      if (bgmEl.paused && !anyBgmActive()) {
         try { const p = bgmEl.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {}
       }
       return;
@@ -689,20 +705,125 @@
   function bgmStart() { setPhase('game'); }
   function bgmStop() { setPhase('menu'); }
 
-  /**
-   * 试听专用：临时暂停 BGM（不清状态，resume 时从暂停点继续）。
-   * 2026-10-08 用户要求「试听时应该停止正在播放的 bgm」。
-   */
-  function bgmPauseForPreview() {
-    if (bgmEl) { try { bgmEl.pause(); } catch (_) {} }
+  // ==================================================================
+  // BGM 单通道独占（2026-12-19 用户要求）：「bgm 类只能同时播放一种，用代码控制，
+  // 比如商城预览时，暂时把主页的 bgm 静音，音效不限制」。
+  //  - 主 BGM（三轨，bgmEl）、试听（previewEl）、页面上的原生媒体元素
+  //    （如后台素材库的 <audio controls>）同属 BGM 类；
+  //  - 谁开始播，其他 BGM 类立即暂停（最新开始的胜出）；停播后若音乐开关
+  //    开着且无别的 BGM 在播，主 BGM 从暂停点恢复；
+  //  - 音效（playFileSound 建的元素，标记 _tdSfx）完全不参与，不限制。
+  // ==================================================================
+  let previewEl = null;      // 当前试听 <audio>
+  const extAudios = [];      // 页面上的原生媒体元素（非 Sound 所有）
+
+  function anyExternalPlaying() {
+    for (const el of extAudios) {
+      if (el && !el.paused) return true;
+    }
+    return false;
   }
-  /** 试听结束：恢复 BGM（若全局音乐开） */
-  function bgmResumeFromPreview() {
+
+  function anyBgmActive() {
+    return !!(previewEl && !previewEl.paused) || anyExternalPlaying();
+  }
+
+  function pauseMainBgmForExclusive() {
+    if (bgmEl && !bgmEl.paused) { try { bgmEl.pause(); } catch (_) {} }
+  }
+
+  function pauseExternalAudios(except) {
+    for (const el of extAudios) {
+      if (el && el !== except && !el.paused) { try { el.pause(); } catch (_) {} }
+    }
+  }
+
+  /** 其他 BGM 类都停了 → 恢复主 BGM（从暂停点续播；音乐关则不动） */
+  function resumeMainBgmIfIdle() {
+    if (anyBgmActive()) return;
     if (!musicOn()) return;
     if (bgmEl && bgmMode === 'file' && bgmEl.paused) {
       try { const p = bgmEl.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {}
     }
   }
+
+  /** 丢弃当前试听。noResume=true 用于「马上要有别的 BGM 顶上来」的场景，不闪回主 BGM */
+  function _dropPreview(noResume) {
+    const el = previewEl;
+    previewEl = null;
+    if (el) {
+      try { el.onended = null; el.onerror = null; } catch (_) {}
+      try { el.pause(); } catch (_) {}
+    }
+    if (!noResume) resumeMainBgmIfIdle();
+  }
+
+  /**
+   * 播放一条 BGM 试听（与主 BGM / 其他 BGM 类互斥）。
+   * @param {string} url
+   * @param {{onEnded?:Function, onError?:(reason:'error'|'blocked')=>void}} [handlers]
+   * @returns {boolean} false = 元素建不出/同步即失败
+   */
+  function playBgmPreview(url, handlers) {
+    if (!url) return false;
+    _dropPreview(true);            // 换试听：停旧的，不闪回主 BGM
+    pauseMainBgmForExclusive();    // 主页 / 对局 BGM 暂时静音
+    pauseExternalAudios(null);     // 页面上的原生音频也让位
+    let a;
+    try { a = new global.Audio(encodeURI(url)); } catch (_) { return false; }
+    a._tdBgm = true;
+    a.volume = bgmVolumeValue();   // 试听音量 = 用户设置的 BGM 音量（0.7 × 用户百分比）
+    const h = handlers || {};
+    let settled = false;
+    const finish = (cb, arg) => {
+      if (settled) return;
+      settled = true;
+      if (previewEl === a) previewEl = null;
+      try { a.pause(); } catch (_) {}
+      if (typeof cb === 'function') { try { cb(arg); } catch (_) {} }
+      resumeMainBgmIfIdle();
+    };
+    previewEl = a;
+    a.onended = () => finish(h.onEnded);
+    a.onerror = () => finish(h.onError, 'error');
+    let p;
+    try { p = a.play(); } catch (_) {
+      if (previewEl === a) previewEl = null;
+      settled = true;
+      resumeMainBgmIfIdle();
+      return false;
+    }
+    if (p && p.catch) p.catch(() => finish(h.onError, 'blocked'));
+    return true;
+  }
+
+  /** 停止试听并恢复主 BGM（若音乐开且无其他 BGM 类在播） */
+  function stopBgmPreview() { _dropPreview(false); }
+
+  function isBgmPreview() { return !!previewEl; }
+
+  // 原生媒体元素（如后台素材库的 <audio controls>）也纳入 BGM 单通道：
+  // 媒体事件不冒泡，但在 document 上以捕获阶段监听可以收到。
+  try {
+    if (global.document && global.document.addEventListener) {
+      global.document.addEventListener('play', (e) => {
+        const t = e && e.target;
+        if (!t || typeof t.pause !== 'function' || t._tdSfx || t._tdBgm) return;
+        if (extAudios.indexOf(t) === -1) extAudios.push(t);
+        _dropPreview(true);            // 试听让位
+        pauseMainBgmForExclusive();    // 主 BGM 让位
+        pauseExternalAudios(t);        // 其他原生音频让位
+      }, true);
+      const onExtStopped = (e) => {
+        const t = e && e.target;
+        if (!t || t._tdSfx || t._tdBgm) return;
+        if (extAudios.indexOf(t) === -1) return;
+        resumeMainBgmIfIdle();
+      };
+      global.document.addEventListener('pause', onExtStopped, true);
+      global.document.addEventListener('ended', onExtStopped, true);
+    }
+  } catch (_) { /* 测试环境 / 老浏览器：忽略 */ }
 
   // ⚠️ 2026-10-08（SPA 迁移）：跨页续播不再走 sessionStorage。
   // 单文档常驻后 `bgmEl` 自始至终是同一个 <audio>，切页自然连续；
@@ -908,7 +1029,7 @@
     setGameTrackOverride, gameTrackOverride, initFromServer,
     bgmStart, bgmStop, bgmSync, bgmState,
     bgmVolumeValue,
-    bgmPauseForPreview, bgmResumeFromPreview,
+    playBgmPreview, stopBgmPreview, isBgmPreview,
     setEnabled, applyEnabled, isEnabled, ensureCtx,
   };
 })(window);

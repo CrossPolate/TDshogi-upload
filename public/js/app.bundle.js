@@ -927,6 +927,9 @@
  *  - playStart()     对局开始：上扬双音
  *  - playEnd()       对局结束：下行双音
  *  - bgmStart/Stop/Sync 对局 BGM（只播放管理员上架/装备的音频；没有则不播）
+ *  - playBgmPreview/stopBgmPreview 试听
+ *  - BGM 单通道独占（2026-12-19）：三轨主 BGM、试听、页面里任何原生音频（如后台
+ *    <audio controls>）同属 BGM 类，同一时刻只允许一种出声；行棋/读秒等音效不受限。
  *
  * 两种音源并存（2026-10-22 起：落子/吃子默认真实棋子敲击声；其余音效默认关闭）：
  *  - `default` 方案由 AudioContext 实时合成（仅当用户明确选择时使用）；
@@ -1341,6 +1344,7 @@
     } catch (_) {
       return false; // 连元素都建不出：交给调用方回退
     }
+    a._tdSfx = true;   // 音效：不参与 BGM 单通道独占（可与 BGM 同时出声）
     a.volume = opts && opts.volume != null ? opts.volume : 1;
     if (opts && opts.rate) a.playbackRate = opts.rate;
     let settled = false;
@@ -1444,6 +1448,9 @@
   }
 
   function bgmStartFile(url, name) {
+    // BGM 单通道：主 BGM 起播时，试听与原生音频让位（最新开始播放的胜出）
+    _dropPreview(true);
+    pauseExternalAudios(null);
     const gen = ++bgmGen;
     let settled = false;
     /** permanent=true 表示素材确实坏了（404），记下来别反复重试 */
@@ -1459,6 +1466,7 @@
     };
     try {
       const a = new global.Audio(encodeURI(url));
+      a._tdBgm = true;
       // ⚠️ 2026-10-08：game 轨可与对手曲交替 → 不 loop，用 onended 切下一轮
       const alt = bgmPhase === 'game' && bgmOpponentUrl && bgmPlayOpponent
         && bgmOpponentUrl !== bgmTracks.game;
@@ -1505,9 +1513,17 @@
     const url = wantOn ? currentTrackUrl() : null;
     const name = url ? url.split('/').pop().replace(/\.[^.]+$/, '') : bgmPhase;
 
+    if (!wantOn) {
+      // 音乐关：主 BGM 与试听一起停（BGM 类全静音）
+      bgmStopAudio();
+      _dropPreview(true);
+      return;
+    }
+
     // ⚠️ 同一首曲已在播/暂停 → 只恢复，不重建（重建会丢失播放进度）
     if (url && bgmMode === 'file' && bgmUrl === url && bgmEl) {
-      if (bgmEl.paused) {
+      // 试听 / 原生音频正在播时不要抢回来
+      if (bgmEl.paused && !anyBgmActive()) {
         try { const p = bgmEl.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {}
       }
       return;
@@ -1608,20 +1624,125 @@
   function bgmStart() { setPhase('game'); }
   function bgmStop() { setPhase('menu'); }
 
-  /**
-   * 试听专用：临时暂停 BGM（不清状态，resume 时从暂停点继续）。
-   * 2026-10-08 用户要求「试听时应该停止正在播放的 bgm」。
-   */
-  function bgmPauseForPreview() {
-    if (bgmEl) { try { bgmEl.pause(); } catch (_) {} }
+  // ==================================================================
+  // BGM 单通道独占（2026-12-19 用户要求）：「bgm 类只能同时播放一种，用代码控制，
+  // 比如商城预览时，暂时把主页的 bgm 静音，音效不限制」。
+  //  - 主 BGM（三轨，bgmEl）、试听（previewEl）、页面上的原生媒体元素
+  //    （如后台素材库的 <audio controls>）同属 BGM 类；
+  //  - 谁开始播，其他 BGM 类立即暂停（最新开始的胜出）；停播后若音乐开关
+  //    开着且无别的 BGM 在播，主 BGM 从暂停点恢复；
+  //  - 音效（playFileSound 建的元素，标记 _tdSfx）完全不参与，不限制。
+  // ==================================================================
+  let previewEl = null;      // 当前试听 <audio>
+  const extAudios = [];      // 页面上的原生媒体元素（非 Sound 所有）
+
+  function anyExternalPlaying() {
+    for (const el of extAudios) {
+      if (el && !el.paused) return true;
+    }
+    return false;
   }
-  /** 试听结束：恢复 BGM（若全局音乐开） */
-  function bgmResumeFromPreview() {
+
+  function anyBgmActive() {
+    return !!(previewEl && !previewEl.paused) || anyExternalPlaying();
+  }
+
+  function pauseMainBgmForExclusive() {
+    if (bgmEl && !bgmEl.paused) { try { bgmEl.pause(); } catch (_) {} }
+  }
+
+  function pauseExternalAudios(except) {
+    for (const el of extAudios) {
+      if (el && el !== except && !el.paused) { try { el.pause(); } catch (_) {} }
+    }
+  }
+
+  /** 其他 BGM 类都停了 → 恢复主 BGM（从暂停点续播；音乐关则不动） */
+  function resumeMainBgmIfIdle() {
+    if (anyBgmActive()) return;
     if (!musicOn()) return;
     if (bgmEl && bgmMode === 'file' && bgmEl.paused) {
       try { const p = bgmEl.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {}
     }
   }
+
+  /** 丢弃当前试听。noResume=true 用于「马上要有别的 BGM 顶上来」的场景，不闪回主 BGM */
+  function _dropPreview(noResume) {
+    const el = previewEl;
+    previewEl = null;
+    if (el) {
+      try { el.onended = null; el.onerror = null; } catch (_) {}
+      try { el.pause(); } catch (_) {}
+    }
+    if (!noResume) resumeMainBgmIfIdle();
+  }
+
+  /**
+   * 播放一条 BGM 试听（与主 BGM / 其他 BGM 类互斥）。
+   * @param {string} url
+   * @param {{onEnded?:Function, onError?:(reason:'error'|'blocked')=>void}} [handlers]
+   * @returns {boolean} false = 元素建不出/同步即失败
+   */
+  function playBgmPreview(url, handlers) {
+    if (!url) return false;
+    _dropPreview(true);            // 换试听：停旧的，不闪回主 BGM
+    pauseMainBgmForExclusive();    // 主页 / 对局 BGM 暂时静音
+    pauseExternalAudios(null);     // 页面上的原生音频也让位
+    let a;
+    try { a = new global.Audio(encodeURI(url)); } catch (_) { return false; }
+    a._tdBgm = true;
+    a.volume = bgmVolumeValue();   // 试听音量 = 用户设置的 BGM 音量（0.7 × 用户百分比）
+    const h = handlers || {};
+    let settled = false;
+    const finish = (cb, arg) => {
+      if (settled) return;
+      settled = true;
+      if (previewEl === a) previewEl = null;
+      try { a.pause(); } catch (_) {}
+      if (typeof cb === 'function') { try { cb(arg); } catch (_) {} }
+      resumeMainBgmIfIdle();
+    };
+    previewEl = a;
+    a.onended = () => finish(h.onEnded);
+    a.onerror = () => finish(h.onError, 'error');
+    let p;
+    try { p = a.play(); } catch (_) {
+      if (previewEl === a) previewEl = null;
+      settled = true;
+      resumeMainBgmIfIdle();
+      return false;
+    }
+    if (p && p.catch) p.catch(() => finish(h.onError, 'blocked'));
+    return true;
+  }
+
+  /** 停止试听并恢复主 BGM（若音乐开且无其他 BGM 类在播） */
+  function stopBgmPreview() { _dropPreview(false); }
+
+  function isBgmPreview() { return !!previewEl; }
+
+  // 原生媒体元素（如后台素材库的 <audio controls>）也纳入 BGM 单通道：
+  // 媒体事件不冒泡，但在 document 上以捕获阶段监听可以收到。
+  try {
+    if (global.document && global.document.addEventListener) {
+      global.document.addEventListener('play', (e) => {
+        const t = e && e.target;
+        if (!t || typeof t.pause !== 'function' || t._tdSfx || t._tdBgm) return;
+        if (extAudios.indexOf(t) === -1) extAudios.push(t);
+        _dropPreview(true);            // 试听让位
+        pauseMainBgmForExclusive();    // 主 BGM 让位
+        pauseExternalAudios(t);        // 其他原生音频让位
+      }, true);
+      const onExtStopped = (e) => {
+        const t = e && e.target;
+        if (!t || t._tdSfx || t._tdBgm) return;
+        if (extAudios.indexOf(t) === -1) return;
+        resumeMainBgmIfIdle();
+      };
+      global.document.addEventListener('pause', onExtStopped, true);
+      global.document.addEventListener('ended', onExtStopped, true);
+    }
+  } catch (_) { /* 测试环境 / 老浏览器：忽略 */ }
 
   // ⚠️ 2026-10-08（SPA 迁移）：跨页续播不再走 sessionStorage。
   // 单文档常驻后 `bgmEl` 自始至终是同一个 <audio>，切页自然连续；
@@ -1827,7 +1948,7 @@
     setGameTrackOverride, gameTrackOverride, initFromServer,
     bgmStart, bgmStop, bgmSync, bgmState,
     bgmVolumeValue,
-    bgmPauseForPreview, bgmResumeFromPreview,
+    playBgmPreview, stopBgmPreview, isBgmPreview,
     setEnabled, applyEnabled, isEnabled, ensureCtx,
   };
 })(window);
@@ -2468,6 +2589,34 @@
 
       // ---- 首页 ----
       天锻将棋道场: 'TDShogi Dojo',
+      开始对局: 'Play now',
+      随机观战: 'Watch a game',
+      个人主页: 'Profile',
+      练习棋盘: 'Practice',
+      '同屏对弈，随时悔棋': 'Play on one screen with takebacks',
+      '同屏双人 · 标准将棋 · 不记战绩': 'Two players · Standard shogi · Unrated',
+      后手: 'White',
+      悔棋: 'Undo',
+      重新开始: 'Restart',
+      翻转棋盘: 'Flip board',
+      着法记录: 'Moves',
+      总榜: 'Overall',
+      标准: 'Standard',
+      极速: 'Ultra',
+      排行榜时制: 'Leaderboard by time control',
+      '正在加载排行榜…': 'Loading rankings…',
+      '排行榜加载失败，请稍后重试': 'Could not load the rankings. Please try again.',
+      '首页数据加载失败，请稍后重试': 'Could not refresh the dashboard. Please try again.',
+      暂无公告: 'No announcements yet',
+      暂无对局记录: 'No games yet',
+      '还没有完成的对局 —— 第一局就等你来下！': 'No completed games yet. Play the first one!',
+      '10 分钟包干（标准）': '10 min sudden death',
+      '平手：双方对等开局；选择让子则由上手（先手）少若干枚棋子。': 'Even game: both sides start equal. With a handicap, the stronger side starts with fewer pieces.',
+      '（不计 ELO · 设了密码才需密码加入）': '(Unrated · Password only if set)',
+      '查看赛程、报名与对阵': 'Schedule, sign-ups and pairings',
+      '浏览公开棋谱，逐手复盘': 'Replay public games move by move',
+      '管理账号、战绩与装扮': 'Account, results and appearance',
+      '匹配在线对手，或用房间码与好友对局。': 'Find an opponent or play a friend with a room code.',
       '日本将棋 · 在线实时对战 · 免注册即刻对局': 'Japanese shogi · real-time online play · no sign-up required',
       '⚔️ 开始对局': '⚔️ Start a game',
       '🎲 随机观战': '🎲 Watch a random game',
@@ -2491,13 +2640,13 @@
       最新对局战报: 'Latest results',
       '查看我的棋谱 →': 'My games →',
       将棋规则速查: 'Shogi rules at a glance',
-      '🎯 目标：将死对方的王（玉将）': '🎯 Goal: checkmate the opponent’s king',
+      '目标：将死对方的王（玉将）': 'Goal: checkmate the opponent’s king',
       '轮流走子，攻击对方的王使其无路可逃即为「詰み」（将死）获胜。被将军时必须应将；本平台服务端自动判定王手与将死。':
         'Players alternate moves; trapping the opponent’s king with no escape is checkmate (詰み) and wins. You must answer a check — the server detects checks and mate for you.',
-      '⬆️ 升变：进入敌阵可强化棋子': '⬆️ Promotion: enter the enemy camp to upgrade a piece',
+      '升变：进入敌阵可强化棋子': 'Promotion: upgrade a piece in the enemy camp',
       '棋子进入、离开或在对方三段阵地内移动时可以选择升变（翻面）：飞车→龙王、角行→龙马、银将/桂马/香车/步兵均获得金将走法。玉与金不能升变。':
         'A piece may promote (flip) when it moves into, out of, or within the enemy’s last three ranks: rook→dragon, bishop→horse, and silver/knight/lance/pawn all gain gold-general moves. King and gold cannot promote.',
-      '🖐️ 打入：吃掉的棋子归你使用': '🖐️ Drops: captured pieces join your hand',
+      '打入：吃掉的棋子归你使用': 'Drops: captured pieces join your hand',
       '吃掉的对方棋子放入自己的驹台，之后可在任意空格「打入」重新上战场——这是将棋最独特的规则（二步、打步詰等禁手已由服务端校验）。':
         'Captured pieces go to your hand and can later be dropped onto any empty square — shogi’s most distinctive rule. Illegal drops (two pawns on a file, pawn-drop mate, etc.) are rejected by the server.',
 
@@ -2716,7 +2865,7 @@
       'TDShogi · 猹狸的将棋道场': 'TDShogi · Shogi Dojo',
       '平台实时数据': 'Live platform stats',
       '三步开始': 'Get started in three steps',
-      '⏱ 持钟：包干与本手持读秒': '⏱ Clocks: sudden death and per-move byoyomi',
+      '棋钟：包干与每手读秒': 'Clocks: sudden death and per-move byoyomi',
       '常规时制为每方「10+0」包干用时；快棋采用「0+10」形式——不设总时长，每手棋 10 秒读秒，超时即负。时间耗尽前留意读秒提示音。':
         'The standard control is 10+0 sudden death per side; bullet uses 0+10 — no total time, 10 seconds per move, and running out loses. Listen for the byoyomi cue.',
 
@@ -3149,6 +3298,138 @@
       '待管理员审核': 'Awaiting admin review',
       '你已被主办人移出本赛事': 'You were removed from this tournament by the organizer',
       '已移出': 'Removed',
+
+      // ---- 复盘分享 / 手数跳转 / 检索体验（task-6 新增，task-9 补翻） ----
+      '跳转到': 'Jump to',
+      '跳转': 'Go',
+      '分享当前局面': 'Share position',
+      '当前局面 SFEN（可粘贴到将棋引擎或打谱工具）': 'Current position SFEN (paste into a shogi engine or kifu tool)',
+      '复盘链接（打开后直接定位到这一手）': 'Review link (opens directly at this move)',
+      '复制 SFEN': 'Copy SFEN',
+      '复制链接': 'Copy link',
+      'SFEN 可粘贴到将棋引擎或打谱工具；私有棋谱的复盘链接仅谱主可打开。': 'SFEN can be pasted into shogi engines and kifu tools. A private record\'s review link only opens for its owner.',
+      '第 {n} 手': 'Move {n}',
+      '请输入要跳转的手数（0 为初始局面）': 'Enter a move number to jump to (0 = starting position)',
+      '手数需为 0–{n} 的整数': 'Move number must be an integer from 0 to {n}',
+      '手数超出范围：0–{n}': 'Move number out of range: 0–{n}',
+      '请先退出自由摆放，再分享棋谱局面': 'Exit free placement before sharing the record position',
+      '暂无可复制的局面 SFEN': 'No position SFEN available to copy',
+      '复制失败，请手动选择文本复制': 'Copy failed — select the text and copy it manually',
+      '检索中…': 'Searching…',
+      '已显示最近 {n} 局（可用筛选缩小范围）': 'Showing the latest {n} games (narrow it down with filters)',
+      '开局格式应为 USI 序列，如 7g7f,3c3d（可用空格或逗号分隔）': 'Opening must be a USI move sequence, e.g. 7g7f,3c3d (spaces or commas allowed)',
+      '手数范围起点不能大于终点，如 20-80': 'The move range start cannot exceed the end, e.g. 20-80',
+      '手数格式应为 20-80、20- 或 -80（只填数字表示至少该手数）': 'Use 20-80, 20- or -80 for moves (a single number means at least that many)',
+      '检索超时，请检查网络后重试': 'Search timed out. Check your connection and try again.',
+      '没有找到匹配的棋谱。可尝试放宽筛选条件，或点击「重置」查看全部对局。': 'No matching records. Try loosening the filters, or click Reset to see all games.',
+      '暂无对局记录。完成对局后可在此检索与复盘。': 'No games yet. Finished games will appear here for search and review.',
+
+      // ---- 练习棋盘（public/js/practice.js，本轮新页面） ----
+      '将死': 'Checkmate',
+      '困毙': 'Stalemate',
+      '千日手': 'Repetition draw',
+      '連続王手の千日手': 'Perpetual-check draw',
+      '连续王手千日手': 'Perpetual-check draw',
+      '练习棋盘 · TDShogi': 'Practice board · TDShogi',
+      '同屏双人 · 标准将棋 · 不登录、不记战绩、不计分': 'Two players on one screen · Standard shogi · No sign-in, no records, no rating',
+      '正在准备棋盘…': 'Preparing the board…',
+      '行棋中': 'To move',
+      '这手可以升变，请选择：': 'This move can promote. Choose:',
+      '升变': 'Promote',
+      '不升变': 'Don\'t promote',
+      '重试加载': 'Retry loading',
+      '同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。': 'Two players take turns on one screen: tap a piece, then a legal destination; pieces in hand can be dropped. You can undo, restart or flip the board. Practice games need no sign-in, are unrated, do not affect your record, are not saved as game records, and never match you with opponents or call an AI.',
+      '上方玩家': 'Top player',
+      '下方玩家': 'Bottom player',
+      '练习操作': 'Practice controls',
+      '选择是否升变': 'Choose promotion',
+      '网络异常，请检查连接后重试。': 'Network error. Check your connection and try again.',
+      '请求失败，请稍后重试。': 'Request failed. Please try again later.',
+      '先手行棋': 'Black to move',
+      '后手行棋': 'White to move',
+      '对局结束，可悔棋或重新开始。': 'Game over. You can undo or restart.',
+      '王手！请应将。': 'Check! Respond to the check.',
+      '点击棋子选择走法；点持驹可打入。': 'Tap a piece to choose a move; tap a piece in hand to drop it.',
+      '棋盘加载失败，请重试。': 'Failed to load the board. Please try again.',
+      '正在恢复局面…': 'Restoring the position…',
+      '正在确认走法…': 'Confirming the move…',
+      '走法提交失败，请重试。': 'Failed to submit the move. Please try again.',
+      '请选择是否升变。': 'Choose whether to promote.',
+      '已悔棋。': 'Move taken back.',
+      '已重新开始，轮到先手行棋。': 'Restarted. Black to move.',
+      '请求超时，请检查网络后重试。': 'Request timed out. Check your network and try again.',
+
+      // ---- 联机可靠性提示（play.js / play-views.js / lobby.js 本轮新增） ----
+      '正在连接服务器…': 'Connecting to server…',
+      '连接已断开，正在重连…（已断开 {sec} 秒 · 第 {attempt} 次尝试）': 'Connection lost. Reconnecting… (disconnected {sec}s · attempt {attempt})',
+      '连接已断开，正在重连…（第 {attempt} 次尝试）': 'Connection lost. Reconnecting… (attempt {attempt})',
+      '连接已断开，正在重连…': 'Connection lost. Reconnecting…',
+      '正在重新获取对局状态（第 {n} 次重试）…': 'Refreshing the game state… (retry {n})',
+      '已连接，正在同步对局…': 'Connected. Syncing the game…',
+      '对局状态同步失败': 'Game state sync failed',
+      '即将返回大厅…': 'Returning to the lobby…',
+      '走子已发送（{usi}），等待服务器确认…': 'Move sent ({usi}). Waiting for server confirmation…',
+      '对局状态同步失败，请检查网络后重试': 'Could not sync the game state. Check your network and try again.',
+      '走子确认超时，正在重新同步对局状态…': 'Move confirmation timed out. Resyncing the game state…',
+      '操作确认超时，正在重新同步对局状态…': 'Action confirmation timed out. Resyncing the game state…',
+      '当前未连接服务器，走子未发送，请稍后重试': 'Not connected to the server — your move was not sent. Please try again.',
+      '网络刚刚中断，走子未发送，请稍后重试': 'The network just dropped — your move was not sent. Please try again.',
+      '上一项操作仍在确认中，请稍候…': 'The previous action is still pending. Please wait…',
+      '当前未连接服务器，操作未发送，请稍后重试': 'Not connected to the server — the action was not sent. Please try again.',
+      '网络刚刚中断，操作未发送，请稍后重试': 'The network just dropped — the action was not sent. Please try again.',
+      '请求超时，请检查网络后重试': 'Request timed out. Check your network and try again.',
+      '连接已断开，正在重连…（第 {n} 次尝试）重连后将自动继续匹配': 'Connection lost. Reconnecting… (attempt {n}) Matchmaking will resume automatically after reconnecting.',
+      '连接已断开，正在重连…重连后将自动继续匹配': 'Connection lost. Reconnecting… Matchmaking will resume automatically after reconnecting.',
+      '已等待 {n} 秒…（超过 30 秒仍未匹配可点取消后重试）': 'Waiting… {n}s (if it takes over 30 seconds, you can cancel and try again)',
+      '正在寻找 {name} 对手…': 'Looking for a {name} opponent…',
+      '已重新连接，正在返回进行中的对局…': 'Reconnected. Returning to your game in progress…',
+      '重连后未能恢复匹配，请重新点击「开始匹配」': 'Matchmaking could not be resumed after reconnecting. Click "Start matching" again.',
+      '等待房间已失效（断线过久或房间已关闭），请重新创建': 'The waiting room has expired (disconnected too long or the room was closed). Please create a new one.',
+
+      // ---- 对局页 / 大厅既有界面文案补齐（原缺 en/ja，本轮一并补全） ----
+      '撤销': 'Undo',
+      '宣言': 'Declare',
+      '再来': 'Rematch',
+      '退出对局或观战并返回大厅': 'Leave the game or spectating and return to the lobby',
+      '取得演示权：由你按规则走棋演示（不入正式棋谱）': 'Take over the demo: play legal moves to demonstrate (not saved to the official record)',
+      '把演示权交给对方': 'Hand the demo controls to the opponent',
+      '撤销一手（推演谱为空时回退原谱一手）': 'Undo one move (falls back to the previous recorded move if there are no demo moves)',
+      '清空当前推演，回到原谱': 'Clear the current demo line and return to the original record',
+      '跳到推演谱最新一手': 'Jump to the latest demo move',
+      '向对手发起再来一局': 'Ask the opponent for a rematch',
+      '自由摆棋：不校验规则、不入谱，可随意摆放棋子': 'Free placement: arrange pieces freely without legality checks or saving to the record',
+      '认输：本局立即判负并结束': 'Resign: end the game immediately as a loss',
+      '把举报提交给管理员审核': 'Submit the report for an admin to review',
+      '取消并收起举报表单': 'Cancel and close the report form',
+      'play-views.js 必须在 play.js 之前加载（脚本顺序错了）': 'play-views.js must load before play.js (wrong script order)',
+      '赛事对局离开不会判负，但棋钟会继续走；可稍后从赛事页回来继续。确定离开吗？': 'Leaving a tournament game does not forfeit it, but the clock keeps running; you can come back from the tournament page later. Leave now?',
+      '退出将对局判负（相当于认输），确定退出吗？': 'Leaving counts as a loss (same as resigning). Leave anyway?',
+      '对局结束：': 'Game over:',
+      '赛事对局正在计时，刷新/关闭后可稍后从赛事页回来继续': 'Tournament game in progress — the clock is running. After refreshing or closing, you can resume from the tournament page later.',
+      '对局进行中，离开/刷新将判负（相当于认输）': 'Game in progress — leaving or refreshing counts as a loss (same as resigning)',
+      '对局进行中，离开本页将被判负（相当于认输）。确定离开吗？': 'A game is in progress. Leaving this page counts as a loss (same as resigning). Leave anyway?',
+      '断线 · 赛事局不判负，等待重连…': 'Disconnected · Tournament games do not forfeit; waiting to reconnect…',
+      '选手断线 · 等待重连…': 'Player disconnected · Waiting to reconnect…',
+      '退出观战': 'Leave spectating',
+      '退出观战并返回大厅': 'Leave spectating and return to the lobby',
+      '离开对局页（赛事局不判负，可稍后回来；棋钟继续走）': 'Leave the game page (tournament games do not forfeit; come back later — the clock keeps running)',
+      '退出对局（普通对局判负）并返回大厅': 'Leave the game (regular games count as a loss) and return to the lobby',
+      '举报类别尚未加载，请稍后再试': 'Report categories are not loaded yet. Please try again shortly.',
+      '对手暂未响应，可稍后重试': 'The opponent has not responded yet. You can try again later.',
+      '开始赛事': 'Start tournament',
+      '平手（标准开局）': 'Even game (standard start)',
+      '让子局：': 'Handicap game:',
+      '房主执上手（少子的那一方）并先走': 'The host plays the stronger side (with fewer pieces) and moves first',
+      '私人房间已创建，把房间码发给好友': 'Private room created. Send the room code to a friend.',
+      '你的身份已在另一处进入对局，已退出匹配': 'Your identity entered a game elsewhere, so matchmaking was cancelled',
+      '房间已关闭': 'Room closed',
+      '赛事对局已创建，祝好运！': 'Tournament game created. Good luck!',
+      '对手发起了赛事对局，正在进入…': 'Your opponent started the tournament game. Entering…',
+      '对阵': 'Matchup',
+      '房间还在等待对手，离开将关闭房间。确定离开吗？': 'The room is still waiting for an opponent. Leaving will close it. Leave anyway?',
+
+      // ---- 首页既有动态行（ELO 战标签） ----
+      'ELO 战': 'ELO rated',
     },
 
     /**
@@ -3276,6 +3557,34 @@
 
       // ---- ホーム ----
       天锻将棋道场: '天鍛将棋道場',
+      开始对局: '対局を始める',
+      随机观战: 'ランダム観戦',
+      个人主页: 'マイページ',
+      练习棋盘: '練習盤',
+      '同屏对弈，随时悔棋': '一台で対局、待ったも自由',
+      '同屏双人 · 标准将棋 · 不记战绩': '一台で二人対局・平手・戦績対象外',
+      后手: '後手',
+      悔棋: '待った',
+      重新开始: '最初から',
+      翻转棋盘: '盤面反転',
+      着法记录: '指し手',
+      总榜: '総合',
+      标准: '標準',
+      极速: '超早指し',
+      排行榜时制: '持ち時間別ランキング',
+      '正在加载排行榜…': 'ランキングを読み込み中…',
+      '排行榜加载失败，请稍后重试': 'ランキングの読み込みに失敗しました。もう一度お試しください。',
+      '首页数据加载失败，请稍后重试': 'ホームの更新に失敗しました。もう一度お試しください。',
+      暂无公告: 'お知らせはありません',
+      暂无对局记录: '対局記録はありません',
+      '还没有完成的对局 —— 第一局就等你来下！': 'まだ終局した対局がありません。最初の一局を指してみましょう。',
+      '10 分钟包干（标准）': '10分切れ負け',
+      '平手：双方对等开局；选择让子则由上手（先手）少若干枚棋子。': '平手は同じ条件での対局です。駒落ちでは上手が駒を減らして指します。',
+      '（不计 ELO · 设了密码才需密码加入）': '（レート対象外・パスワードは設定時のみ必要）',
+      '查看赛程、报名与对阵': '日程・参加申込・組み合わせ',
+      '浏览公开棋谱，逐手复盘': '公開棋譜を一手ずつ再生',
+      '管理账号、战绩与装扮': 'アカウント・戦績・着せ替え',
+      '匹配在线对手，或用房间码与好友对局。': '対戦相手を探すか、部屋コードで友達と対局できます。',
       '日本将棋 · 在线实时对战 · 免注册即刻对局': '本将棋・オンライン対局・登録不要ですぐ指せる',
       '⚔️ 开始对局': '⚔️ 対局をはじめる',
       '🎲 随机观战': '🎲 ランダム観戦',
@@ -3299,9 +3608,9 @@
       最新对局战报: '最新の対局結果',
       '查看我的棋谱 →': '自分の棋譜 →',
       将棋规则速查: '将棋のルール早見',
-      '🎯 目标：将死对方的王（玉将）': '🎯 目的：相手の玉を詰ませる',
-      '⬆️ 升变：进入敌阵可强化棋子': '⬆️ 成り：敵陣に入ると駒が強くなる',
-      '🖐️ 打入：吃掉的棋子归你使用': '🖐️ 打つ：取った駒は自分の持ち駒',
+      '目标：将死对方的王（玉将）': '目的：相手の玉を詰ませる',
+      '升变：进入敌阵可强化棋子': '成り：敵陣に入ると駒が強くなる',
+      '打入：吃掉的棋子归你使用': '打つ：取った駒は自分の持ち駒',
 
       // ---- ロビー ----
       快速匹配: 'クイックマッチ',
@@ -3621,7 +3930,7 @@
         '敵陣に入る・出る・敵陣内で動くときに成れます（裏返す）：飛車→竜王、角行→竜馬、銀将・桂馬・香車・歩は金将の動きになります。玉と金は成れません。',
       '吃掉的对方棋子放入自己的驹台，之后可在任意空格「打入」重新上战场——这是将棋最独特的规则（二步、打步詰等禁手已由服务端校验）。':
         '取った相手の駒は自分の持ち駒になり、空いているマスに「打つ」ことができます。将棋ならではのルールです（二歩・打ち歩詰めなどの禁じ手はサーバーが判定します）。',
-      '⏱ 持钟：包干与本手持读秒': '⏱ 時計：切れ負けと秒読み',
+      '棋钟：包干与每手读秒': '時計：切れ負けと秒読み',
       '常规时制为每方「10+0」包干用时；快棋采用「0+10」形式——不设总时长，每手棋 10 秒读秒，超时即负。时间耗尽前留意读秒提示音。':
         '通常は1人「10+0」の切れ負け方式、10秒将棋は「0+10」形式（総持ち時間なし・1手10秒の秒読み・切れたら負け）です。時間がなくなる前に秒読み音にご注意ください。',
 
@@ -3938,6 +4247,138 @@
       '待管理员审核': '管理者の審査待ち',
       '你已被主办人移出本赛事': 'あなたは主催者によりこの大会から移出されました',
       '已移出': '移出済み',
+
+      // ---- 复盘分享 / 手数跳转 / 检索体验（task-6 新增，task-9 补翻） ----
+      '跳转到': '移動先',
+      '跳转': '移動',
+      '分享当前局面': '現在の局面を共有',
+      '当前局面 SFEN（可粘贴到将棋引擎或打谱工具）': '現在の局面 SFEN（将棋エンジンや棋譜ツールに貼り付けられます）',
+      '复盘链接（打开后直接定位到这一手）': '検討リンク（開くとこの手に直接移動します）',
+      '复制 SFEN': 'SFEN をコピー',
+      '复制链接': 'リンクをコピー',
+      'SFEN 可粘贴到将棋引擎或打谱工具；私有棋谱的复盘链接仅谱主可打开。': 'SFEN は将棋エンジンや棋譜ツールに貼り付けられます。非公開の棋譜の検討リンクは、棋譜の所有者のみ開けます。',
+      '第 {n} 手': '第 {n} 手',
+      '请输入要跳转的手数（0 为初始局面）': '移動する手数を入力してください（0 = 初期局面）',
+      '手数需为 0–{n} 的整数': '手数は 0〜{n} の整数で入力してください',
+      '手数超出范围：0–{n}': '手数が範囲外です：0〜{n}',
+      '请先退出自由摆放，再分享棋谱局面': '局面を共有する前に、自由配置モードを終了してください',
+      '暂无可复制的局面 SFEN': 'コピーできる局面 SFEN がありません',
+      '复制失败，请手动选择文本复制': 'コピーに失敗しました。テキストを選択して手動でコピーしてください',
+      '检索中…': '検索中…',
+      '已显示最近 {n} 局（可用筛选缩小范围）': '最新 {n} 局を表示中（絞り込みで範囲を狭められます）',
+      '开局格式应为 USI 序列，如 7g7f,3c3d（可用空格或逗号分隔）': '序盤は USI の手順で入力してください（例：7g7f,3c3d。空白やカンマ区切りも可）',
+      '手数范围起点不能大于终点，如 20-80': '手数範囲の開始が終了を超えています（例：20-80）',
+      '手数格式应为 20-80、20- 或 -80（只填数字表示至少该手数）': '手数は 20-80、20-、-80 の形式で入力してください（数字のみは「その手数以上」）',
+      '检索超时，请检查网络后重试': '検索がタイムアウトしました。通信状況を確認して再試行してください',
+      '没有找到匹配的棋谱。可尝试放宽筛选条件，或点击「重置」查看全部对局。': '条件に一致する棋譜がありません。条件を緩めるか、「リセット」で全対局を表示してください。',
+      '暂无对局记录。完成对局后可在此检索与复盘。': '対局記録はまだありません。対局を終えると、ここで検索・検討できます。',
+
+      // ---- 练习棋盘（public/js/practice.js，本轮新页面） ----
+      '将死': '詰み',
+      '困毙': '手詰まり',
+      '千日手': '千日手',
+      '連続王手の千日手': '連続王手の千日手',
+      '连续王手千日手': '連続王手の千日手',
+      '练习棋盘 · TDShogi': '練習盤 · TDShogi',
+      '同屏双人 · 标准将棋 · 不登录、不记战绩、不计分': '一台で二人対局・平手・ログイン不要・戦績・レート対象外',
+      '正在准备棋盘…': '盤面を準備しています…',
+      '行棋中': '手番',
+      '这手可以升变，请选择：': 'この手は成れます。選択してください：',
+      '升变': '成る',
+      '不升变': '成らない',
+      '重试加载': '再読み込み',
+      '同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。': '一台で二人が交互に指します。駒をタップしてから合法な移動先をタップし、持ち駒は打てます。待った・最初から・盤面反転も可能です。練習対局はログイン不要で、戦績やレートに反映されず、棋譜も保存されません。対戦相手とのマッチングも AI の呼び出しも行いません。',
+      '上方玩家': '上のプレイヤー',
+      '下方玩家': '下のプレイヤー',
+      '练习操作': '練習操作',
+      '选择是否升变': '成るか選択',
+      '网络异常，请检查连接后重试。': '通信エラーです。接続を確認して再試行してください。',
+      '请求失败，请稍后重试。': 'リクエストに失敗しました。しばらくしてから再試行してください。',
+      '先手行棋': '先手番',
+      '后手行棋': '後手番',
+      '对局结束，可悔棋或重新开始。': '対局終了です。待ったか最初からやり直せます。',
+      '王手！请应将。': '王手！応手してください。',
+      '点击棋子选择走法；点持驹可打入。': '駒をタップして指し手を選択し、持ち駒をタップして打てます。',
+      '棋盘加载失败，请重试。': '盤面の読み込みに失敗しました。再試行してください。',
+      '正在恢复局面…': '局面を復元しています…',
+      '正在确认走法…': '指し手を確認しています…',
+      '走法提交失败，请重试。': '指し手の送信に失敗しました。再試行してください。',
+      '请选择是否升变。': '成るかどうかを選択してください。',
+      '已悔棋。': '待ったをしました。',
+      '已重新开始，轮到先手行棋。': '最初からやり直しました。先手番です。',
+      '请求超时，请检查网络后重试。': 'リクエストがタイムアウトしました。通信状況を確認して再試行してください',
+
+      // ---- 联机可靠性提示（play.js / play-views.js / lobby.js 本轮新增） ----
+      '正在连接服务器…': 'サーバーに接続しています…',
+      '连接已断开，正在重连…（已断开 {sec} 秒 · 第 {attempt} 次尝试）': '接続が切断されました。再接続中…（{sec} 秒経過・{attempt} 回目の試行）',
+      '连接已断开，正在重连…（第 {attempt} 次尝试）': '接続が切断されました。再接続中…（{attempt} 回目の試行）',
+      '连接已断开，正在重连…': '接続が切断されました。再接続中…',
+      '正在重新获取对局状态（第 {n} 次重试）…': '対局状態を再取得しています（{n} 回目の再試行）…',
+      '已连接，正在同步对局…': '接続しました。対局を同期しています…',
+      '对局状态同步失败': '対局状態の同期に失敗しました',
+      '即将返回大厅…': 'ロビーに戻ります…',
+      '走子已发送（{usi}），等待服务器确认…': '指し手を送信しました（{usi}）。サーバーの確認を待っています…',
+      '对局状态同步失败，请检查网络后重试': '対局状態の同期に失敗しました。通信状況を確認して再試行してください',
+      '走子确认超时，正在重新同步对局状态…': '指し手の確認がタイムアウトしました。対局状態を再同期しています…',
+      '操作确认超时，正在重新同步对局状态…': '操作の確認がタイムアウトしました。対局状態を再同期しています…',
+      '当前未连接服务器，走子未发送，请稍后重试': 'サーバーに接続されていないため、指し手は送信されませんでした。しばらくしてから再試行してください',
+      '网络刚刚中断，走子未发送，请稍后重试': '通信が途切れたため、指し手は送信されませんでした。しばらくしてから再試行してください',
+      '上一项操作仍在确认中，请稍候…': '前の操作を確認中です。しばらくお待ちください…',
+      '当前未连接服务器，操作未发送，请稍后重试': 'サーバーに接続されていないため、操作は送信されませんでした。しばらくしてから再試行してください',
+      '网络刚刚中断，操作未发送，请稍后重试': '通信が途切れたため、操作は送信されませんでした。しばらくしてから再試行してください',
+      '请求超时，请检查网络后重试': 'リクエストがタイムアウトしました。通信状況を確認して再試行してください',
+      '连接已断开，正在重连…（第 {n} 次尝试）重连后将自动继续匹配': '接続が切断されました。再接続中…（{n} 回目の試行）再接続後、マッチングを自動で再開します',
+      '连接已断开，正在重连…重连后将自动继续匹配': '接続が切断されました。再接続中…再接続後、マッチングを自動で再開します',
+      '已等待 {n} 秒…（超过 30 秒仍未匹配可点取消后重试）': '待機中… {n} 秒（30 秒を超えてもマッチしない場合は、キャンセルして再試行できます）',
+      '正在寻找 {name} 对手…': '{name} の対戦相手を探しています…',
+      '已重新连接，正在返回进行中的对局…': '再接続しました。進行中の対局に戻ります…',
+      '重连后未能恢复匹配，请重新点击「开始匹配」': '再接続後にマッチングを再開できませんでした。「マッチング開始」をもう一度クリックしてください',
+      '等待房间已失效（断线过久或房间已关闭），请重新创建': '待機中のルームが無効になりました（長時間の切断、またはルームが閉じられました）。もう一度作成してください',
+
+      // ---- 对局页 / 大厅既有界面文案补齐（原缺 en/ja，本轮一并补全） ----
+      '撤销': '待った',
+      '宣言': '宣言',
+      '再来': 'もう一局',
+      '退出对局或观战并返回大厅': '対局・観戦を終了してロビーに戻る',
+      '取得演示权：由你按规则走棋演示（不入正式棋谱）': '演示権を取得：ルールに沿って指して演示します（正式棋譜には残りません）',
+      '把演示权交给对方': '演示権を相手に渡す',
+      '撤销一手（推演谱为空时回退原谱一手）': '一手戻す（演示譜が空なら元の棋譜を一手戻す）',
+      '清空当前推演，回到原谱': '現在の演示を消して元の棋譜に戻る',
+      '跳到推演谱最新一手': '演示譜の最新手へ移動',
+      '向对手发起再来一局': '相手に再戦を申し込む',
+      '自由摆棋：不校验规则、不入谱，可随意摆放棋子': '自由配置：ルール検証なし・棋譜に残らず、駒を自由に置けます',
+      '认输：本局立即判负并结束': '投了：この対局を即座に敗北として終了',
+      '把举报提交给管理员审核': '通報を管理者の審査に提出',
+      '取消并收起举报表单': '通報フォームを閉じる',
+      'play-views.js 必须在 play.js 之前加载（脚本顺序错了）': 'play-views.js は play.js より先に読み込む必要があります（スクリプト順序エラー）',
+      '赛事对局离开不会判负，但棋钟会继续走；可稍后从赛事页回来继续。确定离开吗？': '大会対局は離脱しても不戦敗になりませんが、時計は進み続けます。後で大会ページから戻れます。離れますか？',
+      '退出将对局判负（相当于认输），确定退出吗？': '退出すると敗北扱い（投了と同じ）になります。退出しますか？',
+      '对局结束：': '対局終了：',
+      '赛事对局正在计时，刷新/关闭后可稍后从赛事页回来继续': '大会対局の計時中です。更新・閉じても、後で大会ページから再開できます。',
+      '对局进行中，离开/刷新将判负（相当于认输）': '対局中です。離脱・更新すると敗北扱い（投了と同じ）になります',
+      '对局进行中，离开本页将被判负（相当于认输）。确定离开吗？': '対局中です。このページを離れると敗北扱い（投了と同じ）になります。離れますか？',
+      '断线 · 赛事局不判负，等待重连…': '切断 · 大会対局は不戦敗になりません。再接続を待っています…',
+      '选手断线 · 等待重连…': '選手が切断 · 再接続を待っています…',
+      '退出观战': '観戦を終了',
+      '退出观战并返回大厅': '観戦を終了してロビーに戻る',
+      '离开对局页（赛事局不判负，可稍后回来；棋钟继续走）': '対局ページを離れる（大会対局は不戦敗にならず、後で戻れます。時計は進み続けます）',
+      '退出对局（普通对局判负）并返回大厅': '対局を退出してロビーに戻る（通常対局は敗北扱い）',
+      '举报类别尚未加载，请稍后再试': '通報カテゴリがまだ読み込まれていません。しばらくしてから再試行してください',
+      '对手暂未响应，可稍后重试': '相手がまだ応答していません。後でもう一度お試しください',
+      '开始赛事': '大会を開始',
+      '平手（标准开局）': '平手（標準配置）',
+      '让子局：': '駒落ち：',
+      '房主执上手（少子的那一方）并先走': 'ホストが上手（駒の少ない側）を持ち、先に指します',
+      '私人房间已创建，把房间码发给好友': 'プライベートルームを作成しました。ルームコードを友達に送ってください',
+      '你的身份已在另一处进入对局，已退出匹配': '同じアカウントが別の場所で対局を開始したため、マッチングを終了しました',
+      '房间已关闭': 'ルームは閉じられました',
+      '赛事对局已创建，祝好运！': '大会対局を作成しました。健闘を祈ります！',
+      '对手发起了赛事对局，正在进入…': '相手が大会対局を開始しました。移動しています…',
+      '对阵': '対戦',
+      '房间还在等待对手，离开将关闭房间。确定离开吗？': 'ルームはまだ相手を待っています。離れると閉じられます。離れますか？',
+
+      // ---- 首页既有动态行（ELO 战标签） ----
+      'ELO 战': 'レート戦',
     },
   };
 
@@ -4771,14 +5212,23 @@
  * api.js — WS / REST 封装
  *
  * 提供：
- *  - WS 连接管理（自动重连、断线 60 秒内恢复）
- *  - 消息发送（send）
+ *  - WS 连接管理（指数退避自动重连、握手超时、online/offline 快速重试、静默假死强制重连）
+ *  - 消息发送（send 离线入队 / trySend 仅在线发送——动作类消息必须用后者）
+ *  - 连接生命周期事件：open / reconnecting / close（页面据此做断线提示与状态对账）
  *  - 事件订阅（on(type, handler)）
  *  - REST 请求工具（get/post）
  *
  * WS 路径：ws(s)://host/ws?guest=<guestId>
  */
 (function (global) {
+  // 离线消息队列上限：避免长时间断线时消息无限增长（旧实现无上限）。
+  const MAX_QUEUE = 50;
+  // 重连退避：首跳 500ms（比旧 1.5s 更快恢复），之后指数增长、封顶 10s。
+  const RECONNECT_BASE_MS = 500;
+  const RECONNECT_MAX_MS = 10000;
+  // 握手超时：CONNECTING 卡死（半开网络/代理）时 onclose 可能永不到达。
+  const CONNECT_TIMEOUT_MS = 10000;
+
   class Client {
     constructor() {
       this.ws = null;
@@ -4787,37 +5237,149 @@
       this.connected = false;
       this.messageQueue = [];
       this.reconnectAttempts = 0;
+      this.lastMessageAt = 0;       // 最近一次收到服务端消息的本地时间（对局页假死检测用）
+      this._connectTimer = null;    // 握手超时
+      this._manualClose = false;    // disconnect() 后不再自动重连
+      this._everOpened = false;     // 是否成功打开过（区分首次连接 / 重连）
+      this._networkBound = false;
+    }
+
+    /**
+     * 浏览器网络恢复/断开：尽快重试或尽早暴露断线（不等 TCP 超时）。
+     * ⚠️ 对局中服务端每秒广播 clock；这里的 online 只负责“立即重试”，
+     *    半开连接（online 仍为 true 但收不到消息）由对局页的静默看门狗兜底。
+     */
+    _bindNetwork() {
+      if (this._networkBound || typeof global.addEventListener !== 'function') return;
+      this._networkBound = true;
+      global.addEventListener('online', () => {
+        if (this._manualClose || !this.guestId || this.isConnected()) return;
+        // 若正卡在一个 CONNECTING 的旧握手上，网络恢复时应直接换新连接，不等 10s 超时
+        if (this.ws && this.ws.readyState === 0) {
+          this.reconnectNow('online');
+          return;
+        }
+        this.retryNow();
+      });
+      global.addEventListener('offline', () => {
+        if (!this.ws || this._manualClose) return;
+        // navigator.onLine=false 时现有 socket 往往已不可用；主动丢弃，立即进入重连态
+        this._dropSocket(this.ws, 'browser_offline');
+      });
+    }
+
+    _clearReconnectTimer() {
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+    }
+
+    _clearConnectTimer() {
+      if (this._connectTimer !== null) {
+        clearTimeout(this._connectTimer);
+        this._connectTimer = null;
+      }
+    }
+
+    /**
+     * 丢弃当前 socket（客户端主动判定断开 / 收到 onclose）。
+     * - 只处理“仍是当前 socket”的句柄：旧 socket 迟到的 close 不得把新连接误标为断开；
+     * - 先 emit('close') 再排重连，页面可据此立即锁定操作并展示“正在重连…”。
+     */
+    _dropSocket(ws, reason, ev) {
+      if (!ws || this.ws !== ws) return;
+      this._clearConnectTimer();
+      this.ws = null;
+      const wasConnected = this.connected;
+      this.connected = false;
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.close();
+      } catch (_) { /* ignore */ }
+      this.emit('close', {
+        reason: reason || 'close',
+        wasConnected,
+        code: ev && ev.code != null ? ev.code : null,
+        willReconnect: !this._manualClose,
+      });
+      if (this._manualClose) return;
+      this.scheduleReconnect(this.guestId);
+    }
+
+    _flushQueue() {
+      if (!this.isConnected() || !this.messageQueue.length) return;
+      const q = this.messageQueue;
+      this.messageQueue = [];
+      for (let i = 0; i < q.length; i += 1) {
+        try {
+          this.ws.send(JSON.stringify(q[i]));
+        } catch (_) {
+          // 失败点及其后的消息放回队首（已发出的不重发），等下一次 open 再补发
+          this.messageQueue = q.slice(i).concat(this.messageQueue);
+          this.reconnectNow('send_failed');
+          break;
+        }
+      }
     }
 
     connect(guestId) {
       // 单例连接：已在连接中 / 已连上则不重复开（SPA 下 connect 由 boot 调一次，
       // 各页面只 `on`/`send`；这里做幂等保护，迁移期误调也无害）。
       if (this.ws && (this.ws.readyState === 1 || this.ws.readyState === 0)) {
-        this.guestId = guestId;
+        if (guestId !== undefined) this.guestId = guestId;
         return;
       }
-      this.guestId = guestId;
+      if (guestId !== undefined) this.guestId = guestId;
+      this._manualClose = false;
+      this._bindNetwork();
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      let url = `${proto}://${location.host}/ws?guest=${encodeURIComponent(guestId)}`;
+      let url = `${proto}://${location.host}/ws?guest=${encodeURIComponent(this.guestId)}`;
       // B1：带上游客持有证明（非口令，仅作会话归属校验）。
       // 账号身份（token）时服务端会忽略它；游客身份则用于首次绑定 secret / 后续改名换头像校验。
       try {
         const g = global.NAV && global.NAV.getGuest && global.NAV.getGuest();
         if (g && g.key) url += `&key=${encodeURIComponent(g.key)}`;
       } catch (_) { /* 取不到就不带（老数据首次也会由 getGuest 惰性补发） */ }
+      let ws;
       try {
-        this.ws = new WebSocket(url);
-      } catch (_) { return; }
-      this.ws.onopen = () => {
+        ws = new WebSocket(url);
+      } catch (_) {
+        // 旧实现在这里静默 return → 永不重试、页面无任何反馈。改为走统一断线/重连流程。
+        this.connected = false;
+        this.emit('close', { reason: 'construct_failed', willReconnect: true, wasConnected: false });
+        this.scheduleReconnect(this.guestId);
+        return;
+      }
+      this._clearReconnectTimer();
+      this._clearConnectTimer();
+      this.ws = ws;
+      // 握手超时：到点仍没 OPEN 就丢弃重来，避免永远停在“连接中…”
+      this._connectTimer = setTimeout(() => {
+        if (this.ws !== ws || ws.readyState === 1) return;
+        this._connectTimer = null;
+        this._dropSocket(ws, 'connect_timeout');
+      }, CONNECT_TIMEOUT_MS);
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this._clearConnectTimer();
         this.connected = true;
+        this.lastMessageAt = Date.now();
+        const reconnected = this._everOpened || this.reconnectAttempts > 0;
+        this._everOpened = true;
         this.reconnectAttempts = 0;
-        // 清空积压消息
-        const q = this.messageQueue;
-        this.messageQueue = [];
-        q.forEach((m) => this.send(m));
-        this.emit('open');
+        // ⚠️ 先 emit('open') 让页面立即重新 request_state，再补发离线队列。
+        // 旧实现先清空队列再 emit open：断线期间排队的走子/认输会先于最新 state 到达服务端，
+        // 造成“重连后先报‘还没轮到你’”“按旧局面认输”等错位。
+        this.emit('open', { reconnected });
+        this._flushQueue();
       };
-      this.ws.onmessage = (ev) => {
+      ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
+        this.lastMessageAt = Date.now();
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
         // hello 携带服务端 identify() 的权威身份/名字 → 记下 playerId（大厅判断
@@ -4846,20 +5408,76 @@
         }
         this.emit(msg.type, msg.data, msg);
       };
-      this.ws.onclose = () => {
-        this.connected = false;
-        this.emit('close');
-        this.scheduleReconnect(guestId);
+      ws.onclose = (ev) => {
+        if (this.ws !== ws) return;
+        this._dropSocket(ws, 'close', ev);
       };
-      this.ws.onerror = () => { this.emit('error'); };
+      ws.onerror = () => {
+        if (this.ws !== ws) return;
+        this.emit('error');
+      };
     }
 
     scheduleReconnect(guestId) {
-      clearTimeout(this.reconnectTimer);
+      if (this._manualClose) return;
+      this._clearReconnectTimer();
       this.reconnectAttempts++;
       // 指数退避，上限 10 秒
-      const delay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempts), 10000);
-      this.reconnectTimer = setTimeout(() => this.connect(guestId), delay);
+      const delay = Math.min(
+        RECONNECT_BASE_MS * Math.pow(1.6, this.reconnectAttempts - 1),
+        RECONNECT_MAX_MS
+      );
+      this.emit('reconnecting', { attempt: this.reconnectAttempts, delay });
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        if (this._manualClose) return;
+        if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return;
+        this.connect(guestId);
+      }, delay);
+    }
+
+    /**
+     * 立刻重试（网络恢复 online / 页面重新可见时）：清掉退避计时，不重复建连。
+     */
+    retryNow() {
+      if (this._manualClose || !this.guestId || this.isConnected()) return;
+      if (this.ws && this.ws.readyState === 0) return; // 正在握手，由超时/onclose 接管
+      this._clearReconnectTimer();
+      this.reconnectAttempts = 0;
+      this.connect(this.guestId);
+    }
+
+    /**
+     * 强制重连：用于对局页静默看门狗（连接显示 OPEN 但已收不到任何消息）。
+     * 主动丢弃旧 socket → 立即发起新连接（不等退避）。
+     */
+    reconnectNow(reason) {
+      if (this._manualClose || !this.guestId) return;
+      this._clearReconnectTimer();
+      this._clearConnectTimer();
+      const old = this.ws;
+      this.ws = null;
+      const was = this.connected;
+      this.connected = false;
+      if (old) {
+        try {
+          old.onopen = null;
+          old.onmessage = null;
+          old.onclose = null;
+          old.onerror = null;
+          old.close();
+        } catch (_) { /* ignore */ }
+      }
+      this.reconnectAttempts = 0;
+      if (old || was) {
+        this.emit('close', {
+          reason: reason || 'manual',
+          wasConnected: was,
+          willReconnect: true,
+          forced: true,
+        });
+      }
+      this.connect(this.guestId);
     }
 
     /**
@@ -4867,38 +5485,88 @@
      * 处理器（`on` 注册的）全部保留，重连后页面无需重新订阅。
      */
     reconnectAs(guestId) {
-      clearTimeout(this.reconnectTimer);
+      this._clearReconnectTimer();
+      this._clearConnectTimer();
       this.reconnectAttempts = 0;
-      if (this.ws) {
-        try {
-          this.ws.onclose = null; // 手动重连，避免旧句柄再触发自动重连
-          this.ws.onmessage = null;
-          this.ws.onerror = null;
-          this.ws.close();
-        } catch (_) { /* ignore */ }
-        this.ws = null;
-      }
+      const old = this.ws;
+      this.ws = null;
       this.connected = false;
+      if (old) {
+        try {
+          old.onopen = null;
+          old.onclose = null; // 手动重连，避免旧句柄再触发自动重连
+          old.onmessage = null;
+          old.onerror = null;
+          old.close();
+        } catch (_) { /* ignore */ }
+      }
+      // 旧身份离线期间排队的消息不得随新身份发出
+      this.messageQueue = [];
+      this._manualClose = false;
       this.connect(guestId);
     }
 
     /** 显式断开（退出 / 测试用） */
     disconnect() {
-      clearTimeout(this.reconnectTimer);
-      if (this.ws) {
-        try { this.ws.onclose = null; this.ws.close(); } catch (_) {}
-        this.ws = null;
-      }
+      this._manualClose = true;
+      this._clearReconnectTimer();
+      this._clearConnectTimer();
+      const old = this.ws;
+      this.ws = null;
       this.connected = false;
+      if (old) {
+        try {
+          old.onopen = null;
+          old.onmessage = null;
+          old.onclose = null;
+          old.onerror = null;
+          old.close();
+        } catch (_) { /* ignore */ }
+      }
+      this.messageQueue = [];
+      this.reconnectAttempts = 0;
     }
 
-    isConnected() { return this.connected; }
+    isConnected() {
+      return !!(this.connected && this.ws && this.ws.readyState === 1);
+    }
 
+    /**
+     * 发送消息（离线时进入有界队列，等待下一次 open 补发）。
+     * @returns {boolean} true = 已直接写入 socket；false = 未连接、已入队（或发送失败）。
+     * ⚠️ **对局/大厅动作**（走子、认输、宣言、再来一局、匹配、建房、加入、观战…）不要靠
+     *    这个队列：离线时排队的操作会在重连后补发，可能与最新 state 错位（例如重连后先补发
+     *    一手旧走子）。这些调用点应使用 trySend()，由页面明确提示「未连接，操作未发送」。
+     *    队列只用于状态恢复类消息（request_state / spectate 等）与兼容旧调用点。
+     */
     send(msg) {
-      if (this.ws && this.ws.readyState === 1) {
+      if (this.isConnected()) {
+        try {
+          this.ws.send(JSON.stringify(msg));
+          return true;
+        } catch (_) {
+          // 发送异常按未连接处理：入队等重连；同时主动换一条连接，避免半开连接一直“假在线”
+          this.reconnectNow('send_failed');
+        }
+      }
+      if (this.messageQueue.length >= MAX_QUEUE) this.messageQueue.shift();
+      this.messageQueue.push(msg);
+      return false;
+    }
+
+    /**
+     * 只在连接确实打开时发送；**永不排队**。
+     * @returns {boolean} 是否已交给 socket。false 时调用方必须给用户明确反馈。
+     */
+    trySend(msg) {
+      if (!this.isConnected()) return false;
+      try {
         this.ws.send(JSON.stringify(msg));
-      } else {
-        this.messageQueue.push(msg);
+        return true;
+      } catch (_) {
+        // 写失败通常意味着 socket 已半开/关闭：主动重连，让页面立刻进入“断线→重连”流程
+        this.reconnectNow('send_failed');
+        return false;
       }
     }
 
@@ -7492,6 +8160,8 @@
     '/puzzles.html': 'puzzles',
     '/study': 'study',
     '/study.html': 'study',
+    '/practice': 'practice',
+    '/practice.html': 'practice',
     '/correspondence': 'correspondence',
     '/correspondence.html': 'correspondence',
     '/admin': 'admin',
@@ -7518,6 +8188,7 @@
     'notifications.html': '/notifications',
     'puzzles.html': '/puzzles',
     'study.html': '/study',
+    'practice.html': '/practice',
     'correspondence.html': '/correspondence',
     'admin.html': '/admin',
     'app.html': '/',
@@ -7870,64 +8541,60 @@
     title: 'TDShogi · 在线将棋对战平台',
 
     render() {
-      // —— 原 index.html 的 <main class="container"> … </main> 主体，逐字保留 ——
       return `
-  <main class="container">
+  <main class="container dojo-home">
     <!-- Hero 区 -->
     <section class="hero">
-      <h1 class="hero-title">天锻将棋 道场</h1>
+      <div class="dojo-kicker" aria-hidden="true">TD SHOGI  &nbsp; / &nbsp;  DOJO</div>
+      <h1 class="hero-title">天锻将棋道场</h1>
       <p class="hero-sub">日本将棋 · 在线实时对战 · 免注册即刻对局</p>
       <div class="hero-actions">
-        <a class="btn btn-primary btn-lg" href="lobby.html">⚔️ 开始对局</a>
-        <button class="btn btn-ghost btn-lg" id="btnRandomWatch">🎲 随机观战</button>
+        <a class="btn btn-primary btn-lg" href="lobby.html"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#play"/></svg>开始对局</a>
+        <button class="btn btn-ghost btn-lg" id="btnRandomWatch"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#watch"/></svg>随机观战</button>
       </div>
     </section>
 
     <!-- 平台数据条 -->
     <section class="live-strip" id="statStrip" aria-label="平台实时数据">
-      <div class="live-pill"><span class="dot"></span>在线<span class="num" id="statOnline">–</span></div>
-      <div class="live-pill">⚔️ 对局中<span class="num" id="statPlaying">–</span></div>
-      <div class="live-pill">🕐 等待对局<span class="num" id="statWaiting">–</span></div>
-      <div class="live-pill">🎤 复盘中<span class="num" id="statReviewing">–</span></div>
-      <div class="live-pill">📜 累计棋谱<span class="num" id="statRecords">–</span></div>
+      <div class="live-pill"><span><span class="dot"></span>在线</span><span class="num" id="statOnline">–</span></div>
+      <div class="live-pill"><span>对局中</span><span class="num" id="statPlaying">–</span></div>
+      <div class="live-pill"><span>等待对局</span><span class="num" id="statWaiting">–</span></div>
+      <div class="live-pill"><span>复盘中</span><span class="num" id="statReviewing">–</span></div>
+      <div class="live-pill"><span>累计棋谱</span><span class="num" id="statRecords">–</span></div>
     </section>
+
+    <div class="home-status" id="homeStatus" role="status" aria-live="polite" hidden></div>
+
+    <div class="dojo-portals">
+      <a class="card" href="practice.html">
+        <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#play"/></svg>
+        <span><strong>练习棋盘</strong><small>同屏对弈，随时悔棋</small></span>
+      </a>
+      <a class="card" href="tournaments.html">
+        <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#cup"/></svg>
+        <span><strong>棋手赛事</strong><small>查看赛程、报名与对阵</small></span>
+      </a>
+      <a class="card" href="gallery.html">
+        <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#book"/></svg>
+        <span><strong>棋谱广场</strong><small>浏览公开棋谱，逐手复盘</small></span>
+      </a>
+      <a class="card" href="profile.html">
+        <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#player"/></svg>
+        <span><strong>个人主页</strong><small>管理账号、战绩与装扮</small></span>
+      </a>
+    </div>
 
     <!-- 主内容 + 侧栏 两栏 Dashboard -->
     <div class="dash-grid">
       <!-- 左：主内容 -->
       <div class="dash-main">
-        <!-- 新手三步引导 -->
-        <section class="section-block" aria-label="三步开始">
-          <div class="section-title">三步开始你的将棋之旅</div>
-          <div class="steps-grid">
-            <a class="card step-card" href="lobby.html">
-              <span class="step-no">STEP 1</span>
-              <div class="step-emoji">⚔️</div>
-              <div class="step-title">立即开局</div>
-              <div class="step-desc">无需注册，打开就能玩。快速匹配在线对手，或生成房间码邀请好友来一局。</div>
-            </a>
-            <a class="card step-card" href="profile.html">
-              <span class="step-no">STEP 2</span>
-              <div class="step-emoji">🔐</div>
-              <div class="step-title">登记账号</div>
-              <div class="step-desc">注册正式账号，ELO 评级、胜绩与全部棋谱永久保存，游客数据可一键升级迁移。</div>
-            </a>
-            <a class="card step-card" href="profile.html#records">
-              <span class="step-no">STEP 3</span>
-              <div class="step-emoji">📈</div>
-              <div class="step-title">复盘精进</div>
-              <div class="step-desc">每局自动存为标准 KIF/CSA 棋谱，复盘器支持书签、评论与变着研究。</div>
-            </a>
-          </div>
-        </section>
-
         <!-- 最新对局战报 -->
         <section class="card pad-card">
-          <div class="section-title">
+          <h2 class="section-title">
             <span>最新对局战报</span>
             <span class="spacer"></span>
             <a class="section-link" href="profile.html#records">查看我的棋谱 →</a>
-          </div>
+          </h2>
           <div id="recentBattles"></div>
         </section>
       </div>
@@ -7936,35 +8603,41 @@
       <aside class="dash-side">
         <!-- 系统公告 -->
         <section class="card pad-card">
-          <div class="section-title">系统公告</div>
+          <h2 class="section-title">系统公告</h2>
           <div id="announcements"></div>
         </section>
 
         <!-- ELO 排行榜 -->
         <section class="card pad-card">
-          <div class="section-title">ELO 排行榜</div>
-          <div id="leaderboard"></div>
+          <h2 class="section-title">ELO 排行榜</h2>
+          <div class="lb-tabs" id="leaderboardTabs" role="tablist" aria-label="排行榜时制">
+            <button type="button" class="lb-tab active" id="lbTabOverall" data-lb-category="overall" role="tab" aria-selected="true" aria-controls="leaderboard">总榜</button>
+            <button type="button" class="lb-tab" id="lbTabStandard" data-lb-category="standard" role="tab" aria-selected="false" aria-controls="leaderboard" tabindex="-1">标准</button>
+            <button type="button" class="lb-tab" id="lbTabUltra" data-lb-category="ultra" role="tab" aria-selected="false" aria-controls="leaderboard" tabindex="-1">极速</button>
+          </div>
+          <div class="lb-status" id="leaderboardStatus" role="status" aria-live="polite" hidden></div>
+          <div id="leaderboard" role="tabpanel" aria-labelledby="lbTabOverall"></div>
         </section>
       </aside>
     </div>
 
     <!-- 将棋规则速查 -->
     <section class="card rule-card pad-card">
-      <div class="section-title">将棋规则速查</div>
+      <h2 class="section-title">将棋规则速查</h2>
       <details>
-        <summary>🎯 目标：将死对方的王（玉将）</summary>
+        <summary>目标：将死对方的王（玉将）</summary>
         <div class="rule-body">轮流走子，攻击对方的王使其无路可逃即为「詰み」（将死）获胜。被将军时必须应将；本平台服务端自动判定王手与将死。</div>
       </details>
       <details>
-        <summary>⬆️ 升变：进入敌阵可强化棋子</summary>
+        <summary>升变：进入敌阵可强化棋子</summary>
         <div class="rule-body">棋子进入、离开或在对方三段阵地内移动时可以选择升变（翻面）：飞车→龙王、角行→龙马、银将/桂马/香车/步兵均获得金将走法。玉与金不能升变。</div>
       </details>
       <details>
-        <summary>🖐️ 打入：吃掉的棋子归你使用</summary>
+        <summary>打入：吃掉的棋子归你使用</summary>
         <div class="rule-body">吃掉的对方棋子放入自己的驹台，之后可在任意空格「打入」重新上战场——这是将棋最独特的规则（二步、打步詰等禁手已由服务端校验）。</div>
       </details>
       <details>
-        <summary>⏱ 持钟：包干与本手持读秒</summary>
+        <summary>棋钟：包干与每手读秒</summary>
         <div class="rule-body">常规时制为每方「10+0」包干用时；快棋采用「0+10」形式——不设总时长，每手棋 10 秒读秒，超时即负。时间耗尽前留意读秒提示音。</div>
       </details>
     </section>
@@ -7998,18 +8671,290 @@
       }));
       if (btnWatch) this._teardown.push(() => btnWatch.removeEventListener('click', onWatch));
 
-      // 加载首页数据（5s 轮询：数据条/公告/排行/战报）
-      const loadHome = async () => {
+      // ---- 首页动态数据 / 时制榜状态 ----
+      const doc = global.document || null;
+      const LEADERBOARD_CATEGORIES = ['overall', 'standard', 'ultra'];
+      const POLL_MS = 5000;
+      const LB_TAB_IDS = { overall: 'lbTabOverall', standard: 'lbTabStandard', ultra: 'lbTabUltra' };
+      const tabsEl = $('leaderboardTabs');
+      const lbStatusEl = $('leaderboardStatus');
+      const lbEl = $('leaderboard');
+      const homeStatusEl = $('homeStatus');
+      const lbTabs = tabsEl && typeof tabsEl.querySelectorAll === 'function'
+        ? Array.prototype.slice.call(tabsEl.querySelectorAll('[data-lb-category]'))
+        : [];
+      let alive = true;
+      let activeCategory = 'overall';
+      let homeReqId = 0;          // 只认最新一次 /api/home 请求
+      let lbReqId = 0;            // 只认最新一次时制榜请求（切页签 / 卸载后自增，作废旧响应）
+      let homeInFlight = false;
+      let lbInFlight = false;
+      let lbInFlightCategory = null;
+      let lbRenderedCategory = null; // 当前 #leaderboard 里的行属于哪个时制
+      let lbRenderedSignature = null; // 已渲染数据的指纹：同榜同数据不重建 DOM
+      let overallLb = null;          // 最近一次 /api/home 返回的总榜（切回总榜时复用）
+      let overallLbLoaded = false;
+      let lbStatusKind = 'none';     // none | loading | error
+      let homeStatusKind = 'none';   // none | error
+      let pollTimer = null;
+      // 先登记失效：unmount 后任何在途响应都不能再改 DOM
+      this._teardown.push(() => {
+        alive = false;
+        homeReqId += 1;
+        lbReqId += 1;
+      });
+
+      const isPageHidden = () => !!(doc && (doc.visibilityState === 'hidden' || doc.hidden === true));
+
+      // ---- 状态提示（首页接口 / 排行榜接口各自独立，可单独重试与恢复） ----
+      function paintHomeStatus(kind) {
+        if (!homeStatusEl || kind === homeStatusKind) return;
+        homeStatusKind = kind;
+        if (kind === 'error') {
+          homeStatusEl.hidden = false;
+          homeStatusEl.classList.add('is-error');
+          homeStatusEl.innerHTML = '<span class="home-status-text">首页数据加载失败，请稍后重试</span><button type="button" class="home-retry" data-home-retry>重试</button>';
+        } else {
+          homeStatusEl.hidden = true;
+          homeStatusEl.classList.remove('is-error');
+          homeStatusEl.innerHTML = '';
+        }
+      }
+
+      function paintLbStatus(kind) {
+        if (!lbStatusEl || kind === lbStatusKind) return;
+        lbStatusKind = kind;
+        lbStatusEl.classList.toggle('is-loading', kind === 'loading');
+        lbStatusEl.classList.toggle('is-error', kind === 'error');
+        if (kind === 'none') {
+          lbStatusEl.hidden = true;
+          lbStatusEl.innerHTML = '';
+          return;
+        }
+        lbStatusEl.hidden = false;
+        lbStatusEl.innerHTML = kind === 'loading'
+          ? '<span class="lb-status-text">正在加载排行榜…</span>'
+          : '<span class="lb-status-text">排行榜加载失败，请稍后重试</span><button type="button" class="lb-retry" data-lb-retry>重试</button>';
+      }
+
+      function showBoardLoading(category) {
+        if (lbRenderedCategory !== category) {
+          if (lbEl) lbEl.innerHTML = '';
+          lbRenderedCategory = null;
+          lbRenderedSignature = null;
+        }
+        paintLbStatus('loading');
+        if (lbEl) lbEl.setAttribute('aria-busy', 'true');
+      }
+
+      function showBoardError() {
+        if (lbEl) {
+          lbEl.setAttribute('aria-busy', 'false');
+          if (lbRenderedCategory !== activeCategory) {
+            lbEl.innerHTML = '';
+            lbRenderedCategory = null;
+            lbRenderedSignature = null;
+          }
+        }
+        paintLbStatus('error');
+      }
+
+      // 成功拿到某个时制的数据：同榜同数据时 renderLeaderboard 会直接复用旧 DOM（不重建、不丢焦点）
+      function showLeaderboard(lb, category) {
+        renderLeaderboard(lb, myPlayerId, category);
+        paintLbStatus('none');
+        if (lbEl) lbEl.setAttribute('aria-busy', 'false');
+      }
+
+      // ---- 请求（乱序：只接受最新请求；首页与榜单互不覆盖） ----
+      async function loadHome(opts) {
+        const force = !!(opts && opts.force);
+        if (!alive) return;
+        if (homeInFlight && !force) return; // 轮询不叠加；手动重试可强制发起
+        const reqId = ++homeReqId;
+        homeInFlight = true;
         try {
           const data = await global.ApiUtils.get('/api/home');
+          if (!alive || reqId !== homeReqId) return; // 已卸载 / 已被更新的请求取代
+          if (!data || typeof data !== 'object') throw new Error('bad home payload');
           renderStats(data.stats, data.recordsTotal);
           renderAnnouncements(data.announcements);
-          renderLeaderboard(data.leaderboard, myPlayerId);
           renderRecent(data.recentBattles || []);
+          // 总榜复用 /api/home 的返回，不再额外请求 /api/leaderboard?category=overall
+          overallLb = data.leaderboard || { list: [], self: null };
+          overallLbLoaded = true;
+          if (activeCategory === 'overall') showLeaderboard(overallLb, 'overall');
+          paintHomeStatus('none');
         } catch (e) {
+          if (!alive || reqId !== homeReqId) return;
           console.error('load home failed', e);
+          paintHomeStatus('error');
+          // 总榜还没有任何可用数据时，让榜单区域也明确报错，而不是停在加载中
+          if (activeCategory === 'overall' && !overallLbLoaded) showBoardError();
+        } finally {
+          if (reqId === homeReqId) homeInFlight = false;
+        }
+      }
+
+      async function loadLeaderboard(category, opts) {
+        const o = opts || {};
+        // 总榜只从 /api/home 取；这里只负责标准 / 极速两个分时制榜
+        if (!alive || (category !== 'standard' && category !== 'ultra')) return;
+        if (!o.force && lbInFlight && lbInFlightCategory === category) return;
+        const reqId = ++lbReqId;
+        lbInFlight = true;
+        lbInFlightCategory = category;
+        if (o.showLoading) showBoardLoading(category);
+        try {
+          const data = await global.ApiUtils.get('/api/leaderboard?category=' + encodeURIComponent(category));
+          if (!alive || reqId !== lbReqId || category !== activeCategory) return;
+          if (!data || typeof data !== 'object' || !Array.isArray(data.list)) throw new Error('bad leaderboard payload');
+          showLeaderboard(data, category);
+        } catch (e) {
+          if (!alive || reqId !== lbReqId || category !== activeCategory) return;
+          console.error('load leaderboard failed', e);
+          showBoardError();
+        } finally {
+          if (reqId === lbReqId) {
+            lbInFlight = false;
+            lbInFlightCategory = null;
+          }
+        }
+      }
+
+      // ---- 时制页签（总榜 / 标准 / 极速） ----
+      function paintTabs() {
+        lbTabs.forEach((tab) => {
+          const on = tab.getAttribute('data-lb-category') === activeCategory;
+          tab.classList.toggle('active', on);
+          tab.setAttribute('aria-selected', on ? 'true' : 'false');
+          tab.setAttribute('tabindex', on ? '0' : '-1');
+        });
+        if (lbEl) lbEl.setAttribute('aria-labelledby', LB_TAB_IDS[activeCategory] || 'lbTabOverall');
+      }
+
+      function focusTab(category) {
+        const tab = lbTabs.find((t) => t.getAttribute('data-lb-category') === category);
+        if (tab && typeof tab.focus === 'function') { try { tab.focus(); } catch (_) {} }
+      }
+
+      function switchCategory(category, opts) {
+        const o = opts || {};
+        if (!alive || LEADERBOARD_CATEGORIES.indexOf(category) < 0) return;
+        if (category === activeCategory) {
+          if (o.focus) focusTab(category);
+          return;
+        }
+        activeCategory = category;
+        // 作废旧时制在途的榜单请求：切回总榜后，旧的标准/极速响应不得写回
+        lbReqId += 1;
+        lbInFlight = false;
+        lbInFlightCategory = null;
+        paintTabs();
+        if (o.focus) focusTab(category);
+        if (category === 'overall') {
+          if (overallLbLoaded) {
+            // 总榜已有缓存：立即显示，不闪加载态；再静默刷新一次首页数据
+            showLeaderboard(overallLb, 'overall');
+            loadHome();
+          } else {
+            showBoardLoading('overall');
+            loadHome();
+          }
+          return;
+        }
+        loadLeaderboard(category, { showLoading: true, force: true });
+      }
+
+      const onTabsClick = (ev) => {
+        const target = ev && ev.target;
+        const tab = target && typeof target.closest === 'function' ? target.closest('[data-lb-category]') : null;
+        if (!tab) return;
+        switchCategory(tab.getAttribute('data-lb-category'));
+      };
+
+      const onTabsKeydown = (ev) => {
+        const key = ev && ev.key;
+        if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
+        const current = LEADERBOARD_CATEGORIES.indexOf(activeCategory);
+        if (current < 0) return;
+        let next = current;
+        if (key === 'ArrowLeft') next = (current - 1 + LEADERBOARD_CATEGORIES.length) % LEADERBOARD_CATEGORIES.length;
+        else if (key === 'ArrowRight') next = (current + 1) % LEADERBOARD_CATEGORIES.length;
+        else if (key === 'Home') next = 0;
+        else next = LEADERBOARD_CATEGORIES.length - 1;
+        if (ev.preventDefault) ev.preventDefault();
+        if (next === current) { focusTab(activeCategory); return; }
+        switchCategory(LEADERBOARD_CATEGORIES[next], { focus: true });
+      };
+
+      // ---- 轮询 / 可见性：后台暂停，回到前台立即刷新并续上 ----
+      function runPoll() {
+        if (!alive || isPageHidden()) return;
+        loadHome();
+        // 总榜由 /api/home 一并刷新；只有切到标准/极速时才额外拉分时制榜
+        if (activeCategory !== 'overall') loadLeaderboard(activeCategory);
+      }
+
+      function startPolling() {
+        if (!alive || pollTimer != null || isPageHidden()) return;
+        pollTimer = setInterval(runPoll, POLL_MS);
+      }
+
+      function stopPolling() {
+        if (pollTimer != null) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      const onVisibilityChange = () => {
+        if (!alive) return;
+        if (isPageHidden()) { stopPolling(); return; }
+        runPoll();
+        startPolling();
+      };
+
+      // ---- 事件绑定（统一记入 teardown） ----
+      const onHomeStatusClick = (ev) => {
+        const target = ev && ev.target;
+        if (!target || typeof target.closest !== 'function' || !target.closest('[data-home-retry]')) return;
+        if (activeCategory === 'overall' && !overallLbLoaded) showBoardLoading('overall');
+        loadHome({ force: true });
+      };
+      const onLbStatusClick = (ev) => {
+        const target = ev && ev.target;
+        if (!target || typeof target.closest !== 'function' || !target.closest('[data-lb-retry]')) return;
+        if (activeCategory === 'overall') {
+          showBoardLoading('overall');
+          loadHome({ force: true });
+        } else {
+          loadLeaderboard(activeCategory, { showLoading: true, force: true });
         }
       };
+      if (tabsEl) {
+        tabsEl.addEventListener('click', onTabsClick);
+        tabsEl.addEventListener('keydown', onTabsKeydown);
+        this._teardown.push(() => {
+          tabsEl.removeEventListener('click', onTabsClick);
+          tabsEl.removeEventListener('keydown', onTabsKeydown);
+        });
+      }
+      if (homeStatusEl) {
+        homeStatusEl.addEventListener('click', onHomeStatusClick);
+        this._teardown.push(() => homeStatusEl.removeEventListener('click', onHomeStatusClick));
+      }
+      if (lbStatusEl) {
+        lbStatusEl.addEventListener('click', onLbStatusClick);
+        this._teardown.push(() => lbStatusEl.removeEventListener('click', onLbStatusClick));
+      }
+      if (doc && typeof doc.addEventListener === 'function') {
+        doc.addEventListener('visibilitychange', onVisibilityChange);
+        this._teardown.push(() => {
+          if (typeof doc.removeEventListener === 'function') doc.removeEventListener('visibilitychange', onVisibilityChange);
+        });
+      }
+      this._teardown.push(stopPolling);
 
       // ---- 平台数据条 ----
       function renderStats(stats, recordsTotal) {
@@ -8039,13 +8984,31 @@
       }
 
       // ---- ELO 排行榜 ----
-      function renderLeaderboard(lb, myId) {
+      // 数据指纹：同榜 + 同数据 + 同身份 → 不重写 innerHTML，避免轮询销毁行 DOM / 抢走焦点
+      function leaderboardSignature(lb, myId) {
+        const list = (lb && lb.list) || [];
+        const self = (lb && lb.self) || null;
+        const g = (global.NAV && global.NAV.getGuest) ? global.NAV.getGuest() : guest;
+        return JSON.stringify({
+          myId,
+          myName: (g && g.name) || '',
+          list: list.map((r) => [r.id, r.name == null ? null : r.name, r.rating]),
+          self: self ? [self.rank, self.rating] : null,
+        });
+      }
+
+      function renderLeaderboard(lb, myId, category) {
         const el = $('leaderboard');
-        if (!el) return;
+        if (!el) return false;
+        const cat = category || activeCategory;
+        const sig = leaderboardSignature(lb, myId);
+        if (lbRenderedCategory === cat && lbRenderedSignature === sig) return false;
         const list = (lb && lb.list) || [];
         if (!list.length) {
           el.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">暂无对局记录</div>';
-          return;
+          lbRenderedCategory = cat;
+          lbRenderedSignature = sig;
+          return true;
         }
         // guest 是 mount 时读到的快照；hello 改名后 localStorage/对象已更新，
         // 这里按当前身份取名字，避免显示旧名或「我 ()」
@@ -8068,6 +9031,9 @@
         </div>
       `);
         }
+        lbRenderedCategory = cat;
+        lbRenderedSignature = sig;
+        return true;
       }
 
       // ---- 最新对局战报 ----
@@ -8101,9 +9067,11 @@
         }).join('');
       }
 
-      loadHome();
-      const pollTimer = setInterval(loadHome, 5000); // 数据条/排行/公告/战报定时刷新
-      this._teardown.push(() => clearInterval(pollTimer));
+      // 初始加载：默认只请求 /api/home（总榜复用其 leaderboard）；标准/极速按需再拉
+      paintTabs();
+      showBoardLoading('overall');
+      loadHome({ force: true });
+      startPolling();
     },
 
     unmount() {
@@ -8139,28 +9107,29 @@
     title: '对战 · TDShogi',
 
     render() {
-      // —— 原 lobby.html 的 <main class="container"> … </main> 主体，逐字保留 ——
       return `
-  <main class="container">
+  <main class="container dojo-lobby">
     <header class="page-head">
       <h1 class="page-title">对战大厅</h1>
-      <p class="page-sub">快速匹配在线对手，或创建房间邀请好友 —— 免注册即刻开局</p>
+      <p class="page-sub">匹配在线对手，或用房间码与好友对局。</p>
+      <a class="dojo-practice-link" href="practice.html">练习棋盘</a>
     </header>
 
     <div class="lobby-grid">
       <!-- 快速匹配 -->
-      <div class="card lobby-card">
-        <h3>⚔️ 快速匹配</h3>
-        <p>一键匹配在线对手，两人即开，实时对局。</p>
-        <div style="font-size:12px;color:var(--text-dim);margin:10px 0 6px;">⏱ 比赛时间</div>
-        <select class="select" id="matchTimeControl" style="width:100%;margin-bottom:14px;">
+      <div class="card lobby-card dojo-quick">
+        <h2><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#match"/></svg>快速匹配</h2>
+        <label for="matchTimeControl">比赛时间</label>
+        <div class="dojo-line">
+        <select class="select" id="matchTimeControl">
           <option value="10:00" selected>10 分钟包干（标准）</option>
           <option value="15+60">15 分钟 + 60 秒读秒</option>
           <option value="10+30">10 分钟 + 30 秒读秒</option>
           <option value="10sec">10 秒快棋</option>
         </select>
         <div id="matchControls">
-          <button class="btn btn-primary btn-lg" id="btnQuickMatch" style="width:100%;">开始匹配</button>
+          <button class="btn btn-primary btn-lg" id="btnQuickMatch">开始匹配</button>
+        </div>
         </div>
         <!-- 赛事约战（2026-10-11）：有可进行的赛事对局时显示，点击即与指定对手开局 -->
         <div id="tnMatchBox" style="display:none;margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
@@ -8175,11 +9144,11 @@
       </div>
 
       <!-- 创建房间 -->
-      <div class="card lobby-card">
-        <h3>🏠 创建房间</h3>
+      <div class="card lobby-card dojo-create">
+        <h2><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#room"/></svg>创建房间</h2>
         <p>生成 6 位房间码，邀请好友加入对局。</p>
         <div style="margin:14px 0;">
-          <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px;">比赛时间</div>
+          <label for="roomTimeControl">比赛时间</label>
           <select class="select" id="roomTimeControl" style="width:100%;">
             <option value="10:00">10 分钟包干（标准比赛）</option>
             <option value="15+60">15 分钟 + 60 秒读秒</option>
@@ -8189,7 +9158,7 @@
         </div>
         <!-- 手合割（駒落ち让子）：选项由服务端 \`hello.handicaps\` 下发，前端不抄那张表 -->
         <div style="margin:0 0 14px;">
-          <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px;">手合割（让子）</div>
+          <label for="roomHandicap">手合割（让子）</label>
           <select class="select" id="roomHandicap" style="width:100%;">
             <option value="even">平手（标准开局）</option>
           </select>
@@ -8215,23 +9184,25 @@
       </div>
 
       <!-- 加入房间 -->
-      <div class="card lobby-card">
-        <h3>🔑 加入房间</h3>
-        <p>输入好友提供的 6 位房间码加入对局。</p>
-        <input class="input" id="joinCode" placeholder="输入房间码，如 AB3X7Q" maxlength="6" style="width:100%;text-transform:uppercase;letter-spacing:4px;margin-bottom:12px;">
+      <div class="card lobby-card dojo-join">
+        <h2><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#join"/></svg>加入房间</h2>
+        <label for="joinCode">输入 6 位房间码</label>
+        <input class="input" id="joinCode" placeholder="AB3X7Q" maxlength="6" autocomplete="off" spellcheck="false" autocapitalize="characters">
         <!-- 私人房间密码：仅在服务端回「需要密码」后出现（PLAN §T2），平时不占版面 -->
         <div id="joinPasswordWrap" style="display:none;margin-bottom:12px;">
           <input class="input" id="joinPassword" type="password" placeholder="该房间需要密码" maxlength="8" style="width:100%;">
         </div>
-        <button class="btn btn-primary btn-lg" id="btnJoinRoom" style="width:100%;">加入房间</button>
+        <div class="dojo-line">
+        <button class="btn btn-primary btn-lg" id="btnJoinRoom">加入房间</button>
         <!-- 凭房间码观战（PLAN §T2）：私人房观战需密码；赛事房/普通房直接进 -->
-        <button class="btn btn-ghost" id="btnSpectateRoom" style="width:100%;margin-top:8px;">👁 观战（用房间码）</button>
+        <button class="btn btn-ghost" id="btnSpectateRoom"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#watch"/></svg>观战</button>
+        </div>
       </div>
     </div>
 
     <!-- 进行中对局（观战） -->
     <section class="card pad-card">
-      <div class="section-title">进行中的对局（观战）</div>
+      <h2 class="section-title">进行中的对局</h2>
       <div id="activeGames"></div>
     </section>
   </main>`;
@@ -8239,11 +9210,14 @@
 
     mount(container) {
       this._teardown = [];
+      const self = this;
       const guest = global.NAV.getGuest();   // 铁律1：替代原 NAV.renderNav('lobby')（导航由外壳渲染）
       const api = global.API;                // 铁律2：不再 api.connect（外壳持有唯一 WS）
       const $ = (id) => UI.$(id);
       const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
+      // 动态拼接文案（带等待秒数/时制名/重试次数）无法靠 i18n 的 DOM 整段匹配翻译
+      const tr = (s, vars) => ((global.I18N && global.I18N.t) ? global.I18N.t(s, vars) : s);
 
       // 元素事件统一登记（元素虽随 DOM 销毁，仍一并记录，双保险）
       const on = (el, ev, fn) => {
@@ -8251,6 +9225,142 @@
         el.addEventListener(ev, fn);
         this._teardown.push(() => el.removeEventListener(ev, fn));
       };
+
+      // ------------------------------------------------------------------
+      // 联机可靠性（2026-12-20）：连接态 / 在途动作 / 匹配等待
+      //
+      // 真实对局前的痛点：
+      //  - 离线时点「开始匹配 / 创建 / 加入 / 观战」：旧 api.send 会悄悄入队，
+      //    看 spinner 以为在排队，实际重连后才发；
+      //  - 匹配中 WS 断开：服务端 _unbindClient 会立刻把本连接移出队列，
+      //    但大厅 spinner 仍一直转 —— 重连后也不会重新入队（永远等不到对手）；
+      //  - 建房/加入/观战连点会重复发请求（重复建房 / 重复加入）；
+      //  - 等待房房主断线后重连：房间还在，但大厅不知道要重新绑定，只能看到旧码。
+      // 处理：动作只在连接打开时 trySend（不排队）；在途时禁用触发按钮；关闭时
+      // 保留“仍想匹配”的意图，hello 到达后按服务端 reconnect 信息决定回对局或重新入队。
+      // ------------------------------------------------------------------
+      const OFFLINE_MSG = '当前未连接服务器，操作未发送，请稍后重试';
+      const ACTION_TIMEOUT_MS = 10000;
+      let connected = !!(api.isConnected && api.isConnected());
+      let wasDisconnected = false;
+      let offlineNotified = false;
+      let reconnectAttempt = 0;
+      let pendingAction = null;       // { type, btn, timer } — 在途的建房/加入/观战/赛事
+      let matchTC = '10:00';
+      let matchTCName = '10分钟包干（标准）';
+      let matchElapsed = 0;
+      let matchTimer = null;
+
+      /** 只发不收尾：连接未打开时返回 false（绝不进离线队列）。 */
+      function trySend(msg) {
+        if (typeof api.trySend === 'function') return api.trySend(msg);
+        if (api.isConnected && api.isConnected()) { api.send(msg); return true; }
+        return false;
+      }
+
+      function ensureMatchTip() {
+        let tip = document.getElementById('matchWaitTimer');
+        if (!tip) {
+          const wait = $('matchWait');
+          if (!wait || !document.createElement) return null;
+          tip = document.createElement('div');
+          tip.id = 'matchWaitTimer';
+          tip.style.cssText = 'margin-top:8px;font-size:13px;color:var(--text-dim);';
+          wait.appendChild(tip);
+        }
+        return tip;
+      }
+
+      function updateMatchTip() {
+        const tip = ensureMatchTip();
+        if (!tip) return;
+        if (!connected) {
+          if (reconnectAttempt > 0) {
+            tip.textContent = tr('⚠️ 连接已断开，正在重连…（第 {n} 次尝试）重连后将自动继续匹配', { n: reconnectAttempt });
+          } else {
+            tip.textContent = '⚠️ 连接已断开，正在重连…重连后将自动继续匹配';
+          }
+          return;
+        }
+        tip.textContent = tr('已等待 {n} 秒…（超过 30 秒仍未匹配可点取消后重试）', { n: matchElapsed });
+      }
+
+      function stopMatchClock() {
+        if (matchTimer !== null) {
+          clearInterval(matchTimer);
+          matchTimer = null;
+        }
+      }
+
+      function startMatchClock() {
+        if (matchTimer !== null) return;
+        matchTimer = setInterval(() => {
+          if (!self._matchActive || !connected) return; // 断线期间不计时：服务端已把本连接移出队列
+          matchElapsed += 1;
+          updateMatchTip();
+        }, 1000);
+      }
+
+      function showMatchWait(tcName) {
+        const wait = $('matchWait');
+        const controls = $('matchControls');
+        if (controls) controls.style.display = 'none';
+        if (wait) {
+          // 更新静态模板里的说明行（不重建 DOM，保留既有视觉结构）
+          const waitTitle = wait.querySelector ? wait.querySelector('div:nth-child(2)') : null;
+          if (waitTitle && waitTitle.firstChild && waitTitle.firstChild.nodeType === 3) {
+            waitTitle.firstChild.nodeValue = tr('正在寻找 {name} 对手…', { name: tcName || matchTCName });
+          }
+          wait.classList.add('show');
+        }
+        updateMatchTip();
+        startMatchClock();
+      }
+
+      function hideMatchWait() {
+        stopMatchClock();
+        const wait = $('matchWait');
+        const controls = $('matchControls');
+        if (wait) wait.classList.remove('show');
+        if (controls) controls.style.display = 'block';
+      }
+
+      /** 在途动作锁：同一时刻只允许一个建房/加入/观战/赛事请求，防止连点重复提交。 */
+      function beginAction(type, btn) {
+        if (pendingAction) return false;
+        if (!connected || typeof api.isConnected !== 'function' || !api.isConnected()) {
+          toast(OFFLINE_MSG);
+          return false;
+        }
+        pendingAction = { type, btn: btn || null, timer: null };
+        pendingAction.timer = setTimeout(() => {
+          if (!pendingAction) return;
+          endAction(true);
+        }, ACTION_TIMEOUT_MS);
+        if (btn) {
+          btn.disabled = true;
+          btn.setAttribute('aria-busy', 'true');
+        }
+        return true;
+      }
+
+      function endAction(timedOut) {
+        if (!pendingAction) return;
+        if (pendingAction.timer !== null) clearTimeout(pendingAction.timer);
+        const btn = pendingAction.btn;
+        pendingAction = null;
+        if (btn) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+        }
+        if (timedOut) {
+          toast('请求超时，请检查网络后重试');
+          // 10 秒无回执很可能是半开连接：主动换连接，避免停在一个“看起来在线”的死 socket 上
+          if (api.isConnected && api.isConnected() && typeof api.reconnectNow === 'function') {
+            api.reconnectNow('action_timeout');
+          }
+        }
+      }
 
       // ------------------------------------------------------------------
       // 服务端状态镜像（SPA 切页清理用）
@@ -8265,51 +9375,32 @@
 
       /** 主动结束匹配并复位 UI（取消按钮 / 转去观战 / 转去赛事共用） */
       const stopMatching = () => {
-        if (!this._matchActive) return;
-        this._matchActive = false;
-        api.send({ type: 'cancel_match' });
-        const wait = $('matchWait');
-        const controls = $('matchControls');
-        if (wait) wait.classList.remove('show');
-        if (controls) controls.style.display = 'block';
+        if (!self._matchActive) return;
+        self._matchActive = false;
+        // 取消是用户主动动作：离线时服务端已在断线瞬间把本连接移出队列，无需（也不应）排队补发。
+        trySend({ type: 'cancel_match' });
+        hideMatchWait();
       };
 
       // ---- 快速匹配 ----
       on($('btnQuickMatch'), 'click', () => {
-        this._matchActive = true;
+        if (self._matchActive || pendingAction) return;
         const sel = $('matchTimeControl');
         const timeControl = (sel && sel.value) || '10:00';
         const tcName = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : timeControl;
-        api.send({ type: 'quick_match', data: { timeControl } });
-        $('matchControls').style.display = 'none';
-        const wait = $('matchWait');
-        const waitTitle = wait.querySelector('div:nth-child(2)');
-        if (waitTitle) waitTitle.childNodes[0].nodeValue = `正在寻找 ${tcName} 对手…`;
-        wait.classList.add('show');
-        // ⚠️ 2026-10-02 体验修复：显示已等待时长（此前只有 spinner，用户无法判断是否卡死）
-        let tip = $('matchWaitTimer');
-        if (!tip) {
-          tip = document.createElement('div');
-          tip.id = 'matchWaitTimer';
-          tip.style.cssText = 'margin-top:8px;font-size:13px;color:var(--text-dim);';
-          wait.appendChild(tip);
+        if (!connected || typeof api.isConnected !== 'function' || !api.isConnected()) {
+          toast(OFFLINE_MSG);
+          return;
         }
-        let sec = 0;
-        tip.textContent = '已等待 0 秒…';
-        const iv = setInterval(() => {
-          sec += 1;
-          tip.textContent = `已等待 ${sec} 秒…（超过 30 秒仍未匹配可点取消后重试）`;
-        }, 1000);
-        // 等待 UI 一旦被隐藏（匹配成功 / 失败 / 取消），自动停表
-        const obs = new MutationObserver(() => {
-          if (!wait.classList.contains('show')) { clearInterval(iv); obs.disconnect(); }
-        });
-        obs.observe(wait, { attributes: true, attributeFilter: ['class'] });
-        // SPA：切页时也要停表/断观察（否则计时器泄漏到别的页面）
-        this._teardown.push(() => {
-          clearInterval(iv);
-          try { obs.disconnect(); } catch (_) {}
-        });
+        if (!trySend({ type: 'quick_match', data: { timeControl } })) {
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+          return;
+        }
+        matchTC = timeControl;
+        matchTCName = tcName || timeControl;
+        matchElapsed = 0;
+        self._matchActive = true; // 先按意图锁定（matching/error 回执会校准）
+        showMatchWait(tcName);
       });
       on($('btnCancelMatch'), 'click', stopMatching);
 
@@ -8350,15 +9441,18 @@
         $('roomPasswordWrap').style.display = e.target.checked ? 'block' : 'none';
       });
       on($('btnCreateRoom'), 'click', () => {
+        const btn = $('btnCreateRoom');
         const timeControl = $('roomTimeControl').value || '10:00';
         const isPrivate = $('roomPrivate').checked;
         const password = $('roomPassword').value.trim();
         if (isPrivate && password && (password.length < 4 || password.length > 8)) {
           return toast('房间密码需 4-8 位');
         }
+        // 在途锁：连点只发一次；断线/未连接时直接提示，不把建房请求塞进离线队列
+        if (!beginAction('create_room', btn)) return;
         lastCreatedPrivate = isPrivate;
         lastCreatedHasPassword = !!(isPrivate && password);
-        api.send({
+        const sent = trySend({
           type: 'create_room',
           data: {
             timeControl, isPrivate, password,
@@ -8366,21 +9460,77 @@
             handicap: $('roomHandicap').value || null,
           },
         });
+        if (!sent) {
+          endAction(false);
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+        }
       });
+
+      // ---- 复制房间码 ----
+      // 旧版按钮一直没有绑定事件（点了没反应）。优先 Clipboard API；非安全上下文/权限被拒时
+      // 选中 #roomCode 文本后用 execCommand('copy') 回退；仍失败则保持选区，提示用户手动复制。
+      // 提示全部复用既有 i18n 键：已复制 / 复制失败，请手动选择文本复制（不新增翻译）。
+      function selectRoomCodeText(el) {
+        try {
+          if (global.getSelection && document.createRange) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const sel = global.getSelection();
+            if (sel) {
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+            return true;
+          }
+        } catch (_) { /* 选区失败不阻断：至少还能给出失败提示 */ }
+        return false;
+      }
+      async function copyRoomCode() {
+        const el = $('roomCode');
+        const code = el ? String(el.textContent || '').trim() : '';
+        if (!code) return toast('复制失败，请手动选择文本复制');
+        let ok = false;
+        try {
+          if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
+            await global.navigator.clipboard.writeText(code);
+            ok = true;
+          }
+        } catch (_) { ok = false; }
+        if (!ok) {
+          // 先选中房间码本身，execCommand('copy') 才会复制到正确内容；
+          // 失败时保留选区，用户可直接 Ctrl/Cmd+C（或长按复制）。
+          selectRoomCodeText(el);
+          try {
+            ok = !!(document.execCommand && document.execCommand('copy'));
+          } catch (_) { ok = false; }
+        }
+        if (ok) return toast('已复制');
+        // 某些浏览器 execCommand 失败后会丢掉选区，再选一次供手动复制
+        selectRoomCodeText(el);
+        return toast('复制失败，请手动选择文本复制');
+      }
+      on($('btnCopyCode'), 'click', () => { copyRoomCode(); });
 
       // ---- 加入房间 ----
       on($('btnJoinRoom'), 'click', () => {
+        const btn = $('btnJoinRoom');
         const code = $('joinCode').value.trim().toUpperCase();
         if (!/^[A-Z0-9]{6}$/.test(code)) return toast('请输入 6 位有效房间码');
+        if (!beginAction('join_room', btn)) return;
         const password = $('joinPassword').value.trim();
-        api.send({ type: 'join_room', data: { code, password } });
+        if (!trySend({ type: 'join_room', data: { code, password } })) {
+          endAction(false);
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+        }
       });
 
       // ---- 凭房间码观战（PLAN §T2）----
       // 私人房：房间码 + 密码 = 房主的邀请；赛事房/普通房：直接进
       on($('btnSpectateRoom'), 'click', () => {
+        const btn = $('btnSpectateRoom');
         const code = $('joinCode').value.trim().toUpperCase();
         if (!/^[A-Z0-9]{6}$/.test(code)) return toast('请输入 6 位有效房间码');
+        if (!beginAction('spectate', btn)) return;
         const password = $('joinPassword').value.trim();
         // 密码必须随「跳到 play 页的那个新连接」一起过去（授权不跨连接）。
         // 放 sessionStorage 而非 URL：避免密码留在浏览器历史与服务端访问日志里。
@@ -8393,9 +9543,12 @@
         // 不先 leave 的话房主会一边观战别人、一边留下一个可被加入的幽灵房。
         if (this._waitingRoom) {
           this._waitingRoom = null;
-          api.send({ type: 'leave' });
+          trySend({ type: 'leave' });
         }
-        api.send({ type: 'spectate', data: { code, password } });
+        if (!trySend({ type: 'spectate', data: { code, password } })) {
+          endAction(false);
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+        }
       });
       // 回车直接加入（房间码 / 密码框内均可）
       ['joinCode', 'joinPassword'].forEach((id) => {
@@ -8406,12 +9559,10 @@
 
       // ---- WS 事件（api.on 返回退订函数 → 直接记进 teardown）----
       this._teardown.push(api.on('room_created', (data) => {
+        endAction(false);
         // 建房会离开匹配队列（服务端 _unbindClient 已移除）；等待中的 spinner 也要一起收起
         this._matchActive = false;
-        const wait = $('matchWait');
-        const controls = $('matchControls');
-        if (wait) wait.classList.remove('show');
-        if (controls) controls.style.display = 'block';
+        hideMatchWait();
         this._waitingRoom = { roomId: data.roomId, code: data.code };
         $('roomCode').textContent = data.code;
         $('roomCreated').style.display = 'block';
@@ -8424,18 +9575,19 @@
         // 已进入房间/观战」导致的被动退出（reason=identity_left_queue）。
         const wasActive = this._matchActive;
         this._matchActive = !!(d && d.ok);
-        const wait = $('matchWait');
-        const controls = $('matchControls');
-        if (wait) wait.classList.toggle('show', this._matchActive);
-        if (controls) controls.style.display = this._matchActive ? 'none' : 'block';
         if (this._matchActive) {
           // quick_match 成功时服务端会销毁原来的等待房 → 房间码 UI 必须一起收起，
           // 否则用户会对着一个已经失效的码发给好友。
           this._waitingRoom = null;
           const rc = $('roomCreated');
           if (rc) rc.style.display = 'none';
-        } else if (wasActive && d && d.reason === 'identity_left_queue') {
-          toast('你的身份已在另一处进入对局，已退出匹配');
+          // 重连后重新入队也会走到这里：恢复等待态/计时（不重置 matchElapsed）
+          showMatchWait(matchTCName);
+        } else {
+          hideMatchWait();
+          if (wasActive && d && d.reason === 'identity_left_queue') {
+            toast('你的身份已在另一处进入对局，已退出匹配');
+          }
         }
       }));
       this._teardown.push(api.on('room_closed', (data) => {
@@ -8446,25 +9598,31 @@
         toast('房间已关闭');
       }));
       this._teardown.push(api.on('room_joined', (data) => {
+        endAction(false);
         this._enteringGame = true;
         this._matchActive = false;
+        hideMatchWait();
         this._waitingRoom = null;
         toast('加入成功，对局开始！');
         const t = setTimeout(() => global.Router.navigate(`play.html?room=${data.roomId}`), 400);
         this._teardown.push(() => clearTimeout(t));
       }));
       this._teardown.push(api.on('matched', (data) => {
+        endAction(false);
         this._enteringGame = true;
         this._matchActive = false;
+        hideMatchWait();
         this._waitingRoom = null;
         toast('匹配成功！对局开始');
         const t = setTimeout(() => global.Router.navigate(`play.html?room=${data.roomId}`), 400);
         this._teardown.push(() => clearTimeout(t));
       }));
       this._teardown.push(api.on('game_start', (data) => {
+        endAction(false);
         if (location.search.includes('room')) return;
         this._enteringGame = true;
         this._matchActive = false;
+        hideMatchWait();
         this._waitingRoom = null;
         global.Router.navigate(`play.html?room=${data.roomId}`);
       }));
@@ -8472,25 +9630,33 @@
         // ⚠️ 2026-10-02 体验修复：观战跳转必须带 &spectate=1（与首页随机观战同口径）。
         // 否则 play 页会走 request_state → 非选手/未绑定 → 服务端回 no_room
         // → 被弹回大厅并谎报「该对局已结束或不存在」。
+        endAction(false);
         this._enteringGame = true;
+        this._matchActive = false;
+        hideMatchWait();
+        this._waitingRoom = null;
         global.Router.navigate(`play.html?room=${data.roomId}&spectate=1`);
       }));
       // 赛事约战（2026-10-11）：我方发起 或 对手发起 → 都进同一对局房。
       // 带 &join=1：play 页收到后会发 join_tournament_match 回位到座位（赛事房由系统建、需显式进座）。
       this._teardown.push(api.on('tournament_match_started', (data) => {
+        endAction(false);
         if (!data || !data.roomId) return;
         this._enteringGame = true;
+        this._matchActive = false;
+        hideMatchWait();
+        this._waitingRoom = null;
         toast(data.initiator ? '赛事对局已创建，祝好运！' : '对手发起了赛事对局，正在进入…');
         global.Router.navigate(`play.html?room=${encodeURIComponent(data.roomId)}&join=1`);
       }));
       this._teardown.push(api.on('error', (data) => {
+        endAction(false);
         if (!data || !data.message) return;
         toast(data.message);
         // 匹配失败一律复位等待 UI（此前靠 message 含「匹配」才复位，
         // 而「你正在对局中」/「同一身份不能自己和自己对弈」等文案不含「匹配」→ spinner 永远转）。
         this._matchActive = false;
-        $('matchWait').classList.remove('show');
-        $('matchControls').style.display = 'block';
+        hideMatchWait();
         // 私人房间需要密码（PLAN §T2）：服务端回的是**结构化标志** → 亮出密码框并聚焦。
         if (data.needPassword) {
           $('joinPasswordWrap').style.display = 'block';
@@ -8499,9 +9665,120 @@
         // 在局中被禁止观战：服务端回了 backRoomId → 引导回自己的对局（此前前端从不使用）
         if (data.backRoomId) {
           this._enteringGame = true;
+          this._waitingRoom = null;
           global.Router.navigate(`play.html?room=${encodeURIComponent(data.backRoomId)}`);
         }
       }));
+
+      // ------------------------------------------------------------------
+      // 重连后的状态对账（2026-12-20）
+      //  - hello.reconnect 报告断线期间已被拉进的 PLAYING 对局 → 直接回对局；
+      //  - 仍想匹配（_matchActive）→ 断线时服务端已把本连接移出队列，这里重新入队；
+      //  - 等待房（_waitingRoom）→ 用 request_state 让服务端重新绑定；回 state / no_room 定夺。
+      // ------------------------------------------------------------------
+      function reconcileAfterHello(d) {
+        if (self._enteringGame || pendingAction) return;
+        const rec = d && d.reconnect;
+        if (rec && rec.roomId) {
+          self._enteringGame = true;
+          self._matchActive = false;
+          self._waitingRoom = null;
+          hideMatchWait();
+          toast('已重新连接，正在返回进行中的对局…');
+          global.Router.navigate(`play.html?room=${encodeURIComponent(rec.roomId)}`);
+          return;
+        }
+        if (self._matchActive) {
+          // 重连后的重新入队：从 0 重新计等待时间（断线期间服务端队列里并没有我们）
+          matchElapsed = 0;
+          const ok = trySend({ type: 'quick_match', data: { timeControl: matchTC } });
+          if (ok) {
+            showMatchWait(matchTCName || matchTC);
+          } else {
+            self._matchActive = false;
+            hideMatchWait();
+            toast('重连后未能恢复匹配，请重新点击「开始匹配」');
+          }
+          return;
+        }
+        if (self._waitingRoom) {
+          // 等待房在断线后 20 秒内仍存活；重新绑定后服务端会回 state(WAITING) 或 no_room
+          trySend({ type: 'request_state', data: { roomId: self._waitingRoom.roomId } });
+        }
+      }
+      this._teardown.push(api.on('hello', (d) => {
+        connected = true;
+        reconcileAfterHello(d);
+      }));
+      this._teardown.push(api.on('close', () => {
+        connected = false;
+        wasDisconnected = true;
+        reconnectAttempt = 0;
+        endAction(false);
+        if (!offlineNotified) {
+          offlineNotified = true;
+          toast('连接已断开，正在重连…');
+        }
+        if (self._matchActive) {
+          stopMatchClock(); // 断线期间不计时：服务端已把本连接移出队列
+          updateMatchTip();
+        }
+      }));
+      this._teardown.push(api.on('reconnecting', (ev) => {
+        connected = false;
+        wasDisconnected = true;
+        reconnectAttempt = (ev && ev.attempt) || 0;
+        // 页面在断线后才挂载（没收到 close）或重连多次失败时，也至少提示一次“正在重连”
+        if (!offlineNotified) {
+          offlineNotified = true;
+          toast('连接已断开，正在重连…');
+        }
+        if (self._matchActive) { stopMatchClock(); updateMatchTip(); }
+      }));
+      this._teardown.push(api.on('open', () => {
+        connected = true;
+        reconnectAttempt = 0;
+        offlineNotified = false;
+        if (wasDisconnected) {
+          wasDisconnected = false;
+          toast('已重新连接');
+        }
+        // 断线期间列表可能停在失败态：重连后立刻刷新一次（5 秒轮询仍会继续）
+        lastGamesSig = '';
+        loadGames();
+        if (self._matchActive) updateMatchTip();
+      }));
+      // 等待房重连对账：服务端重新绑定后回 state（WAITING 保持 / PLAYING·FINISHED 进对局）
+      this._teardown.push(api.on('state', (data) => {
+        if (self._enteringGame || !self._waitingRoom || !data) return;
+        const rid = data.roomId || self._waitingRoom.roomId;
+        if (data.status === 'PLAYING' || data.status === 'FINISHED') {
+          self._enteringGame = true;
+          self._waitingRoom = null;
+          hideMatchWait();
+          global.Router.navigate(`play.html?room=${encodeURIComponent(rid)}`);
+          return;
+        }
+        if (data.status === 'WAITING') {
+          if (data.code) $('roomCode').textContent = data.code;
+          const rc = $('roomCreated');
+          if (rc) rc.style.display = 'block';
+        }
+      }));
+      this._teardown.push(api.on('no_room', (data) => {
+        if (!self._waitingRoom) return;
+        const rid = self._waitingRoom.roomId;
+        if (data && data.roomId && data.roomId !== rid) return;
+        self._waitingRoom = null;
+        const rc = $('roomCreated');
+        if (rc) rc.style.display = 'none';
+        toast('等待房间已失效（断线过久或房间已关闭），请重新创建');
+      }));
+      // SPA 切页清理：停表 / 释放定时器与在途锁
+      this._teardown.push(() => {
+        stopMatchClock();
+        if (pendingAction) endAction(false);
+      });
 
       // ---- 观战列表 + 赛事约战 ----
       let lastGamesSig = '';
@@ -8561,9 +9838,10 @@
           tnBtnBound = true;
           on(btn, 'click', () => {
             if (!myTnMatch) return;
+            if (!beginAction('start_tournament_match', btn)) return;
             // 赛事对局优先：还在快速匹配队列里就先退出，避免同时被匹配进另一局
             stopMatching();
-            api.send({
+            const sent = trySend({
               type: 'start_tournament_match',
               data: {
                 tournamentId: myTnMatch.tournamentId,
@@ -8572,6 +9850,10 @@
                 pairIndex: myTnMatch.pairIndex,
               },
             });
+            if (!sent) {
+              endAction(false);
+              toast('网络刚刚中断，操作未发送，请稍后重试');
+            }
           });
         }
       }
@@ -8804,7 +10086,7 @@
             ? `<div style="font-size:12px;color:var(--text-dim);margin-top:6px;line-height:1.6;">${esc(m.description)}</div>`
             : '';
           return `
-        <div class="record-item" data-href="review.html?id=${encodeURIComponent(r.id)}">
+        <div class="record-item" role="link" tabindex="0" data-href="review.html?id=${encodeURIComponent(r.id)}">
           ${title}
           <div style="font-size:14px;">${esc(names[0])} <span style="color:var(--text-dim);font-size:12px;">vs</span> ${esc(names[1])}</div>
           <div class="r-result ${r.result === 'b' || r.result === 'w' ? 'result-win' : 'result-draw'}">${esc(res)} <span style="color:var(--text-dim);font-size:12px;">（${r.moveCount} 手）</span></div>
@@ -8853,7 +10135,11 @@
         this._teardown.push(() => btnSearch.removeEventListener('click', onSearch));
       }
 
-      const onQKeydown = (e) => { if (e.key === 'Enter') { page = 1; load(); } };
+      // 中文输入法组词中的回车是“上屏”，不能当检索触发
+      const onQKeydown = (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') { page = 1; load(); }
+      };
       if (qEl) {
         qEl.addEventListener('keydown', onQKeydown);
         this._teardown.push(() => qEl.removeEventListener('keydown', onQKeydown));
@@ -8883,6 +10169,17 @@
       if (listEl) {
         listEl.addEventListener('click', onListClick);
         this._teardown.push(() => listEl.removeEventListener('click', onListClick));
+        // 记录条目可 Tab 聚焦：回车 / 空格进入复盘（复用 data-href 的点击委托）
+        const onListKeydown = (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          const item = e.target && e.target.closest && e.target.closest('.record-item');
+          if (!item) return;
+          e.preventDefault();
+          item.click();
+        };
+        listEl.addEventListener('keydown', onListKeydown);
+        this._teardown.push(() => listEl.removeEventListener('keydown', onListKeydown));
       }
 
       renderOpeningFilter();
@@ -12296,39 +13593,48 @@
         }
 
         // ---- 试听（BGM 小按钮） ----
-        let previewEl = null;
-        function stopPreview() {
-          if (previewEl) { try { previewEl.pause(); } catch (_) {} previewEl = null; }
+        // 播放/互斥/恢复主 BGM 统一由 Sound.playBgmPreview 接管（BGM 单通道独占）：
+        // 试听期间主页 BGM 暂时静音，停止/播完后自动恢复；音效不受影响。
+        let previewSrc = null;
+        function resetPreviewButtons() {
           container.querySelectorAll('.shop-preview.playing').forEach((b) => {
             b.classList.remove('playing');
             b.textContent = '▶';
             b.title = '试听';
             b.setAttribute('aria-label', '试听');
           });
-          // 试听结束 → 恢复 BGM（2026-10-08：试听时停 BGM）
-          if (window.Sound && window.Sound.bgmResumeFromPreview) window.Sound.bgmResumeFromPreview();
+        }
+        function stopPreview() {
+          if (previewSrc === null) return;
+          previewSrc = null;
+          if (window.Sound && window.Sound.stopBgmPreview) window.Sound.stopBgmPreview();
+          resetPreviewButtons();
         }
         function togglePreview(btn, src) {
-          if (previewEl && previewEl._pvSrc === src) { stopPreview(); return; }
-          stopPreview();
-          // 2026-10-08：试听前先停 BGM，避免叠音
-          if (window.Sound && window.Sound.bgmPauseForPreview) window.Sound.bgmPauseForPreview();
-          try {
-            const a = new Audio(encodeURI(src));
-            a._pvSrc = src;
-            // 试听音量 = 用户设置的 BGM 音量（2026-10-11 修：此前写死 0.7，比正式 BGM 响一倍）
-            a.volume = (window.Sound && window.Sound.bgmVolumeValue)
-              ? window.Sound.bgmVolumeValue() : 0.35;
-            a.onended = stopPreview;
-            a.onerror = () => { stopPreview(); note('试听失败：音频不可用', true); };
-            const p = a.play();
-            if (p && p.catch) p.catch(() => { stopPreview(); note('试听被浏览器拦截，请再点一次', true); });
-            previewEl = a;
-            btn.classList.add('playing');
-            btn.textContent = '■';
-            btn.title = '停止试听';
-            btn.setAttribute('aria-label', '停止试听');
-          } catch (_) { note('试听失败', true); stopPreview(); }
+          if (previewSrc === src) { stopPreview(); return; }
+          previewSrc = src;
+          resetPreviewButtons();
+          const onError = (reason) => {
+            if (previewSrc !== src) return;
+            previewSrc = null;
+            resetPreviewButtons();
+            note(reason === 'blocked' ? '试听被浏览器拦截，请再点一次' : '试听失败：音频不可用', true);
+          };
+          const ok = (window.Sound && window.Sound.playBgmPreview)
+            ? window.Sound.playBgmPreview(src, {
+                onEnded: () => {
+                  if (previewSrc !== src) return;
+                  previewSrc = null;
+                  resetPreviewButtons();
+                },
+                onError,
+              })
+            : false;
+          if (!ok) { previewSrc = null; resetPreviewButtons(); note('试听失败：音频不可用', true); return; }
+          btn.classList.add('playing');
+          btn.textContent = '■';
+          btn.title = '停止试听';
+          btn.setAttribute('aria-label', '停止试听');
         }
         // SPA：切页时停掉试听、恢复 BGM（否则音频会跟到别的页面继续响）
         td.push(stopPreview);
@@ -13827,6 +15133,604 @@
   global.Views.puzzles = View;
 })(window);
 
+/* ==== js/practice.js ==== */
+/**
+ * practice.js — 同屏双人练习棋盘（View: `practice`，路由 `/practice` 与 `/practice.html`）
+ *
+ * 定位：没有对手时两个人共用一块屏幕，按标准将棋规则轮流走子。与在线评级**完全隔离**：
+ *   - 不登录、不建房间、不匹配、不记战绩、不计分、不存棋谱、不调用 AI；
+ *   - 走法全部交给服务端规则引擎（`src/game.js`）判定：`POST /api/practice/state`
+ *     重演着法返回局面 + 当前手番的合法落点；`POST /api/practice/move` 提交一手。
+ *   - 服务端无持久状态：客户端持有服务端返回的着法序列 `moves` 与各步局面快照；
+ *     悔棋/重开直接切回上一份**服务端快照**，不重放、不请求服务端（下一手再把短序列
+ *     交给服务端校验）。页面刷新即重新开始。
+ *
+ * 复用前端棋盘栈：`ShogiBoard`（渲染 + 视角翻转 + 走子动效）与 `FreeBoard`
+ * （点选/拖拽/键盘、持驹打入、升变二选一回调、王手/上一步高亮）。本文件只负责：
+ * 页面结构、拉取/提交、悔棋/重开/翻转、终局提示与着法记录。
+ *
+ * 纯展示逻辑（`describeResult` / `moveRows` / `Practice.View`）挂在 `window.Practice`，
+ * 页面 View 注册为 `window.Views.practice`。
+ */
+(function (global) {
+  'use strict';
+
+  const API_BASE = '/api/practice';
+
+  /** 单次请求超时（毫秒）：服务端正常远低于此值；无回应时中止请求并给出可重试提示 */
+  const REQUEST_TIMEOUT_MS = 10000;
+
+  /** 手番/胜负方名称（固定原文，动态生成后经 I18N.t 查词典） */
+  const SIDE_LABEL = { b: '先手', w: '后手' };
+
+  /**
+   * 服务端 `resultDetail`（沿用正式对局的中文/日文规则名）→ 练习页展示用中文。
+   * 未知值原样显示，避免新增终局类型时静默丢信息。
+   */
+  const RESULT_DETAIL_LABEL = {
+    '詰み': '将死',
+    '困毙': '困毙',
+    '千日手': '千日手',
+    '連続王手の千日手': '连续王手千日手',
+    '入玉宣言': '入玉宣言',
+    '投了': '认输',
+  };
+
+  /** 动态文案查词典（I18N 未加载时原样返回，保证页面可用） */
+  function tr(text) {
+    try {
+      if (global.I18N && typeof global.I18N.t === 'function') return global.I18N.t(text);
+    } catch (_) { /* 翻译失败不影响练习 */ }
+    return text;
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+
+  /**
+   * 把服务端 state 的结果字段翻成展示文案（纯函数）。
+   *  - `result: 'b'|'w'` → `先手胜` / `后手胜`，副标题为终局方式（将死 / 困毙 / …）
+   *  - `result: '-'`（千日手等和棋）→ `和棋`
+   *  - 未结束 → null
+   * @returns {{result:string, title:string, detail:string}|null}
+   */
+  function describeResult(state) {
+    if (!state || !state.result) return null;
+    let title;
+    if (state.result === '-') title = tr('和棋');
+    else if (state.result === 'b') title = tr('先手胜');
+    else if (state.result === 'w') title = tr('后手胜');
+    else title = tr('对局结束');
+    const rawDetail = state.resultDetail || '';
+    const detail = rawDetail ? tr(RESULT_DETAIL_LABEL[rawDetail] || rawDetail) : '';
+    return { result: state.result, title, detail };
+  }
+
+  /** 着法记录行（纯函数）：每手编号按回合递增，先手为奇数手、后手为偶数手 */
+  function moveRows(state) {
+    const moves = state && Array.isArray(state.moves) ? state.moves : [];
+    return moves.map((usi, index) => ({
+      ply: index + 1,
+      no: Math.floor(index / 2) + 1,
+      side: index % 2 === 0 ? 'b' : 'w',
+      usi,
+    }));
+  }
+
+  /** 着法记录 HTML（纯函数；USI 已由服务端正则校验，仍做转义兜底） */
+  function movesHtml(state) {
+    const rows = moveRows(state);
+    if (!rows.length) return '<li class="practice-moves-empty">尚未走子</li>';
+    return rows.map((row) => '<li class="practice-move" data-ply="' + row.ply + '" data-side="' + row.side + '">'
+      + '<span class="practice-move-no">' + row.no + '.</span>'
+      + '<span class="practice-move-side">' + escapeHtml(tr(SIDE_LABEL[row.side])) + '</span>'
+      + '<span class="practice-move-usi">' + escapeHtml(row.usi) + '</span>'
+      + '</li>').join('');
+  }
+
+  // ==================================================================
+  // View：practice
+  // ==================================================================
+  const View = {
+    title: '练习棋盘 · TDShogi',
+
+    render() {
+      return `
+  <main class="container practice-page">
+    <section class="card practice-card" aria-labelledby="practiceTitle">
+      <header class="practice-head">
+        <div class="practice-head-text">
+          <h1 class="practice-title" id="practiceTitle">练习棋盘</h1>
+          <p class="practice-sub">同屏双人 · 标准将棋 · 不登录、不记战绩、不计分</p>
+        </div>
+        <div class="practice-turn" id="practiceTurn" role="status" aria-live="polite" data-turn="">正在准备棋盘…</div>
+      </header>
+
+      <div class="practice-stage" id="practiceStage" data-viewpoint="b">
+        <section class="practice-player practice-player--top" id="practiceTop" data-color="w" aria-label="上方玩家">
+          <div class="practice-player-meta">
+            <span class="practice-player-label" id="practiceTopLabel">后手</span>
+            <span class="practice-player-role" id="practiceTopRole" hidden>行棋中</span>
+          </div>
+          <div class="practice-hand" id="practiceTopHand" role="group" aria-label="持驹">
+            <span class="practice-hand-label">持驹</span>
+          </div>
+        </section>
+
+        <div class="board-wrap practice-board" id="practiceBoard"></div>
+
+        <section class="practice-player practice-player--bottom" id="practiceBottom" data-color="b" aria-label="下方玩家">
+          <div class="practice-player-meta">
+            <span class="practice-player-label" id="practiceBottomLabel">先手</span>
+            <span class="practice-player-role" id="practiceBottomRole" hidden>行棋中</span>
+          </div>
+          <div class="practice-hand" id="practiceBottomHand" role="group" aria-label="持驹">
+            <span class="practice-hand-label">持驹</span>
+          </div>
+        </section>
+      </div>
+
+      <div class="practice-controls" role="group" aria-label="练习操作">
+        <button class="btn btn-ghost btn-sm practice-btn" id="practiceUndo" type="button" disabled>悔棋</button>
+        <button class="btn btn-ghost btn-sm practice-btn" id="practiceRestart" type="button" disabled>重新开始</button>
+        <button class="btn btn-ghost btn-sm practice-btn" id="practiceFlip" type="button" disabled aria-pressed="false">翻转棋盘</button>
+      </div>
+
+      <div class="practice-promote" id="practicePromote" role="group" aria-label="选择是否升变" hidden>
+        <span class="practice-promote-text" id="practicePromoteText">这手可以升变，请选择：</span>
+        <div class="practice-promote-actions">
+          <button class="btn btn-primary btn-sm practice-btn" id="practicePromoteYes" type="button">升变</button>
+          <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteNo" type="button">不升变</button>
+          <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteCancel" type="button">取消</button>
+        </div>
+      </div>
+
+      <div class="practice-result" id="practiceResult" role="alert" hidden>
+        <strong class="practice-result-title" id="practiceResultTitle"></strong>
+        <p class="practice-result-detail" id="practiceResultDetail"></p>
+        <div class="practice-result-actions">
+          <button class="btn btn-primary btn-sm practice-btn" id="practiceAgain" type="button">再来一局</button>
+        </div>
+      </div>
+
+      <div class="practice-status-row">
+        <div class="practice-status" id="practiceStatus" role="status" aria-live="polite">正在准备棋盘…</div>
+        <button class="btn btn-ghost btn-sm practice-btn practice-retry" id="practiceRetry" type="button" hidden>重试加载</button>
+      </div>
+
+      <section class="practice-record" aria-labelledby="practiceMovesTitle">
+        <h2 class="practice-record-title" id="practiceMovesTitle">着法记录</h2>
+        <ol class="practice-moves" id="practiceMoves"></ol>
+      </section>
+
+      <p class="practice-note">同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。</p>
+    </section>
+  </main>`;
+    },
+
+    mount() {
+      this._teardown = [];
+      const teardown = this._teardown;
+      let alive = true;
+      teardown.push(() => { alive = false; });
+
+      const $ = (id) => document.getElementById(id);
+
+      let state = null;              // 当前服务端局面快照
+      let viewpoint = 'b';           // 当前视角方（翻转棋盘时切换）
+      let board = null;              // ShogiBoard 实例
+      let fb = null;                 // FreeBoard 实例
+      let busy = false;              // 有请求在途：冻结棋盘与操作按钮
+      let pendingPromotion = null;   // { usiMove, usiPromote }
+      let requestSeq = 0;            // 状态请求序号：旧响应不覆盖新状态
+      const snapshots = new Map();   // moveCount → 服务端 state（悔棋/重开用）
+
+      // ---------- 小工具 ----------
+      function on(el, ev, fn) {
+        if (!el || !el.addEventListener) return;
+        el.addEventListener(ev, fn);
+        teardown.push(() => { try { el.removeEventListener(ev, fn); } catch (_) { /* 忽略 */ } });
+      }
+
+      /**
+       * 统一 POST JSON：网络错误 / 超时 / 非 2xx / ok:false 都转成带中文文案的 Error。
+       * 超时用 AbortController 中止挂起的请求（避免按钮永久卡在「正在确认走法…」）。
+       * `Practice.requestTimeoutMs` 可在测试/排障时覆盖超时值。
+       */
+      async function post(path, payload) {
+        const timeoutMs = Number(global.Practice && global.Practice.requestTimeoutMs) || REQUEST_TIMEOUT_MS;
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timer = null;
+        let timedOut = false;
+        if (ctrl) {
+          timer = setTimeout(() => {
+            timedOut = true;
+            try { ctrl.abort(); } catch (_) { /* 已结束 */ }
+          }, timeoutMs);
+        }
+        let res;
+        try {
+          res = await fetch(API_BASE + path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: ctrl ? ctrl.signal : undefined,
+          });
+        } catch (fetchErr) {
+          const isTimeout = timedOut || !!(fetchErr && fetchErr.name === 'AbortError');
+          const err = new Error(isTimeout
+            ? tr('请求超时，请检查网络后重试。')
+            : tr('网络异常，请检查连接后重试。'));
+          err.code = isTimeout ? 'TIMEOUT' : 'NETWORK';
+          throw err;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+        let data = null;
+        try { data = await res.json(); } catch (_) { data = null; }
+        if (!res.ok || !data || data.ok === false || !data.state) {
+          const err = new Error((data && data.error) || tr('请求失败，请稍后重试。'));
+          err.code = data && data.code;
+          throw err;
+        }
+        return data;
+      }
+
+      // ---------- 棋盘栈（ShogiBoard + FreeBoard） ----------
+      function ensureBoard() {
+        if (fb) return fb;
+        board = new global.ShogiBoard($('practiceBoard'), {});
+        fb = new global.FreeBoard({
+          board,
+          viewpoint,
+          interactive: false,
+          mode: 'play',
+          hands: {
+            my: $('practiceBottomHand'),
+            myColor: viewpoint,
+            opp: $('practiceTopHand'),
+            oppColor: viewpoint === 'b' ? 'w' : 'b',
+          },
+          onMove: (usi) => { submitMove(usi); },
+          onPromoteChoice: ({ usiMove, usiPromote }) => { openPromotion(usiMove, usiPromote); },
+        });
+        fb.attach();
+        fb.bindHands($('practiceBottomHand'), viewpoint, $('practiceTopHand'), viewpoint === 'b' ? 'w' : 'b');
+        return fb;
+      }
+
+      /** 把当前 state 画到棋盘上（不碰 DOM 文案）；busy 时保持冻结 */
+      function paintBoard() {
+        if (!fb || !state) return;
+        fb.setViewpoint(viewpoint);
+        fb.setModel({ board: state.board, hands: state.hands }, state.lastMove || null);
+        fb.setCheck(state.checkSquares || []);
+        fb.setLegalTargets(state.legalTargetsBySq || {});
+        fb.setTurn(state.turn);
+        fb.setInteractive(!busy && !state.result);
+        fb.render();
+      }
+
+      function hidePromotion() {
+        const el = $('practicePromote');
+        if (el) el.hidden = true;
+      }
+
+      function setStatus(text, isError) {
+        const el = $('practiceStatus');
+        if (el) {
+          el.textContent = text || '';
+          el.classList.toggle('practice-status--error', !!isError);
+        }
+        const retry = $('practiceRetry');
+        if (retry) retry.hidden = !(isError && !state);
+      }
+
+      /**
+       * 刷新所有非棋盘的 DOM 文案与控件状态。
+       * @param {{message?:string, error?:boolean}} [opts]
+       */
+      function renderChrome(opts) {
+        const o = opts || {};
+        const topColor = viewpoint === 'b' ? 'w' : 'b';
+        const bottomColor = viewpoint;
+
+        // 视角/翻转：上下玩家标签、行棋方高亮、翻转按钮状态
+        const stage = $('practiceStage');
+        if (stage) {
+          stage.classList.toggle('practice-stage--flipped', viewpoint === 'w');
+          stage.dataset.viewpoint = viewpoint;
+        }
+        const topEl = $('practiceTop');
+        const bottomEl = $('practiceBottom');
+        if (topEl) topEl.dataset.color = topColor;
+        if (bottomEl) bottomEl.dataset.color = bottomColor;
+        if ($('practiceTopLabel')) $('practiceTopLabel').textContent = tr(SIDE_LABEL[topColor]);
+        if ($('practiceBottomLabel')) $('practiceBottomLabel').textContent = tr(SIDE_LABEL[bottomColor]);
+        const activeColor = state && !state.result ? state.turn : null;
+        if (topEl) topEl.classList.toggle('practice-player--active', activeColor === topColor);
+        if (bottomEl) bottomEl.classList.toggle('practice-player--active', activeColor === bottomColor);
+        if ($('practiceTopRole')) $('practiceTopRole').hidden = activeColor !== topColor;
+        if ($('practiceBottomRole')) $('practiceBottomRole').hidden = activeColor !== bottomColor;
+        const flipBtn = $('practiceFlip');
+        if (flipBtn) flipBtn.setAttribute('aria-pressed', viewpoint === 'w' ? 'true' : 'false');
+
+        // 手番提示
+        const turnEl = $('practiceTurn');
+        if (turnEl) {
+          turnEl.classList.remove('practice-turn--b', 'practice-turn--w', 'practice-turn--ended', 'practice-turn--loading');
+          if (!state) {
+            turnEl.textContent = tr('正在准备棋盘…');
+            turnEl.dataset.turn = '';
+            turnEl.classList.add('practice-turn--loading');
+          } else if (state.result) {
+            turnEl.textContent = tr('对局结束');
+            turnEl.dataset.turn = '';
+            turnEl.classList.add('practice-turn--ended');
+          } else {
+            turnEl.textContent = tr(SIDE_LABEL[state.turn] + '行棋');
+            turnEl.dataset.turn = state.turn;
+            turnEl.classList.add(state.turn === 'b' ? 'practice-turn--b' : 'practice-turn--w');
+          }
+        }
+
+        // 终局提示
+        const resultEl = $('practiceResult');
+        const desc = describeResult(state);
+        if (resultEl) {
+          resultEl.hidden = !desc;
+          resultEl.classList.remove('practice-result--win-b', 'practice-result--win-w', 'practice-result--draw');
+          if (desc) {
+            resultEl.classList.add(desc.result === 'b' ? 'practice-result--win-b'
+              : desc.result === 'w' ? 'practice-result--win-w' : 'practice-result--draw');
+            resultEl.dataset.result = desc.result;
+            if ($('practiceResultTitle')) $('practiceResultTitle').textContent = desc.title;
+            if ($('practiceResultDetail')) $('practiceResultDetail').textContent = desc.detail;
+          } else {
+            delete resultEl.dataset.result;
+            if ($('practiceResultTitle')) $('practiceResultTitle').textContent = '';
+            if ($('practiceResultDetail')) $('practiceResultDetail').textContent = '';
+          }
+        }
+
+        // 着法记录
+        const movesEl = $('practiceMoves');
+        if (movesEl) {
+          movesEl.innerHTML = state ? movesHtml(state) : '<li class="practice-moves-empty">尚未走子</li>';
+          // 记录栏限高（CSS max-height + overflow-y:auto）时，保证最后一步始终滚进视区。
+          if (state && state.moveCount) movesEl.scrollTop = movesEl.scrollHeight;
+        }
+
+        // 操作按钮
+        const undoBtn = $('practiceUndo');
+        if (undoBtn) undoBtn.disabled = !state || busy || !state.moveCount;
+        const restartBtn = $('practiceRestart');
+        if (restartBtn) restartBtn.disabled = !state || busy;
+        if (flipBtn) flipBtn.disabled = !state || busy;
+        const againBtn = $('practiceAgain');
+        if (againBtn) againBtn.disabled = busy;
+
+        // 状态行（未显式传消息时按局面推导）
+        if (o.message) setStatus(o.message, !!o.error);
+        else if (!state) setStatus(tr('正在准备棋盘…'), false);
+        else if (state.result) setStatus(tr('对局结束，可悔棋或重新开始。'), false);
+        else if (state.check) setStatus(tr('王手！请应将。'), false);
+        else setStatus(tr('点击棋子选择走法；点持驹可打入。'), false);
+      }
+
+      // ---------- 状态应用 ----------
+      function applyState(next, opts) {
+        if (!next) return;
+        state = next;
+        snapshots.set(next.moveCount, next);
+        for (const k of Array.from(snapshots.keys())) {
+          if (k > next.moveCount) snapshots.delete(k);
+        }
+        pendingPromotion = null;
+        hidePromotion();
+        paintBoard();
+        renderChrome(opts);
+      }
+
+      /** 首次加载 / 兜底重新拉取：从初始局面取一份服务端快照 */
+      async function loadInitial() {
+        if (busy) return;
+        busy = true;
+        const seq = ++requestSeq;
+        state = null;
+        snapshots.clear();
+        pendingPromotion = null;
+        hidePromotion();
+        if (fb) fb.setInteractive(false);
+        renderChrome();
+        try {
+          const data = await post('/state', { moves: [] });
+          if (!alive || seq !== requestSeq) return;
+          busy = false;
+          applyState(data.state);
+        } catch (err) {
+          if (!alive || seq !== requestSeq) return;
+          busy = false;
+          renderChrome({ message: (err && err.message) || tr('棋盘加载失败，请重试。'), error: true });
+        }
+      }
+
+      /** 从服务端取某个着法前缀的局面（悔棋/重开的兜底；正常走快照缓存） */
+      async function requestState(moves, message) {
+        if (busy) return;
+        busy = true;
+        const seq = ++requestSeq;
+        pendingPromotion = null;
+        hidePromotion();
+        if (fb) fb.setInteractive(false);
+        renderChrome({ message: tr('正在恢复局面…') });
+        try {
+          const data = await post('/state', { moves });
+          if (!alive || seq !== requestSeq) return;
+          busy = false;
+          applyState(data.state, { message });
+        } catch (err) {
+          if (!alive || seq !== requestSeq) return;
+          busy = false;
+          paintBoard();
+          renderChrome({ message: (err && err.message) || tr('请求失败，请稍后重试。'), error: true });
+        }
+      }
+
+      // ---------- 走子 / 升变 ----------
+      async function submitMove(usi) {
+        if (!alive || busy || !state || state.result || pendingPromotion) return;
+        if (typeof usi !== 'string' || !usi) return;
+        busy = true;
+        if (fb) fb.setInteractive(false);
+        renderChrome({ message: tr('正在确认走法…') });
+        // 接口约定：moves 为**走这手之前**的完整着法序列，usi 为待校验的新着法；
+        // 服务端重演 moves 后执行 usi，并在返回的 state.moves 末尾追加 usi。
+        try {
+          const data = await post('/move', { moves: state.moves, usi });
+          if (!alive) return;
+          busy = false;
+          applyState(data.state);
+        } catch (err) {
+          if (!alive) return;
+          busy = false;
+          // 失败不改变当前局面（服务端无状态，本次请求未产生任何副作用）；
+          // 恢复交互让玩家重新选择，并在状态行给出原因。
+          paintBoard();
+          renderChrome({ message: (err && err.message) || tr('走法提交失败，请重试。'), error: true });
+        }
+      }
+
+      function openPromotion(usiMove, usiPromote) {
+        if (!alive || busy || !state || state.result) return;
+        pendingPromotion = { usiMove, usiPromote };
+        // 选择期间冻结棋盘：避免弹层未决时又改选别的棋子（取消或落子后恢复交互）。
+        if (fb) fb.setInteractive(false);
+        const panel = $('practicePromote');
+        if ($('practicePromoteText')) $('practicePromoteText').textContent = tr('这手可以升变，请选择：');
+        if (panel) panel.hidden = false;
+        const yes = $('practicePromoteYes');
+        if (yes && typeof yes.focus === 'function') {
+          try { yes.focus(); } catch (_) { /* 焦点失败不影响选择 */ }
+        }
+        setStatus(tr('请选择是否升变。'), false);
+      }
+
+      function choosePromotion(promote) {
+        if (!pendingPromotion || busy) return;
+        const pending = pendingPromotion;
+        pendingPromotion = null;
+        hidePromotion();
+        submitMove(promote ? pending.usiPromote : pending.usiMove);
+      }
+
+      function cancelPromotion() {
+        if (!pendingPromotion) return;
+        pendingPromotion = null;
+        hidePromotion();
+        if (fb) {
+          fb.setInteractive(!busy && !(state && state.result));
+          fb.render(); // 重铺高亮，清除被取消的选中态
+        }
+        renderChrome();
+      }
+
+      // ---------- 悔棋 / 重开 / 翻转 ----------
+      function undo() {
+        if (!alive || busy || !state || !state.moveCount) return;
+        pendingPromotion = null;
+        hidePromotion();
+        const targetCount = state.moveCount - 1;
+        const cached = snapshots.get(targetCount);
+        if (cached) {
+          // 快照来自服务端先前返回的局面：直接回退，零网络、零重演。
+          for (const k of Array.from(snapshots.keys())) {
+            if (k > targetCount) snapshots.delete(k);
+          }
+          applyState(cached, { message: tr('已悔棋。') });
+          return;
+        }
+        // 兜底（理论上不会发生：每一手都存了快照）——请服务端按前缀重建。
+        requestState(state.moves.slice(0, -1), tr('已悔棋。'));
+      }
+
+      function restart() {
+        if (!alive || busy) return;
+        pendingPromotion = null;
+        hidePromotion();
+        const initial = snapshots.get(0);
+        if (initial) {
+          snapshots.clear();
+          applyState(initial, { message: tr('已重新开始，轮到先手行棋。') });
+          return;
+        }
+        requestState([], tr('已重新开始，轮到先手行棋。'));
+      }
+
+      function flip() {
+        if (!alive || busy || !fb) return;
+        const hadPending = !!pendingPromotion;
+        if (hadPending) {
+          pendingPromotion = null;
+          hidePromotion();
+        }
+        viewpoint = viewpoint === 'b' ? 'w' : 'b';
+        fb.setViewpoint(viewpoint);
+        if (hadPending) fb.setInteractive(!busy && !(state && state.result));
+        renderChrome();
+      }
+
+      // ---------- 事件绑定 + 启动 ----------
+      on($('practiceUndo'), 'click', () => undo());
+      on($('practiceRestart'), 'click', () => restart());
+      on($('practiceFlip'), 'click', () => flip());
+      on($('practiceAgain'), 'click', () => restart());
+      on($('practiceRetry'), 'click', () => loadInitial());
+      on($('practicePromoteYes'), 'click', () => choosePromotion(true));
+      on($('practicePromoteNo'), 'click', () => choosePromotion(false));
+      on($('practicePromoteCancel'), 'click', () => cancelPromotion());
+
+      ensureBoard();
+      renderChrome();
+      loadInitial();
+
+      teardown.push(() => {
+        pendingPromotion = null;
+        snapshots.clear();
+        state = null;
+        if (fb) {
+          try { fb.destroy(); } catch (_) { /* 忽略卸载异常 */ }
+          fb = null;
+        }
+        board = null;
+      });
+    },
+
+    unmount() {
+      (this._teardown || []).forEach((fn) => { try { fn(); } catch (_) { /* 忽略 */ } });
+      this._teardown = [];
+    },
+  };
+
+  global.Views = global.Views || {};
+  global.Views.practice = View;
+  // 供单元测试直接验证的纯函数/常量（与页面 View 同一份实现）
+  global.Practice = {
+    View,
+    API_BASE,
+    REQUEST_TIMEOUT_MS,
+    requestTimeoutMs: REQUEST_TIMEOUT_MS,
+    SIDE_LABEL,
+    RESULT_DETAIL_LABEL,
+    describeResult,
+    moveRows,
+    movesHtml,
+  };
+})(window);
+
 /* ==== js/records-console.js ==== */
 /**
  * records-console.js — 棋谱检索台（profile 页子模块，可从任意容器 mount 的可复用模块）
@@ -13843,21 +15747,97 @@
  *
  * 检索走 WS 而非 REST 的理由见原 history.js 头注（PLAN §Q7 越权修复）：
  * 身份由连接握手时绑定并**强制过滤**，客户端不传 playerId（传了也无效）。
+ *
+ * 2026-12 检索体验升级（不新增控件、不改 profile 模板）：
+ *   - 筛选输入先校验再发请求：手数支持 `20-80` / `20-` / `-80` / `60`（至少 60 手），
+ *     开局支持空格、中英文逗号分隔的 USI 序列；格式不对当场提示并聚焦输入框，不再“静默无效”。
+ *   - 显式 `limit: 200`（WS 端上限）并在触顶时说明“仅显示最近 200 局”，不再默认只给 100 局。
+ *   - 检索中禁用按钮 + 超时（8s）提示，避免离线时“点了没反应”。
+ *   - 关键词在双方名中高亮；空结果区分“没有匹配”与“还没有对局”；记录条目可 Tab 聚焦、回车进入复盘。
  */
 (function (global) {
   'use strict';
 
   const UI = global.UI;
 
+  // WS 端 `record_search` 的 limit 上限为 200（见 src/protocol/handlers/social.js）；
+  // 旧实现不带 limit → 服务端默认 100，个人棋谱超过 100 局时会被悄悄截断。
+  const SEARCH_LIMIT = 200;
+  const PAGE_SIZE = 20;
+  const SEARCH_TIMEOUT_MS = 8000;
+
   let mounted = false;
   let records = [];
   let listPage = 1; // 列表当前页（每页 20 条，见 renderList）
   let teardown = [];
+  let searching = false;
+  let searchTimer = null;
+  let lastQuery = {}; // 最近一次真正发出的检索条件（高亮 / 空结果文案用）
 
   // 公共工具（PLAN §M5）：实现统一在 util.js，此处只转发
   const $ = (id) => UI.$(id);
   const esc = (s) => UI.esc(s);
+  const tt = (text, vars) => (global.I18N && global.I18N.t ? global.I18N.t(text, vars) : text);
   const resultText = (r, names) => UI.resultText(r, { names, withClass: true });
+
+  // ==================================================================
+  // 纯函数（筛选解析 / 高亮）：不依赖 DOM，挂在 RecordsConsole._pure 上供行为测试直接验证
+  // ==================================================================
+
+  /**
+   * 解析手数范围输入。
+   * 支持：`20-80`（范围）、`20-`（至少 20 手）、`-80`（至多 80 手）、`60`（至少 60 手）；
+   * 全角数字 / 全角连字符 / `~` / `～` / 破折号按同一规则归一。
+   * @returns {{ok:true,min?:number,max?:number}|{ok:false,error:'format'|'order'}}
+   */
+  function parseMovesRange(raw) {
+    const s = String(raw == null ? '' : raw).trim()
+      .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+      .replace(/[－—–~～]/g, '-');
+    if (!s) return { ok: true };
+    let m = /^(\d+)\s*-\s*(\d+)$/.exec(s);
+    if (m) {
+      const min = parseInt(m[1], 10);
+      const max = parseInt(m[2], 10);
+      if (min > max) return { ok: false, error: 'order' };
+      return { ok: true, min, max };
+    }
+    m = /^(\d+)\s*-$/.exec(s);
+    if (m) return { ok: true, min: parseInt(m[1], 10) };
+    m = /^-\s*(\d+)$/.exec(s);
+    if (m) return { ok: true, max: parseInt(m[1], 10) };
+    m = /^(\d+)$/.exec(s);
+    if (m) return { ok: true, min: parseInt(m[1], 10) }; // 单手数 = 至少 N 手
+    return { ok: false, error: 'format' };
+  }
+
+  /**
+   * 规范化开局 USI 序列：允许空格 / 中英文逗号 / 顿号分隔，输出逗号序列。
+   * 逐手校验 USI 形状（普通走子 / 升变 / 打子）；格式不对返回 ok:false（避免发一个必定 0 结果的查询）。
+   * @returns {{ok:true,value:string}|{ok:false}}
+   */
+  function normalizeOpening(raw) {
+    // 全角数字 / 字母（中文输入法常见）先归一成半角，再按 USI 校验
+    const s = String(raw == null ? '' : raw).trim()
+      .replace(/[０-９Ａ-Ｚａ-ｚ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+    if (!s) return { ok: true, value: '' };
+    const parts = s.split(/[\s,，、]+/).filter(Boolean);
+    const usi = /^(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])$/;
+    if (!parts.length || parts.some((p) => !usi.test(p))) return { ok: false, value: '' };
+    return { ok: true, value: parts.join(',') };
+  }
+
+  /** 关键词高亮：先转义再替换，替换进去的也是已转义文本（不会引入 HTML 注入） */
+  function highlightEscaped(text, kw) {
+    const safe = esc(text);
+    const needleRaw = String(kw == null ? '' : kw).trim();
+    if (!needleRaw) return safe;
+    const needle = esc(needleRaw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    try {
+      return safe.replace(new RegExp(needle, 'gi'),
+        (m) => `<span style="color:var(--gold-light);font-weight:700;">${m}</span>`);
+    } catch (_) { return safe; }
+  }
 
   // 元素事件统一登记（元素虽随 DOM 销毁，仍一并记录，双保险）
   function on(el, ev, fn) {
@@ -13867,33 +15847,98 @@
   }
 
   // 检索条件（不含 player —— 身份由服务端按 WS 连接绑定，客户端无从指定）
+  // 返回 `{ q }` 或 `{ error, focus, message }`（校验失败时不发请求）
   function buildQuery() {
-    const q = {};
+    const q = { limit: SEARCH_LIMIT };
     const query = $('searchQuery').value.trim();
-    const opening = $('searchOpening').value.trim();
-    const moves = $('searchMoves').value.trim();
+    const openingRaw = $('searchOpening').value.trim();
+    const movesRaw = $('searchMoves').value.trim();
     const result = $('searchResult').value;
-    if (query) q.query = query;
-    if (opening) q.opening = opening;
-    if (moves) {
-      const m = moves.match(/^(\d+)\s*[-~]\s*(\d+)$/);
-      if (m) { q.movesMin = m[1]; q.movesMax = m[2]; }
+
+    const opening = normalizeOpening(openingRaw);
+    if (!opening.ok) {
+      return {
+        error: 'opening',
+        focus: 'searchOpening',
+        message: '开局格式应为 USI 序列，如 7g7f,3c3d（可用空格或逗号分隔）',
+      };
     }
+    const moves = parseMovesRange(movesRaw);
+    if (!moves.ok) {
+      return {
+        error: 'moves',
+        focus: 'searchMoves',
+        message: moves.error === 'order'
+          ? '手数范围起点不能大于终点，如 20-80'
+          : '手数格式应为 20-80、20- 或 -80（只填数字表示至少该手数）',
+      };
+    }
+    if (query) q.query = query;
+    if (opening.value) q.opening = opening.value;
+    if (moves.min !== undefined) q.movesMin = moves.min;
+    if (moves.max !== undefined) q.movesMax = moves.max;
     if (result) q.result = result;
-    return q;
+    return { q };
+  }
+
+  /** 顶部计数：检索中 / 正常条数 / 触顶说明 */
+  function updateCount() {
+    const count = $('recordCount');
+    if (!count) return;
+    if (searching) { count.textContent = tt('检索中…'); return; }
+    if (!records.length) { count.textContent = ''; return; }
+    count.textContent = records.length >= SEARCH_LIMIT
+      ? tt('已显示最近 {n} 局（可用筛选缩小范围）', { n: records.length })
+      : tt('{n} 局', { n: records.length });
   }
 
   // 检索请求：走 WS（离线时 api 会入队，连上后自动发出）
   function loadRecords() {
-    global.API.send({ type: 'record_search', data: buildQuery() });
+    if (!mounted || searching) return;
+    const built = buildQuery();
+    if (built.error) {
+      const focusEl = $(built.focus);
+      if (focusEl) focusEl.focus();
+      UI.toast(built.message);
+      return;
+    }
+    lastQuery = built.q;
+    searching = true;
+    const btn = $('btnSearch');
+    const resetBtn = $('btnResetSearch');
+    const listEl = $('recordList');
+    if (btn) btn.disabled = true;
+    if (resetBtn) resetBtn.disabled = true;
+    if (listEl) listEl.style.opacity = '0.55';
+    updateCount();
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      if (!mounted) return;
+      searching = false;
+      if (btn) btn.disabled = false;
+      if (resetBtn) resetBtn.disabled = false;
+      if (listEl) listEl.style.opacity = '';
+      updateCount();
+      UI.toast('检索超时，请检查网络后重试');
+    }, SEARCH_TIMEOUT_MS);
+    global.API.send({ type: 'record_search', data: built.q });
   }
 
   // 结果由服务端按本连接身份过滤后下发
   function onResult(d) {
+    if (!mounted) return;
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+    searching = false;
+    const btn = $('btnSearch');
+    const resetBtn = $('btnResetSearch');
+    const listEl = $('recordList');
+    if (btn) btn.disabled = false;
+    if (resetBtn) resetBtn.disabled = false;
+    if (listEl) listEl.style.opacity = '';
     records = (d && d.records) || [];
     listPage = 1; // 新结果 → 回到第 1 页（否则会停在上次页码上，看起来像"检索没生效"）
-    const count = $('recordCount');
-    if (count) count.textContent = records.length ? global.I18N.t('{n} 局', { n: records.length }) : '';
+    updateCount();
     renderList();
   }
 
@@ -13901,7 +15946,12 @@
     const el = $('recordList');
     if (!el) return;
     if (!records.length) {
-      el.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">暂无匹配的对局。完成对局后可在此检索与复盘。</div>';
+      // 空结果区分“筛选后没有匹配”与“本来还没有对局”，并清掉分页条
+      const filtered = !!(lastQuery.query || lastQuery.opening || lastQuery.result
+        || lastQuery.movesMin !== undefined || lastQuery.movesMax !== undefined);
+      el.innerHTML = filtered
+        ? '<div style="color:var(--text-dim);font-size:13px;">没有找到匹配的棋谱。可尝试放宽筛选条件，或点击「重置」查看全部对局。</div>'
+        : '<div style="color:var(--text-dim);font-size:13px;">暂无对局记录。完成对局后可在此检索与复盘。</div>';
       // 空结果也要清掉分页条，否则会留着上一次的「第 1 / 5 页」
       UI.paginate({ items: [], container: 'recordPager' });
       return;
@@ -13910,7 +15960,7 @@
     const pg = UI.paginate({
       items: records,
       page: listPage,
-      size: 20,
+      size: PAGE_SIZE,
       container: 'recordPager',
       onPage: (n) => { listPage = n; renderList(); },
     });
@@ -13918,16 +15968,23 @@
     // ⚠️ 词表按「整段文本节点精确匹配」翻译，动态拼接的句子匹配不到：
     //   - 能整段匹配的（🌐 公开 / 🔒 私有 / 空结果提示）交给 i18n 的 DOM 扫描自动翻译；
     //   - 拼接出来的（开局 / N 手 / N 局 / 进入复盘 →）在下方显式走 I18N.t()。
+    const kw = lastQuery.query || '';
     el.innerHTML = pg.slice.map((r) => {
       const names = r.names || ['先手', '後手'];
       const myResult = resultText(r, names);
-      const opening = r.opening ? `<span style="color:var(--gold-light);font-size:11px;">${global.I18N.t('开局 ')}${esc(r.opening)}</span>` : '';
+      const opening = r.opening ? `<span style="color:var(--gold-light);font-size:11px;">${global.I18N.t('开局 ')}${highlightEscaped(r.opening, kw)}</span>` : '';
       // 标出棋谱公开状态（私有/公开长得一样，打完一局看不出该谱有没有公开出去）
       const vis = r.visibility === 'public' ? '<span style="color:var(--gold-light);font-size:11px;">🌐 公开</span>'
         : (r.visibility ? '<span style="color:var(--text-dim);font-size:11px;">🔒 私有</span>' : '');
+      // 管理员维护过展示信息（标题 / 赛事）的棋谱：列表里一并展示，检索时更容易认出来
+      const meta = r.meta || {};
+      const metaLine = (meta.title || meta.event)
+        ? `<div style="font-size:12px;color:var(--text-dim);margin-top:2px;">${highlightEscaped([meta.title, meta.event].filter(Boolean).join(' · '), kw)}</div>`
+        : '';
       return `
-        <div class="record-item" data-href="review.html?id=${encodeURIComponent(r.id)}">
-          <div style="font-size:13px;">${esc(names[0])} vs ${esc(names[1])} ${vis}</div>
+        <div class="record-item" role="link" tabindex="0" data-href="review.html?id=${encodeURIComponent(r.id)}">
+          <div style="font-size:13px;">${highlightEscaped(names[0], kw)} vs ${highlightEscaped(names[1], kw)} ${vis}</div>
+          ${metaLine}
           <div class="r-result ${myResult.cls}">${esc(myResult.text)}</div>
           <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">${global.I18N.t('{n} 手', { n: r.moveCount || 0 })} · ${global.I18N.fmt(r.createdAt)} · ${opening} · ${global.I18N.t('进入复盘 →')}</div>
         </div>
@@ -13943,20 +16000,35 @@
     if (mounted) return;
     if (!$('recordList')) return; // 容器不在（非棋谱页 / 未渲染）
     mounted = true;
+    searching = false;
+    lastQuery = {};
 
     // api.on 返回退订函数 → 记进 teardown（profile.unmount 经 destroy 一并清理）
     teardown.push(global.API.on('record_search_result', onResult));
     on($('btnSearch'), 'click', loadRecords);
     on($('btnResetSearch'), 'click', () => {
+      if (searching) return;
       $('searchQuery').value = '';
       $('searchOpening').value = '';
       $('searchMoves').value = '';
       $('searchResult').value = '';
       loadRecords();
     });
-    // 回车触发检索
+    // 回车触发检索（中文输入法组词中的回车是“上屏”，不能当检索）
     ['searchQuery', 'searchOpening', 'searchMoves'].forEach((id) => {
-      on($(id), 'keydown', (e) => { if (e.key === 'Enter') loadRecords(); });
+      on($(id), 'keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') loadRecords();
+      });
+    });
+    // 记录条目可 Tab 聚焦：回车 / 空格进入复盘（复用 data-href 的点击委托，导航仍只走一条路）
+    on($('recordList'), 'keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const item = e.target && e.target.closest && e.target.closest('.record-item');
+      if (!item) return;
+      e.preventDefault();
+      item.click();
     });
 
     loadRecords();
@@ -13964,15 +16036,23 @@
 
   /** 拆除：由 profile.unmount 调用（退订 WS、解绑监听、复位状态） */
   function destroy() {
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+    searching = false;
     teardown.forEach((fn) => { try { fn(); } catch (_) {} });
     teardown = [];
     mounted = false;
     records = [];
     listPage = 1;
+    lastQuery = {};
   }
 
   global.ProfileParts = global.ProfileParts || {};
-  global.ProfileParts.RecordsConsole = { mount, destroy };
+  global.ProfileParts.RecordsConsole = {
+    mount,
+    destroy,
+    // 纯函数挂给行为测试（不参与渲染）：筛选解析 / 关键词高亮
+    _pure: { parseMovesRange, normalizeOpening, highlightEscaped },
+  };
 })(window);
 
 /* ==== js/tabs.js ==== */
@@ -14087,6 +16167,37 @@
   'use strict';
 
   const UI = global.UI;
+
+  // ==================================================================
+  // 纯函数：复盘深链 / 跳转手数 / 局面分享的边界逻辑
+  // （不依赖 DOM，挂在 View._pure 上供 node:test 直接验证）
+  // ==================================================================
+
+  /** 深链 `?ply=N` → 合法手数（0..maxPly）；非法/负数回退 0，超界夹到最后一手 */
+  function clampPly(raw, maxPly) {
+    const max = Math.max(0, Number(maxPly) || 0);
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.min(n, max);
+  }
+
+  /** 解析手数跳转输入：只接受 0..maxPly 的整数；空 / 非数字 / 越界分别返回原因供 UI 提示 */
+  function parseJumpPly(raw, maxPly) {
+    const max = Math.max(0, Number(maxPly) || 0);
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return { ok: false, reason: 'empty' };
+    if (!/^-?\d+$/.test(s)) return { ok: false, reason: 'format' };
+    const n = parseInt(s, 10);
+    if (!Number.isFinite(n) || n < 0 || n > max) return { ok: false, reason: 'range' };
+    return { ok: true, ply: n };
+  }
+
+  /** 拼本手复盘深链（固定走 /review；不带 adminToken 等敏感参数） */
+  function buildShareLink(origin, recordId, ply) {
+    const base = String(origin || '').replace(/\/+$/, '')
+      + '/review?id=' + encodeURIComponent(String(recordId || ''));
+    return ply > 0 ? `${base}&ply=${encodeURIComponent(String(ply))}` : base;
+  }
 
   const View = {
     title: '复盘 · TDShogi',
@@ -14268,7 +16379,14 @@
               <button class="btn btn-ghost btn-sm" id="btnUndoFree" style="display:none;">↩️ 撤销摆放</button>
             </div>
             <div id="rvMoveList" class="rv-move-list"></div>
-            <div style="font-size:12px;color:var(--text-dim);margin-top:8px;text-align:right;" id="rvCursor">0 / 0</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <label for="rvJumpInput" style="font-size:12px;color:var(--text-dim);">跳转到</label>
+                <input class="input" id="rvJumpInput" type="number" inputmode="numeric" min="0" step="1" placeholder="手数" style="width:82px;padding:5px 8px;font-size:12px;">
+                <button class="btn btn-ghost btn-sm" id="btnJump" type="button">跳转</button>
+              </div>
+              <div style="font-size:12px;color:var(--text-dim);" id="rvCursor">0 / 0</div>
+            </div>
           </div>
 
           <!-- 当前手详情 -->
@@ -14278,6 +16396,7 @@
               <button class="btn btn-ghost btn-sm" id="btnBookmark">🔖 书签</button>
               <button class="btn btn-ghost btn-sm" id="btnComment">💬 评论</button>
               <button class="btn btn-ghost btn-sm" id="btnVariation">↪ 添加变着</button>
+              <button class="btn btn-ghost btn-sm" id="btnSharePosition" type="button">🔗 分享当前局面</button>
             </div>
             <div id="rvVariations" style="margin-top:12px;"></div>
             <div id="rvComments" style="margin-top:14px;display:none;">
@@ -14323,6 +16442,30 @@
         <input class="input" id="studySaveNote" maxlength="200" style="width:100%;" placeholder="这一手为什么值得研究">
         <div style="font-size:12px;color:var(--text-dim);margin-top:10px;">收藏当前第 <span id="studySavePly">0</span> 手</div>
         <button class="btn btn-primary" id="studySaveConfirm" type="button" style="width:100%;margin-top:14px;">收藏</button>
+      </div>
+    </div>
+
+    <!-- 分享当前局面：复制 SFEN（可粘贴到引擎/打谱工具）或带 ?ply=N 的复盘深链 -->
+    <div class="modal-overlay" id="shareModal" role="dialog" aria-modal="true" aria-label="分享当前局面" style="display:none;">
+      <div class="card" style="width:460px;max-width:94vw;padding:22px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+          <div style="font-size:17px;font-weight:800;">🔗 分享当前局面</div>
+          <button class="btn btn-ghost btn-sm" id="shareClose" type="button">关闭</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--text-dim);margin-bottom:6px;">
+          <span id="shareSfenLabel">当前局面 SFEN（可粘贴到将棋引擎或打谱工具）</span>
+          <span id="sharePly"></span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <input class="input" id="shareSfen" readonly aria-labelledby="shareSfenLabel" style="flex:1;min-width:0;font-family:monospace;font-size:12px;">
+          <button class="btn btn-primary btn-sm" id="btnCopySfen" type="button">复制 SFEN</button>
+        </div>
+        <div style="font-size:12px;color:var(--text-dim);margin:12px 0 6px;" id="shareLinkLabel">复盘链接（打开后直接定位到这一手）</div>
+        <div style="display:flex;gap:6px;">
+          <input class="input" id="shareLink" readonly aria-labelledby="shareLinkLabel" style="flex:1;min-width:0;font-size:12px;">
+          <button class="btn btn-primary btn-sm" id="btnCopyLink" type="button">复制链接</button>
+        </div>
+        <div style="font-size:11px;color:var(--text-dim);margin-top:10px;line-height:1.6;">SFEN 可粘贴到将棋引擎或打谱工具；私有棋谱的复盘链接仅谱主可打开。</div>
       </div>
     </div>
   </main>`;
@@ -14584,7 +16727,9 @@
         }
         if (!alive) return;
         positions = pb.positions || [];
-        cursor = 0;
+        // 深链分享：?ply=N 打开后直接定位到指定手（非法/越界回退到合法范围）
+        const plyRaw = (params && params.ply != null) ? params.ply : qs.get('ply');
+        cursor = clampPly(plyRaw, Math.max(0, positions.length - 1));
         render();
         initPermissionUI();
         setupAnalysis();
@@ -14764,6 +16909,18 @@
         render();
       }
 
+      /** 当前手数回写地址栏 ?ply=N（不新增历史、保留其它参数；刷新/复制地址栏可回到同一手） */
+      function syncUrlPly() {
+        try {
+          const u = new URL(global.location.href);
+          if (cursor > 0) u.searchParams.set('ply', String(cursor));
+          else u.searchParams.delete('ply');
+          const next = u.pathname + u.search + u.hash;
+          const cur = global.location.pathname + global.location.search + global.location.hash;
+          if (next !== cur) global.history.replaceState(global.history.state, '', next);
+        } catch (_) { /* 地址栏同步失败不影响复盘 */ }
+      }
+
       function render() {
         if (!alive) return; // 切页竞态防护：unmount 后不再写 DOM
         // ⚠️ 2026-10-02 体验修复：翻页/任意重绘都会把棋盘复位到当前手，此前的「变着预览」随之中止——
@@ -14780,6 +16937,14 @@
         $('rvDate').textContent = [extra, global.I18N.fmt(review.createdAt)].filter(Boolean).join(' · ');
         document.title = title ? `${title} · 复盘 · TDShogi` : '复盘 · TDShogi';
         $('rvCursor').textContent = `${cursor} / ${review.moves.length}`;
+        // 手数跳转框始终显示当前手（0 手留空以显示 placeholder 提示）；同时同步地址栏 ?ply=
+        const jumpInput = $('rvJumpInput');
+        if (jumpInput) {
+          jumpInput.max = String(review.moves.length);
+          // 输入过程中（正在键入目标手数）不要被其它重绘（如分析完成）覆盖
+          if (document.activeElement !== jumpInput) jumpInput.value = cursor > 0 ? String(cursor) : '';
+        }
+        syncUrlPly();
 
         // 玩家栏：按当前视角排布（上方=对面、下方=自己）——PLAN §S6 复盘支持翻转
         // §F3 悬停信息卡：**必须设置 data-player-id**（reviewData 已返回 playerIds）。
@@ -15079,11 +17244,37 @@
       on($('btnLast'), 'click', () => { if (!review) return; navigate(review.moves.length); });
       onDoc('keydown', (e) => {
         if (!review) return;
+        // 分享弹层打开时，方向键 / Home / End 不翻页（避免键盘操作穿透到背后的复盘器）
+        const shareOpen = $('shareModal');
+        if (shareOpen && shareOpen.style.display !== 'none') return;
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
         if (e.key === 'ArrowLeft') { if (cursor > 0) navigate(cursor - 1); }
         else if (e.key === 'ArrowRight') { if (cursor < review.moves.length) navigate(cursor + 1); }
         else if (e.key === 'Home') navigate(0);
         else if (e.key === 'End') navigate(review.moves.length);
+      });
+
+      // ---- 跳转指定手数：输入 0..N 后回车 / 点「跳转」（0 = 初始局面） ----
+      function jumpToMove() {
+        if (!review) return;
+        const inputEl = $('rvJumpInput');
+        if (!inputEl) return;
+        const max = review.moves.length;
+        const parsed = parseJumpPly(inputEl.value, max);
+        if (!parsed.ok) {
+          if (parsed.reason === 'empty') toast('请输入要跳转的手数（0 为初始局面）');
+          else if (parsed.reason === 'format') toast(tr('手数需为 0–{n} 的整数', { n: max }));
+          else toast(tr('手数超出范围：0–{n}', { n: max }));
+          inputEl.focus();
+          return;
+        }
+        inputEl.blur(); // 收起手机数字键盘；之后 ←/→ 可继续逐手翻页
+        navigate(parsed.ply);
+      }
+      on($('btnJump'), 'click', jumpToMove);
+      on($('rvJumpInput'), 'keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') { e.preventDefault(); jumpToMove(); }
       });
 
       on($('rvDisplayMode'), 'change', (e) => {
@@ -15571,6 +17762,73 @@
       on($('btnExportKif'), 'click', () => doExport('kif'));
       on($('btnExportCsa'), 'click', () => doExport('csa'));
 
+      // ---- 分享当前局面：复制 SFEN（局面）或带 ?ply=N 的复盘深链 ----
+      const shareModal = $('shareModal');
+
+      /** 当前手 SFEN：优先用回放接口随局面下发的 sfen；仅初始局面可退回 startSfen */
+      function currentSfen() {
+        const pos = positions[cursor];
+        if (pos && typeof pos.sfen === 'string' && pos.sfen) return pos.sfen;
+        if (cursor === 0 && review && review.startSfen) return review.startSfen;
+        return '';
+      }
+
+      function closeShareModal() {
+        if (!shareModal || shareModal.style.display === 'none') return;
+        shareModal.style.display = 'none';
+        const trigger = $('btnSharePosition');
+        if (trigger && trigger.focus) trigger.focus(); // 关闭后焦点回到触发按钮
+      }
+
+      function openShareModal() {
+        if (!review || !shareModal) return;
+        if (freeMode) return toast('请先退出自由摆放，再分享棋谱局面');
+        $('sharePly').textContent = tr('第 {n} 手', { n: cursor });
+        $('shareSfen').value = currentSfen();
+        $('shareLink').value = buildShareLink(global.location.origin, recordId, cursor);
+        shareModal.style.display = 'flex';
+        const sfenEl = $('shareSfen');
+        if (sfenEl) { sfenEl.focus(); try { sfenEl.select(); } catch (_) {} }
+      }
+
+      /** 复制文本：优先 Clipboard API，失败时回退到选中只读输入框 + execCommand('copy') */
+      async function copyToClipboard(text, inputEl, okMsg) {
+        if (!text) return toast('暂无可复制的局面 SFEN');
+        let ok = false;
+        try {
+          if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
+            await global.navigator.clipboard.writeText(text);
+            ok = true;
+          }
+        } catch (_) { ok = false; }
+        if (!ok && inputEl) {
+          try {
+            inputEl.focus();
+            if (inputEl.select) inputEl.select();
+            if (inputEl.setSelectionRange) inputEl.setSelectionRange(0, text.length);
+            ok = !!(document.execCommand && document.execCommand('copy'));
+          } catch (_) { ok = false; }
+        }
+        if (ok) return toast(okMsg);
+        if (inputEl && inputEl.select) { try { inputEl.select(); } catch (_) {} }
+        toast('复制失败，请手动选择文本复制');
+      }
+
+      on($('btnSharePosition'), 'click', openShareModal);
+      on($('shareClose'), 'click', closeShareModal);
+      on($('shareModal'), 'click', (e) => { if (e.target === shareModal) closeShareModal(); });
+      onDoc('keydown', (e) => {
+        if (e.key === 'Escape' && shareModal && shareModal.style.display !== 'none') closeShareModal();
+      });
+      on($('btnCopySfen'), 'click', () => {
+        const el = $('shareSfen');
+        copyToClipboard((el && el.value) || '', el, '已复制');
+      });
+      on($('btnCopyLink'), 'click', () => {
+        const el = $('shareLink');
+        copyToClipboard((el && el.value) || '', el, '已复制');
+      });
+
       // §S6：复盘视角翻转（先手 ⇄ 后手）——与对局页观战视角同一套 FreeBoard.setViewpoint
       on($('btnFlipView'), 'click', () => {
         viewpoint = viewpoint === 'b' ? 'w' : 'b';
@@ -15628,6 +17886,9 @@
       H.rvDeleteComment(Number(el.getAttribute('data-no')), el.getAttribute('data-id'));
     }
   });
+
+  // 纯函数挂到 View 上供 node:test 直接验证边界（不参与渲染）
+  View._pure = { clampPly, parseJumpPly, buildShareLink };
 
   global.Views.review = View;
 })(window);
@@ -16764,6 +19025,10 @@ function scrollBoardIntoViewOnce() {
 
 function render(state) {
   const viewpoint = currentViewpoint();
+  // 联机状态（context 缺省 = 在线：兼容旧的/最小装配，如测试 mock ctx）
+  const online = ctx.online !== false;
+  const busy = !!ctx.movePending || !!ctx.actionPending;
+  const promoOpen = !!ctx.promotePending;
   renderPlayerBars(state);
 
   // 房间信息 + 时间控制
@@ -16783,6 +19048,7 @@ function render(state) {
   //（服务端会拒绝，但按钮本身是错误暗示）。
   const canResign = !spectator && ctx.isPlayer && state.status === 'PLAYING';
   $('btnResign').style.display = canResign ? 'inline' : 'none';
+  $('btnResign').disabled = !online || busy;
   // 退出按钮随身份/赛制变化：观战者是“退出观战”，赛事局离开不判负，普通局判负。
   const leaveBtn = $('btnLeave');
   if (leaveBtn) {
@@ -16802,8 +19068,9 @@ function render(state) {
     // ⚠️ 2026-10-02 体验修复：canDeclare 按「当前手番方」算，必须再校验「是不是我」——
     // 否则对手回合/对手满足条件时，我方屏幕也会亮出按钮，一点即报错（看得见用不了的假按钮）。
     const canDecl = !spectator && ctx.isPlayer && state.status === 'PLAYING'
-      && ctx.mySeat === state.turn && !!(d && d.ok);
+      && ctx.mySeat === state.turn && online && !busy && !!(d && d.ok);
     declareBtn.style.display = canDecl ? 'inline' : 'none';
+    declareBtn.disabled = !online || busy;
     if (canDecl) {
       declareBtn.title = `入玉宣言（当前 ${d.points} 点 · 敌阵内 ${d.count} 枚）→ 宣言方获胜`;
     }
@@ -16839,6 +19106,7 @@ function render(state) {
       $('btnRematch').style.display = (ctx.isPlayer && !isTournament) ? 'inline' : 'none';
       $('bannerRematch').style.display = (ctx.isPlayer && !isTournament) ? 'inline' : 'none';
     }
+    refreshActionGuards();
     return;
   }
 
@@ -16850,7 +19118,10 @@ function render(state) {
   ctx.fb.setCheck(state.check ? [findKingSq(state, state.turn)] : []);
   ctx.fb.setLegalTargets(state.legalTargetsBySq || {});
   ctx.fb.setTurn(state.turn); // 手番方持驹才可点选（打子符号与颜色无关，防误选对手驹台）
-  const canMove = ctx.isPlayer && state.status === 'PLAYING' && ctx.mySeat === state.turn;
+  // 断线 / 在途走子 / 在途动作 / 升变弹层期间一律不可操作：
+  // 服务端 state 是权威，在途期间再点只会发出被拒的第二手或旧局面走法。
+  const canMove = ctx.isPlayer && state.status === 'PLAYING' && ctx.mySeat === state.turn
+    && online && !busy && !promoOpen;
   ctx.fb.setInteractive(canMove);
   ctx.fb.render();
   renderMoveList(state);
@@ -16869,6 +19140,7 @@ function render(state) {
     $('banner').classList.remove('show');
     $('btnRematch').style.display = 'none';
   }
+  refreshActionGuards();
 }
 
 function findKingSq(st, color) {
@@ -16946,7 +19218,7 @@ if ($('btnReport')) {
     if (!t) return toast('找不到可举报的对手');
     const category = $('reportCategory').value;
     if (!category) return toast('举报类别尚未加载，请稍后再试');
-    api.send({
+    const payload = {
       type: 'report',
       data: {
         targetId: t.id,
@@ -16955,7 +19227,12 @@ if ($('btnReport')) {
         detail: $('reportDetail').value,
         context: { roomId: (ctx.state && ctx.state.roomId) || null },
       },
-    });
+    };
+    // 举报是用户动作：离线时不塞进队列（否则可能很久以后才补发），明确告知未发送
+    const sent = typeof api.trySend === 'function'
+      ? api.trySend(payload)
+      : (api.send(payload), true);
+    if (!sent) return toast('当前未连接服务器，操作未发送，请稍后重试');
   });
   teardown.push(api.on('reported', () => {
     toast('举报已提交，管理员会尽快处理');
@@ -16972,21 +19249,56 @@ let rematchTimer = null;
 function resetRematch() {
   rematchRequested = false;
   if (rematchTimer) { clearTimeout(rematchTimer); rematchTimer = null; }
+  refreshActionGuards();
+}
+
+/** 当前是否允许发起动作（ctx.online 缺省视为在线，兼容最小装配/旧测试） */
+function isOnline() {
+  if (ctx.online === false) return false;
+  if (api && typeof api.isConnected === 'function') return api.isConnected();
+  return true;
+}
+
+/**
+ * 统一刷新「动作按钮是否可点」：
+ * - 断线 → 认输/宣言/再来一局/举报提交全部禁用（连接恢复的 state 会重绘并解禁）；
+ * - 在途走子或动作 → 禁用以防重复提交；
+ * - 再来一局已请求 → 两个入口一起禁用（与 requestRematch 的锁一致）。
+ * 由 render() 与 play.js 的连接/在途状态变化调用。
+ */
+function refreshActionGuards() {
+  if (!ctx || !ctx.state) return;
+  const online = isOnline();
+  const busy = !!ctx.movePending || !!ctx.actionPending;
+  const resign = $('btnResign');
+  if (resign) resign.disabled = !online || busy;
+  const declare = $('btnDeclare');
+  if (declare) declare.disabled = !online || busy;
   ['btnRematch', 'bannerRematch'].forEach((id) => {
     const b = $(id);
-    if (b) b.disabled = false;
+    if (b) b.disabled = !online || rematchRequested;
   });
+  const rep = $('btnReportSubmit');
+  if (rep) rep.disabled = !online;
 }
 function requestRematch() {
   if (rematchRequested) return;
+  if (!isOnline()) {
+    toast('当前未连接服务器，操作未发送，请稍后重试');
+    return;
+  }
+  // 不放进 api.send 离线队列：重连后补发“再来一局”可能与新对局/旧终局错位
+  const sent = typeof api.trySend === 'function'
+    ? api.trySend({ type: 'rematch' })
+    : (api.send({ type: 'rematch' }), true);
+  if (!sent) {
+    toast('网络刚刚中断，操作未发送，请稍后重试');
+    return;
+  }
   rematchRequested = true;
-  api.send({ type: 'rematch' });
   toast('已请求再来一局，等待对方同意…');
   // 两个入口共用同一状态（终局横幅 + 侧栏），避免一个禁用另一个还能点
-  ['btnRematch', 'bannerRematch'].forEach((id) => {
-    const b = $(id);
-    if (b) b.disabled = true;
-  });
+  refreshActionGuards();
   rematchTimer = setTimeout(() => {
     resetRematch();
     toast('对手暂未响应，可稍后重试');
@@ -17000,6 +19312,8 @@ bind($('bannerRematch'), 'click', () => {
 teardown.push(api.on('game_start', () => resetRematch())); // 对局重开 → 复位
 // 请求失败（不在对局中 / 赛事局 / 对局未结束）时服务端回 error，按钮必须恢复可点
 teardown.push(api.on('error', () => { if (rematchRequested) resetRematch(); }));
+// 断线时“等待对方同意”的状态无法确认：复位本地锁，重连后允许重试（服务端对重复请求幂等）
+teardown.push(api.on('close', () => { if (rematchRequested) resetRematch(); }));
 bind($('btnLeave'), 'click', () => leaveGame());
 // §R1：观战视角切换（先手 ⇄ 后手）。仅观战者可用——对局者固定自己视角。
 bind($('btnViewpoint'), 'click', () => {
@@ -17048,6 +19362,8 @@ function showResult(st) {
       renderPlayerBars,
       renderReportCategories,
       reportTarget,
+      refreshActionGuards,
+      resetRematch,
       scrollBoardIntoViewOnce,
       showResult,
       /** SPA：play.unmount 调用——退订 hello/reported/game_start、解绑全部按钮监听、清未触发滚动 */
@@ -17098,6 +19414,19 @@ function showResult(st) {
     '10+30': { name: '10分钟 + 30秒' },
     '10:00': { name: '10分钟包干' },
     '10sec': { name: '10秒快棋' },
+  };
+
+  // 联机可靠性参数（2026-12-20）：
+  //  - 真实对局的服务端每秒广播 clock，因此“对局中长时间无任何消息”可以判定为半开连接；
+  //  - 走子/认输等动作在途期间锁定操作，收到 state / 报错 / 超时对账后再解锁；
+  //  - 进入或重连后若等不到 state，主动重发 request_state，而不是让页面停在旧局面。
+  const RELIABILITY = {
+    SYNC_TIMEOUT_MS: 6000,      // 请求/重连后等待首个 state 的时限
+    SYNC_MAX_RETRIES: 3,        // 自动重发进入/状态请求的次数
+    MOVE_SLOW_MS: 500,          // 走子发出后多久仍无回执才提示“确认中…”（避免快网闪烁）
+    MOVE_ACK_TIMEOUT_MS: 8000,  // 走子/动作超过此时限仍无回执 → 主动 request_state 对账
+    SILENCE_MS: 8000,           // 对局进行中超过此时长无任何服务端消息 → 判定假死并强制重连
+    WATCHDOG_MS: 2000,          // 假死检测轮询间隔
   };
 
   const View = {
@@ -17285,6 +19614,8 @@ function showResult(st) {
       const $ = (id) => UI.$(id);
       const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
+      // 动态拼接文案（带数字/变量）无法靠 i18n 的 DOM 整段匹配翻译，必须在调用点走 t()
+      const tr = (s, vars) => ((global.I18N && global.I18N.t) ? global.I18N.t(s, vars) : s);
 
       // 元素事件统一登记（unmount 一并解绑，双保险）
       const on = (el, ev, fn) => {
@@ -17349,6 +19680,27 @@ function showResult(st) {
       let lastMoveCount = 0;          // 上次已知手数（用于音效触发）
       let lastPieceCount = null;      // 上次棋盘棋子总数（吃子判定）；null = 尚未收到首帧
 
+      // ---- 联机可靠性状态（断线/重连/在途操作）----
+      // connState: init（首次进入，等待连接）→ online ⇄ offline → syncing → online
+      //            syncFailed（自动重试耗尽，等用户点“重试”或下一次 open）
+      let connState = 'init';
+      let connAttempt = 0;            // 当前重连第几次尝试（来自 api 的 reconnecting）
+      let offlineSince = 0;           // 本次断线开始时间（用于展示已断开秒数）
+      let connEl = null;              // #playConnState（JS 注入到 #roomTop 的 .room-meta）
+      let connText = '';              // 当前连接提示文案（调试句柄/测试可读）
+      let offlineTimer = null;
+      let syncTimer = null;           // 同步等待计时器
+      let syncAttempt = 0;            // 本轮同步已自动重试次数
+      let movePending = null;         // 在途走子：{ usi, baseMoves, errorSeen, resyncRequested, sentAt }
+      let moveSlow = false;           // 在途走子是否已慢到需要提示
+      let moveSlowTimer = null;
+      let moveAckTimer = null;
+      let actionPending = null;       // 在途动作：{ type: 'resign'|'declare_nyugyoku', timer }
+      let watchdogTimer = null;
+      let lastStateAt = 0;
+      let replacedByOther = false;    // 已被同身份其他窗口顶替 → 停止一切自动操作
+      let disposed = false;           // unmount 后的异步回调保护
+
       // confirmLeave / unmount 在闭包外也要读到这几个关键状态 → 镜像到实例属性
       self._state = null;
       self._isPlayer = false;
@@ -17409,6 +19761,11 @@ function showResult(st) {
           get mySeat() { return mySeat; },
           get isPlayer() { return isPlayer; },
           get fb() { return fb; },
+          // 联机状态只读视图：棋盘可交互 / 按钮可点的统一口径（视图层默认缺省为“在线”）
+          get online() { return connState === 'online' && api.isConnected() && !replacedByOther; },
+          get movePending() { return !!movePending; },
+          get actionPending() { return actionPending ? actionPending.type : null; },
+          get promotePending() { return !!pendingPromote; },
           get spectatorViewpoint() { return spectatorViewpoint; },
           // ⚠️ 写回也必须走 ctx：视图层里的 `ctx.spectatorViewpoint = ...`（切观战视角）
           // 若没有 setter，在 'use strict' 下会直接抛 TypeError —— 那是一个"点了没反应"的静默故障。
@@ -17424,6 +19781,18 @@ function showResult(st) {
         chat: global.PlayChat,
         demo: global.PlayDemo,
         views,
+        reliability: RELIABILITY,
+        // 只读调试句柄（联机状态 / 在途操作），便于排查与自动化测试断言
+        conn: {
+          get state() { return connState; },
+          get text() { return connText; },
+          get el() { return connEl; },
+          get attempt() { return connAttempt; },
+          get pendingMove() { return movePending ? movePending.usi : null; },
+          get actionPending() { return actionPending ? actionPending.type : null; },
+          get pendingPromote() { return pendingPromote ? pendingPromote.promoteUsi : null; },
+          get syncAttempt() { return syncAttempt; },
+        },
       };
 
       // 棋钟已抽到 play-clock.js（PLAN §M5）：此处只做一次依赖注入。
@@ -17448,9 +19817,348 @@ function showResult(st) {
       });
 
       // ==================================================================
+      // 联机可靠性：连接状态提示 / 重连后同步 / 在途操作锁 / 假死看门狗
+      //
+      // 背景（真实对局里踩过/可复现的痛点）：
+      //  1. 断线时棋盘仍可点：走子被 api.send 悄悄塞进离线队列，重连后先于 request_state
+      //     补发 → 服务端按旧绑定报“你不在对局中”或直接按旧局面走子，用户以为已经走成；
+      //  2. 走子发出到 state 回来之间棋盘仍可交互 → 连点/连拖会发第二手，回来一条
+      //     “还没轮到你”的错误，且没有任何“上一手在途”的视觉反馈；
+      //  3. 重连/进房后若 request_state 没回执，页面会永远停在旧局面；断线时也没有
+      //     “正在重连/已断开多久”的持续提示（旧版只在对手断线时提示）；
+      //  4. 断开后 socket 可能半开（navigator.onLine 仍为 true、收不到任何消息），
+      //     只靠 onclose 可能要等很久。对局中服务端每秒广播 clock，可用“静默”判定假死。
+      // 处理原则：**服务端 state 是唯一权威**——在途操作不乐观改盘面，只锁定输入；
+      // 任何不明确的结果（报错/超时/断线）都通过 request_state 对账后再解锁。
+      // ==================================================================
+      function ensureConnUi() {
+        if (connEl) return connEl;
+        const roomTop = $('roomTop');
+        const meta = roomTop && roomTop.querySelector ? roomTop.querySelector('.room-meta') : null;
+        const parent = meta || roomTop;
+        if (!parent || !document.createElement || !parent.appendChild) return null;
+        const el = document.createElement('span');
+        el.id = 'playConnState';
+        el.setAttribute('role', 'status');
+        el.setAttribute('aria-live', 'polite');
+        el.style.cssText = 'font-size:12px;line-height:1.5;padding:2px 8px;border-radius:6px;'
+          + 'background:var(--bg-3);color:var(--gold-light);display:none;';
+        try { parent.appendChild(el); } catch (_) { return null; }
+        connEl = el;
+        return el;
+      }
+
+      function connLabel() {
+        switch (connState) {
+          case 'connecting': return '正在连接服务器…';
+          case 'offline': {
+            const sec = offlineSince ? Math.max(1, Math.round((Date.now() - offlineSince) / 1000)) : 0;
+            if (sec > 0 && connAttempt > 0) {
+              return tr('⚠️ 连接已断开，正在重连…（已断开 {sec} 秒 · 第 {attempt} 次尝试）', { sec, attempt: connAttempt });
+            }
+            if (connAttempt > 0) {
+              return tr('⚠️ 连接已断开，正在重连…（第 {attempt} 次尝试）', { attempt: connAttempt });
+            }
+            return '⚠️ 连接已断开，正在重连…';
+          }
+          case 'syncing':
+            return syncAttempt > 0
+              ? tr('正在重新获取对局状态（第 {n} 次重试）…', { n: syncAttempt })
+              : '已连接，正在同步对局…';
+          case 'syncFailed': return '⚠️ 对局状态同步失败';
+          case 'replaced': return '此身份已在其他窗口登录，本页已断开';
+          case 'ending': return '即将返回大厅…';
+          default: return '';
+        }
+      }
+
+      function renderConnUi() {
+        let text = connLabel();
+        let color = 'var(--gold-light)';
+        if (!text && connState === 'online' && movePending && moveSlow) {
+          text = tr('走子已发送（{usi}），等待服务器确认…', { usi: movePending.usi });
+          color = 'var(--text-dim)';
+        }
+        if (connState === 'offline' || connState === 'syncFailed' || connState === 'replaced') {
+          color = 'var(--red-light)';
+        }
+        connText = text;
+        const el = ensureConnUi();
+        if (!el) return;
+        el.style.display = text ? 'inline-flex' : 'none';
+        el.style.alignItems = 'center';
+        el.style.gap = '6px';
+        el.style.color = color;
+        // 用 textContent 清空旧子节点（含上一轮的“重试”按钮），再按需追加
+        el.textContent = text;
+        if (connState === 'syncFailed') {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.id = 'btnPlayResync';
+          btn.className = 'btn btn-ghost btn-sm';
+          btn.textContent = '重试';
+          btn.addEventListener('click', () => { retrySync(); });
+          el.appendChild(btn);
+        }
+      }
+
+      function startOfflineTicker() {
+        if (offlineTimer !== null) return;
+        offlineTimer = setInterval(() => {
+          if (connState === 'offline') renderConnUi();
+        }, 1000);
+      }
+
+      function stopOfflineTicker() {
+        if (offlineTimer !== null) {
+          clearInterval(offlineTimer);
+          offlineTimer = null;
+        }
+      }
+
+      function refreshGuards() {
+        if (views && typeof views.refreshActionGuards === 'function') {
+          try { views.refreshActionGuards(); } catch (_) { /* 守卫失败不应影响连接状态展示 */ }
+        }
+      }
+
+      /** 棋盘可交互的统一口径：在线 + 轮到自己 + 没有在途走子/动作/升变选择 */
+      function syncBoardInteractive() {
+        if (!fb) return;
+        const canMove = !!(state && isPlayer && state.status === 'PLAYING'
+          && mySeat === state.turn
+          && connState === 'online' && api.isConnected() && !replacedByOther
+          && !movePending && !actionPending && !pendingPromote);
+        fb.setInteractive(canMove);
+      }
+
+      function setConnState(next) {
+        if (disposed) return;
+        if (connState === next) {
+          renderConnUi();
+          return;
+        }
+        connState = next;
+        if (next === 'offline') {
+          if (!offlineSince) offlineSince = Date.now();
+          startOfflineTicker();
+        } else {
+          stopOfflineTicker();
+          if (next !== 'syncing') offlineSince = 0;
+          connAttempt = 0;
+        }
+        renderConnUi();
+        syncBoardInteractive();
+        refreshGuards();
+      }
+
+      function clearSyncTimer() {
+        if (syncTimer !== null) {
+          clearTimeout(syncTimer);
+          syncTimer = null;
+        }
+      }
+
+      function armSyncTimer() {
+        clearSyncTimer();
+        syncTimer = setTimeout(onSyncTimeout, RELIABILITY.SYNC_TIMEOUT_MS);
+      }
+
+      /**
+       * 同步失败的“重试”：自动重试 3 次仍无任何回执，多半是连接半开（isConnected 仍为 true
+       * 但收不到数据）→ 直接换一条新连接，由 open 事件统一重新 sync；若本就不在线则等重连。
+       */
+      function retrySync() {
+        if (typeof api.reconnectNow === 'function') {
+          // 无论当前 socket 是否还自称在线，都换一条新连接重新同步（半开连接自愈）
+          api.reconnectNow('sync_retry');
+        } else {
+          enterRoom();
+        }
+      }
+
+      /** 向服务端重发“取当前状态”（仅玩家路径；观战者的重连走 enterRoom → spectate） */
+      function sendResyncRequest() {
+        if (!api.isConnected()) return false;
+        const rid = (state && state.roomId) || roomParam || '';
+        return api.trySend({ type: 'request_state', data: rid ? { roomId: rid } : {} });
+      }
+
+      /** 状态/进入请求发送失败：若 API 还自称在线（半开连接）就主动换连接，否则切到离线提示 */
+      function recoverFromSendFailure() {
+        if (api.isConnected()) api.reconnectNow('send_failed');
+        else setConnState('offline');
+      }
+
+      function onSyncTimeout() {
+        syncTimer = null;
+        if (disposed || replacedByOther) return;
+        if (!api.isConnected()) { setConnState('offline'); return; }
+        syncAttempt += 1;
+        if (syncAttempt > RELIABILITY.SYNC_MAX_RETRIES) {
+          // 自动重试耗尽：不静默卡死，展示“同步失败”并给“重试”按钮（既有 .btn 控件）
+          setConnState('syncFailed');
+          toast('对局状态同步失败，请检查网络后重试');
+          return;
+        }
+        const ok = sendEnterRequest();
+        if (!ok) { recoverFromSendFailure(); return; }
+        renderConnUi(); // 保持 syncing，更新“第 N 次重试”
+        armSyncTimer();
+      }
+
+      function clearActionPending() {
+        if (!actionPending) return;
+        if (actionPending.timer !== null) clearTimeout(actionPending.timer);
+        actionPending = null;
+      }
+
+      function clearMovePending() {
+        if (moveSlowTimer !== null) { clearTimeout(moveSlowTimer); moveSlowTimer = null; }
+        if (moveAckTimer !== null) { clearTimeout(moveAckTimer); moveAckTimer = null; }
+        movePending = null;
+        moveSlow = false;
+      }
+
+      function onMoveAckTimeout() {
+        moveAckTimer = null;
+        if (disposed || !movePending || movePending.resyncRequested) return;
+        if (!api.isConnected()) return; // 断线由 close 流程接管，重连后 state 会给出权威结果
+        movePending.resyncRequested = true;
+        moveSlow = false;
+        if (!sendResyncRequest()) { recoverFromSendFailure(); return; }
+        clearSyncTimer();
+        syncAttempt = 0;
+        setConnState('syncing');
+        armSyncTimer();
+        renderConnUi();
+        toast('走子确认超时，正在重新同步对局状态…');
+      }
+
+      function onActionTimeout() {
+        if (!actionPending) return;
+        actionPending.timer = null;
+        if (disposed || !api.isConnected()) return;
+        actionPending.resyncRequested = true;
+        if (!sendResyncRequest()) { recoverFromSendFailure(); return; }
+        clearSyncTimer();
+        syncAttempt = 0;
+        setConnState('syncing');
+        armSyncTimer();
+        toast('操作确认超时，正在重新同步对局状态…');
+      }
+
+      /**
+       * 在途走子：发送前先落锁，收到权威 state / 明确报错 / 超时对账后才解锁。
+       * ⚠️ 不要用 api.send（离线会排队）；未连接时直接拒绝并提示，绝不发旧手。
+       */
+      function submitMove(usi) {
+        if (disposed || replacedByOther) return false;
+        if (!state || !isPlayer || state.status !== 'PLAYING') return false;
+        if (state.turn !== mySeat) return false;
+        if (movePending || actionPending || pendingPromote) return false; // 在途/升变选择中不重复发
+        if (connState !== 'online' || !api.isConnected()) {
+          toast('当前未连接服务器，走子未发送，请稍后重试');
+          return false;
+        }
+        const sent = api.trySend({ type: 'move', data: { usi } });
+        if (!sent) {
+          toast('网络刚刚中断，走子未发送，请稍后重试');
+          return false;
+        }
+        selected = null;
+        targets = [];
+        clearHighlights();
+        movePending = {
+          usi,
+          baseMoves: (state.moves || []).length,
+          errorSeen: false,
+          resyncRequested: false,
+          sentAt: Date.now(),
+        };
+        moveSlow = false;
+        renderConnUi();
+        syncBoardInteractive(); // 立即锁棋盘，防止在 state 回来前发出第二手
+        refreshGuards();
+        moveSlowTimer = setTimeout(() => {
+          moveSlowTimer = null;
+          if (movePending && connState === 'online') {
+            moveSlow = true;
+            renderConnUi();
+          }
+        }, RELIABILITY.MOVE_SLOW_MS);
+        moveAckTimer = setTimeout(onMoveAckTimeout, RELIABILITY.MOVE_ACK_TIMEOUT_MS);
+        return true;
+      }
+
+      /**
+       * 在途动作（认输 / 入玉宣言）：与走子同一套锁与对账规则，防连点重复提交。
+       */
+      function submitAction(type) {
+        if (disposed || replacedByOther) return false;
+        if (actionPending || movePending) {
+          toast('上一项操作仍在确认中，请稍候…');
+          return false;
+        }
+        if (connState !== 'online' || !api.isConnected()) {
+          toast('当前未连接服务器，操作未发送，请稍后重试');
+          return false;
+        }
+        const sent = api.trySend({ type });
+        if (!sent) {
+          toast('网络刚刚中断，操作未发送，请稍后重试');
+          return false;
+        }
+        actionPending = { type, timer: null, errorSeen: false, resyncRequested: false };
+        actionPending.timer = setTimeout(onActionTimeout, RELIABILITY.MOVE_ACK_TIMEOUT_MS);
+        syncBoardInteractive(); // 动作在途也锁住棋盘，避免认输/宣言尚未确认时又落子
+        refreshGuards();
+        return true;
+      }
+
+      function checkSilentConnection() {
+        if (disposed || replacedByOther || connState !== 'online' || !api.isConnected()) return;
+        if (!state || state.status !== 'PLAYING') return;
+        const last = api.lastMessageAt || lastStateAt || 0;
+        if (!last) return;
+        if (Date.now() - last > RELIABILITY.SILENCE_MS) {
+          // 对局进行中服务端每秒广播 clock（玩家与观战者都收）；长时间无消息 = 半开连接
+          api.reconnectNow('silence');
+        }
+      }
+
+      function startWatchdog() {
+        if (watchdogTimer !== null) return;
+        watchdogTimer = setInterval(checkSilentConnection, RELIABILITY.WATCHDOG_MS);
+      }
+
+      function stopAllReliabilityTimers() {
+        clearSyncTimer();
+        stopOfflineTicker();
+        clearMovePending();
+        clearActionPending();
+        if (watchdogTimer !== null) {
+          clearInterval(watchdogTimer);
+          watchdogTimer = null;
+        }
+      }
+
+      // 页面可见性恢复时立即检查一次（后台标签页定时器会被浏览器节流）
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') checkSilentConnection();
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      teardown.push(() => document.removeEventListener('visibilitychange', onVisibilityChange));
+      teardown.push(() => {
+        disposed = true;
+        stopAllReliabilityTimers();
+      });
+
+      // ==================================================================
       // 走子交互
       // ==================================================================
       function onSelectPiece(pieceName, color) {
+        if (connState !== 'online' || movePending || pendingPromote) return;
         if (color !== mySeat) return;      // 只能操作自己持驹
         if (state.turn !== mySeat) return; // 未轮到自己
         const sym = global.DROP_SYMBOLS && Object.keys(global.DROP_SYMBOLS).find((k) => global.DROP_SYMBOLS[k] === pieceName);
@@ -17491,14 +20199,8 @@ function showResult(st) {
       // ⚠️ 审查 P3：原 `bindBoardClicks` / `handleTarget` 旧走子交互簇**经全仓 grep 确认无任何调用点**
       // （棋盘交互已统一由 FreeBoard 承担，见 play-demo.js / freeboard.js），属死代码，已删除。
       // 其中 `setSelection` / `reapplySelection` 仍被 `onSelectPiece`（持驹点选，被 play-views.js 引用）调用，保留。
-      // `sendMove` 仍被升变/打子按钮复用，保留于此。
-      function sendMove(usi) {
-        api.send({ type: 'move', data: { usi } });
-        selected = null;
-        targets = [];
-        // 立即移除本地高亮（否则走子后绿点/方块残留直到服务器推送）
-        clearHighlights();
-      }
+      // 走子发送统一走 submitMove()（联机可靠性块）：立即锁棋盘 + 在途跟踪 + 超时对账；
+      // 旧 `sendMove` 直接 api.send（离线会排队、可重复发送）已移除。
 
       /** 清除棋盘上的选中/目标/方块高亮类 */
       function clearHighlights() {
@@ -17516,6 +20218,7 @@ function showResult(st) {
         pendingPromote = null;
         if (selected) { selected = null; targets = []; clearHighlights(); }
         hidePromoteOverlay();
+        syncBoardInteractive(); // 取消升变后恢复可交互（若仍在线且轮到自己）
       }
       function showPromoteOverlay() {
         const el = $('promoteOverlay');
@@ -17531,21 +20234,25 @@ function showResult(st) {
       }
 
       // 升变按钮（对局走子 / 感想战演示共用弹层）
-      // 感想战分支必须走 demo_move 通道（带光标 index）；sendMove() 硬编码 type:'move' 不能复用
+      // 感想战分支必须走 demo_move 通道（带光标 index）；对局走子统一走 submitMove()。
       on($('btnPromote'), 'click', () => {
         // §M5：感想战的升变选择存放在 play-demo.js，用 takePendingPromo() 取出并清空
         const demoPromo = global.PlayDemo.takePendingPromo();
-        if (demoPromo) global.PlayDemo.sendMove(demoPromo.usiPromote);
-        else if (pendingPromote) sendMove(pendingPromote.promoteUsi);
-        hidePromoteOverlay();
+        const choice = pendingPromote;
         pendingPromote = null;
+        hidePromoteOverlay();
+        if (demoPromo) { global.PlayDemo.sendMove(demoPromo.usiPromote); return; }
+        if (choice) submitMove(choice.promoteUsi);
+        syncBoardInteractive();
       });
       on($('btnNoPromote'), 'click', () => {
         const demoPromo = global.PlayDemo.takePendingPromo();
-        if (demoPromo) global.PlayDemo.sendMove(demoPromo.usiMove);
-        else if (pendingPromote) sendMove(pendingPromote.nonPromoteUsi);
-        hidePromoteOverlay();
+        const choice = pendingPromote;
         pendingPromote = null;
+        hidePromoteOverlay();
+        if (demoPromo) { global.PlayDemo.sendMove(demoPromo.usiMove); return; }
+        if (choice) submitMove(choice.nonPromoteUsi);
+        syncBoardInteractive();
       });
       on($('btnPromoteCancel'), 'click', cancelPromote);
 
@@ -17562,11 +20269,11 @@ function showResult(st) {
       };
 
       on($('btnResign'), 'click', () => {
-        if (confirm('确定认输吗？')) api.send({ type: 'resign' });
+        if (confirm('确定认输吗？')) submitAction('resign');
       });
       // 入玉宣言（§P1 R-d）：条件一律由服务端判定，成功即宣言方胜；失败会收到具体原因
       on($('btnDeclare'), 'click', () => {
-        api.send({ type: 'declare_nyugyoku' });
+        submitAction('declare_nyugyoku');
       });
 
       // ==================================================================
@@ -17630,6 +20337,34 @@ function showResult(st) {
         // confirmLeave / unmount 在闭包外读取 → 同步镜像
         self._state = data;
         self._isPlayer = isPlayer;
+        // ---- 联机可靠性：收到权威 state → 结束同步等待、解除在途操作锁 ----
+        lastStateAt = Date.now();
+        // 升变选择期间若对局已结束/手番已不在自己（例如己方超时判负），必须收起弹层，
+        // 否则弹层会盖在终局横幅/感想战之上，点「成/不成」也只会走一步已失效的旧走子。
+        if (pendingPromote && (data.status !== 'PLAYING' || data.turn !== mySeat)) {
+          cancelPromote();
+        }
+        syncAttempt = 0;
+        clearSyncTimer();
+        // 在途动作（认输/入玉宣言）成功的标志是终局；若只是对手断线等无关 state 推送，
+        // 不能把仍在确认中的动作当成已完成（否则按钮恢复可点，可重复提交）。
+        if (actionPending && (data.status !== 'PLAYING' || actionPending.errorSeen
+            || actionPending.resyncRequested)) {
+          clearActionPending();
+        }
+        if (movePending) {
+          // 只有“局面/手番发生位移，或此前已报错/已发对账请求”才解除锁定；
+          // 对手断线、改名等无关推送（手数/手番不变）不能把在途走子误判为已确认。
+          const movesNow = (data.moves || []).length;
+          const resolved = movesNow !== movePending.baseMoves
+            || data.turn !== mySeat || data.status !== 'PLAYING'
+            || movePending.errorSeen || movePending.resyncRequested;
+          if (resolved) clearMovePending();
+        }
+        if (connState !== 'online') setConnState(api.isConnected() ? 'online' : 'syncing');
+        else renderConnUi();
+        // 再来一局已生效（新对局 PLAYING）：复位「已请求」禁用态（重连漏掉 game_start 也能恢复）
+        if (data.status === 'PLAYING' && typeof views.resetRematch === 'function') views.resetRematch();
         global.PlayClock.resetTick(); // 以"此刻"为倒计时基准（原 `lastTickTs = Date.now()`）
         views.scrollBoardIntoViewOnce(); // §S2：手机端首屏直接落到棋盘
         // §U4 对局 BGM：进行中开、终局停（刷新/中途进房也走这里）
@@ -17693,11 +20428,14 @@ function showResult(st) {
           onMove: (usi) => {
             // §M5：感想战走子（带光标 index）由 play-demo.js 负责
             if (global.PlayDemo.isActive()) global.PlayDemo.sendMove(usi);
-            else api.send({ type: 'move', data: { usi } });
+            else submitMove(usi); // 对局走子：上锁 + 在途跟踪 + 超时对账（绝不离线排队）
           },
           onPromoteChoice: ({ usiMove, usiPromote }) => {
             if (global.PlayDemo.isActive()) global.PlayDemo.setPendingPromo({ usiMove, usiPromote });
-            else pendingPromote = { promoteUsi: usiPromote, nonPromoteUsi: usiMove };
+            else {
+              pendingPromote = { promoteUsi: usiPromote, nonPromoteUsi: usiMove };
+              syncBoardInteractive(); // 升变弹层期间锁住棋盘，避免弹层背后的第二次落子
+            }
             showPromoteOverlay();
           },
         });
@@ -17761,11 +20499,45 @@ function showResult(st) {
         teardown.push(() => clearTimeout(t));
       }));
       teardown.push(api.on('error', (data) => {
-        if (data && data.message) notify(data.message);
+        // ws.onerror 触发的 error 事件没有 data.message；真正的服务端错误（走子被拒/需要在别处处理）
+        // 一定带 message。无文案的底层错误交给紧随其后的 close/重连流程，别误当成走子被拒去对账。
+        if (!data || !data.message) return;
+        notify(data.message);
+        // 在处理中的动作/走子遇到任何服务端报错：标记错误并主动 request_state 对账。
+        // 走子被拒时服务端只回 error、不推 state（见 protocol/handlers/game.js），
+        // 所以必须对账，否则本地停在旧局面、用户还以为自己还在等待；
+        // 对账期间仍保持锁定（按钮/棋盘），收到权威 state（或无法对账时）才解除。
+        const hadAction = !!actionPending;
+        if (actionPending) actionPending.errorSeen = true;
+        if (movePending) {
+          movePending.errorSeen = true;
+          moveSlow = false;
+        }
+        let reconciling = false;
+        if ((movePending || hadAction) && api.isConnected()
+            && !(movePending && movePending.resyncRequested)) {
+          if (movePending) movePending.resyncRequested = true;
+          if (actionPending) actionPending.resyncRequested = true;
+          if (sendResyncRequest()) {
+            reconciling = true;
+            clearSyncTimer();
+            syncAttempt = 0;
+            setConnState('syncing');
+            armSyncTimer();
+          }
+        }
+        // 无法对账（例如连接刚断/发送失败）：直接释放在途锁，交给断线重连流程处理
+        if (hadAction && !reconciling) {
+          clearActionPending();
+          refreshGuards();
+        }
+        renderConnUi();
         // 私人房观战需要密码（PLAN §T2）：本页没有密码输入框 → 提示后回大厅的
         // 「👁 观战」入口补填密码（那里有房间码与密码框）。否则用户只会停在一片空白对局页。
-        if (data && data.needPassword) {
+        if (data.needPassword) {
+          clearSyncTimer();
           self._forceLeave = true; // 服务端权威指示离开 → 不再弹离开确认
+          setConnState('ending');
           const t = setTimeout(() => { global.Router.navigate('lobby.html'); }, 1200);
           teardown.push(() => clearTimeout(t));
         }
@@ -17777,6 +20549,11 @@ function showResult(st) {
       // 现在改为明确告知 + 送返大厅（与上面 needPassword 的处理风格一致）。
       teardown.push(api.on('no_room', () => {
         notify('该对局已结束或不存在，即将返回大厅');
+        clearSyncTimer();
+        syncAttempt = 0;
+        clearMovePending();
+        clearActionPending();
+        setConnState('ending');
         self._forceLeave = true; // 房间已没了 → 自动跳转不弹离开确认
         const t = setTimeout(() => { global.Router.navigate('lobby.html'); }, 1600);
         teardown.push(() => clearTimeout(t));
@@ -17784,6 +20561,12 @@ function showResult(st) {
       // 同身份在别处登录：本页被顶替，提示并停止操作
       teardown.push(api.on('replaced', () => {
         toast('此身份已在其他窗口登录，本页已断开');
+        replacedByOther = true;
+        clearSyncTimer();
+        clearMovePending();
+        clearActionPending();
+        stopOfflineTicker();
+        setConnState('replaced');
         self._forceLeave = true; // 旧会话不再向服务端发 leave，避免误伤新窗口的对局
         board.setInteractive(false);
       }));
@@ -17803,31 +20586,104 @@ function showResult(st) {
       const isSpectate = !!pick('spectate');
       const isTournamentJoin = !!pick('join');
       const roomParam = pick('room');
-      function enterRoom() {
-        if (isSpectate) {
-          // 私人房间观战密码（PLAN §T2）：由大厅放进 sessionStorage，随本连接提交。
-          // 取完即删——避免残留在会话里被下一次观战误用。
-          let pw = '';
-          try {
-            pw = window.sessionStorage.getItem('tdshogi_spectate_pw') || '';
-            if (pw) window.sessionStorage.removeItem('tdshogi_spectate_pw');
-          } catch (_) { /* 隐私模式下 sessionStorage 可能不可用，忽略即可 */ }
-          api.send({ type: 'spectate', data: { roomId: roomParam, password: pw } });
-        } else if (isTournamentJoin) {
-          // 赛事对局：玩家主动进入（建局时可能不在线）
-          api.send({ type: 'join_tournament_match', data: { roomId: roomParam } });
-        } else {
-          // 请求当前状态（可能是重连，也可能是玩家跳转进来）；
-          // 带 URL 里的 roomId：服务端回位优先绑定该房间（重新匹配后不被旧对局的
-          // 复盘中座位按插入顺序劫持——幽灵房修复）
-          api.send({ type: 'request_state', data: roomParam ? { roomId: roomParam } : {} });
-        }
+      // 私人房间观战密码（PLAN §T2）：只在本页挂载期间留在内存里供重连/重试复用；
+      // sessionStorage 取完即删（不把密码留在会话里被下一次观战误用）。
+      // 旧实现每次 enterRoom 都重新读 sessionStorage → 断线重连时密码已空，密码房观战必被踢回大厅。
+      let spectatePw = '';
+      if (isSpectate) {
+        try {
+          spectatePw = window.sessionStorage.getItem('tdshogi_spectate_pw') || '';
+          if (spectatePw) window.sessionStorage.removeItem('tdshogi_spectate_pw');
+        } catch (_) { /* 隐私模式下 sessionStorage 可能不可用，忽略即可 */ }
       }
+
+      /** 发送进入/恢复房间的请求。必须用 trySend：离线时由连接状态机接管，不能排队补发。 */
+      function sendEnterRequest() {
+        if (!api.isConnected()) return false;
+        if (isSpectate) {
+          return api.trySend({ type: 'spectate', data: { roomId: roomParam, password: spectatePw } });
+        }
+        if (isTournamentJoin) {
+          // 赛事对局：玩家主动进入（建局时可能不在线）
+          return api.trySend({ type: 'join_tournament_match', data: { roomId: roomParam } });
+        }
+        // 请求当前状态（可能是重连，也可能是玩家跳转进来）；
+        // 带 URL 里的 roomId：服务端回位优先绑定该房间（重新匹配后不被旧对局的
+        // 复盘中座位按插入顺序劫持——幽灵房修复）
+        return api.trySend({ type: 'request_state', data: roomParam ? { roomId: roomParam } : {} });
+      }
+
+      /**
+       * 进入房间 / 重连后重新同步。
+       * - 已连接：发请求 + 启动 state 等待计时（超时自动重发、耗尽后给“重试”按钮）；
+       * - 未连接：显示连接状态并等待 open 事件，绝不把请求塞进离线队列。
+       */
+      function enterRoom() {
+        if (disposed || replacedByOther) return false;
+        clearSyncTimer();
+        syncAttempt = 0;
+        if (!api.isConnected()) {
+          if (connState !== 'offline') {
+            setConnState(api.reconnectAttempts > 0 ? 'offline' : 'connecting');
+          }
+          return false;
+        }
+        if (!sendEnterRequest()) {
+          recoverFromSendFailure();
+          return false;
+        }
+        setConnState('syncing');
+        armSyncTimer();
+        return true;
+      }
+
+      // 断线：立即锁棋盘/按钮、关闭升变弹层、清选中，展示“正在重连…”（带已断开秒数）。
+      // 在途走子/动作标记为“需对账”，但先不当作成功：重连后的 state 才是权威结果。
+      teardown.push(api.on('close', () => {
+        if (disposed || replacedByOther) return;
+        clearSyncTimer();
+        if (movePending) {
+          movePending.resyncRequested = true;
+          moveSlow = false;
+        }
+        if (actionPending) actionPending.resyncRequested = true;
+        if (pendingPromote) cancelPromote();
+        else if (selected || (targets && targets.length)) {
+          selected = null;
+          targets = [];
+          clearHighlights();
+        }
+        if (connState !== 'offline') {
+          offlineSince = Date.now();
+          connAttempt = 0;
+          setConnState('offline');
+        } else {
+          renderConnUi();
+        }
+        syncBoardInteractive();
+        refreshGuards();
+      }));
+      // 重连排程更新：展示第 N 次尝试（初始连接失败也从“连接中…”切到“已断开”）
+      teardown.push(api.on('reconnecting', (ev) => {
+        if (disposed || replacedByOther) return;
+        connAttempt = (ev && ev.attempt) || 0;
+        if (connState === 'connecting') {
+          offlineSince = Date.now();
+          setConnState('offline');
+        } else if (connState === 'offline') {
+          renderConnUi();
+        }
+      }));
       // WS 首次连接与断线重连统一在此进入房间；
       // 观战者重连后服务端不会主动重推 state，必须重新发起 spectate/request_state。
       // ⚠️ SPA：外壳持有唯一 WS，本页挂载时连接**早已建立**（open 不会再触发）→
       // mount 主动 enterRoom() 一次；`api.on('open')` 专管断线重连后的重新进房（重拉状态）。
-      teardown.push(api.on('open', enterRoom));
+      teardown.push(api.on('open', () => {
+        if (disposed || replacedByOther) return;
+        connAttempt = 0;
+        enterRoom();
+      }));
+      startWatchdog();
       enterRoom();
       // 设置变更 → 重渲染棋盘（坐标 §S4 / 图集 §S5 / 上一步高亮，PLAN §S1）
       if (global.Settings) {

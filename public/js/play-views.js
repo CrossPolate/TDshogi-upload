@@ -142,6 +142,10 @@ function scrollBoardIntoViewOnce() {
 
 function render(state) {
   const viewpoint = currentViewpoint();
+  // 联机状态（context 缺省 = 在线：兼容旧的/最小装配，如测试 mock ctx）
+  const online = ctx.online !== false;
+  const busy = !!ctx.movePending || !!ctx.actionPending;
+  const promoOpen = !!ctx.promotePending;
   renderPlayerBars(state);
 
   // 房间信息 + 时间控制
@@ -161,6 +165,7 @@ function render(state) {
   //（服务端会拒绝，但按钮本身是错误暗示）。
   const canResign = !spectator && ctx.isPlayer && state.status === 'PLAYING';
   $('btnResign').style.display = canResign ? 'inline' : 'none';
+  $('btnResign').disabled = !online || busy;
   // 退出按钮随身份/赛制变化：观战者是“退出观战”，赛事局离开不判负，普通局判负。
   const leaveBtn = $('btnLeave');
   if (leaveBtn) {
@@ -180,8 +185,9 @@ function render(state) {
     // ⚠️ 2026-10-02 体验修复：canDeclare 按「当前手番方」算，必须再校验「是不是我」——
     // 否则对手回合/对手满足条件时，我方屏幕也会亮出按钮，一点即报错（看得见用不了的假按钮）。
     const canDecl = !spectator && ctx.isPlayer && state.status === 'PLAYING'
-      && ctx.mySeat === state.turn && !!(d && d.ok);
+      && ctx.mySeat === state.turn && online && !busy && !!(d && d.ok);
     declareBtn.style.display = canDecl ? 'inline' : 'none';
+    declareBtn.disabled = !online || busy;
     if (canDecl) {
       declareBtn.title = `入玉宣言（当前 ${d.points} 点 · 敌阵内 ${d.count} 枚）→ 宣言方获胜`;
     }
@@ -217,6 +223,7 @@ function render(state) {
       $('btnRematch').style.display = (ctx.isPlayer && !isTournament) ? 'inline' : 'none';
       $('bannerRematch').style.display = (ctx.isPlayer && !isTournament) ? 'inline' : 'none';
     }
+    refreshActionGuards();
     return;
   }
 
@@ -228,7 +235,10 @@ function render(state) {
   ctx.fb.setCheck(state.check ? [findKingSq(state, state.turn)] : []);
   ctx.fb.setLegalTargets(state.legalTargetsBySq || {});
   ctx.fb.setTurn(state.turn); // 手番方持驹才可点选（打子符号与颜色无关，防误选对手驹台）
-  const canMove = ctx.isPlayer && state.status === 'PLAYING' && ctx.mySeat === state.turn;
+  // 断线 / 在途走子 / 在途动作 / 升变弹层期间一律不可操作：
+  // 服务端 state 是权威，在途期间再点只会发出被拒的第二手或旧局面走法。
+  const canMove = ctx.isPlayer && state.status === 'PLAYING' && ctx.mySeat === state.turn
+    && online && !busy && !promoOpen;
   ctx.fb.setInteractive(canMove);
   ctx.fb.render();
   renderMoveList(state);
@@ -247,6 +257,7 @@ function render(state) {
     $('banner').classList.remove('show');
     $('btnRematch').style.display = 'none';
   }
+  refreshActionGuards();
 }
 
 function findKingSq(st, color) {
@@ -324,7 +335,7 @@ if ($('btnReport')) {
     if (!t) return toast('找不到可举报的对手');
     const category = $('reportCategory').value;
     if (!category) return toast('举报类别尚未加载，请稍后再试');
-    api.send({
+    const payload = {
       type: 'report',
       data: {
         targetId: t.id,
@@ -333,7 +344,12 @@ if ($('btnReport')) {
         detail: $('reportDetail').value,
         context: { roomId: (ctx.state && ctx.state.roomId) || null },
       },
-    });
+    };
+    // 举报是用户动作：离线时不塞进队列（否则可能很久以后才补发），明确告知未发送
+    const sent = typeof api.trySend === 'function'
+      ? api.trySend(payload)
+      : (api.send(payload), true);
+    if (!sent) return toast('当前未连接服务器，操作未发送，请稍后重试');
   });
   teardown.push(api.on('reported', () => {
     toast('举报已提交，管理员会尽快处理');
@@ -350,21 +366,56 @@ let rematchTimer = null;
 function resetRematch() {
   rematchRequested = false;
   if (rematchTimer) { clearTimeout(rematchTimer); rematchTimer = null; }
+  refreshActionGuards();
+}
+
+/** 当前是否允许发起动作（ctx.online 缺省视为在线，兼容最小装配/旧测试） */
+function isOnline() {
+  if (ctx.online === false) return false;
+  if (api && typeof api.isConnected === 'function') return api.isConnected();
+  return true;
+}
+
+/**
+ * 统一刷新「动作按钮是否可点」：
+ * - 断线 → 认输/宣言/再来一局/举报提交全部禁用（连接恢复的 state 会重绘并解禁）；
+ * - 在途走子或动作 → 禁用以防重复提交；
+ * - 再来一局已请求 → 两个入口一起禁用（与 requestRematch 的锁一致）。
+ * 由 render() 与 play.js 的连接/在途状态变化调用。
+ */
+function refreshActionGuards() {
+  if (!ctx || !ctx.state) return;
+  const online = isOnline();
+  const busy = !!ctx.movePending || !!ctx.actionPending;
+  const resign = $('btnResign');
+  if (resign) resign.disabled = !online || busy;
+  const declare = $('btnDeclare');
+  if (declare) declare.disabled = !online || busy;
   ['btnRematch', 'bannerRematch'].forEach((id) => {
     const b = $(id);
-    if (b) b.disabled = false;
+    if (b) b.disabled = !online || rematchRequested;
   });
+  const rep = $('btnReportSubmit');
+  if (rep) rep.disabled = !online;
 }
 function requestRematch() {
   if (rematchRequested) return;
+  if (!isOnline()) {
+    toast('当前未连接服务器，操作未发送，请稍后重试');
+    return;
+  }
+  // 不放进 api.send 离线队列：重连后补发“再来一局”可能与新对局/旧终局错位
+  const sent = typeof api.trySend === 'function'
+    ? api.trySend({ type: 'rematch' })
+    : (api.send({ type: 'rematch' }), true);
+  if (!sent) {
+    toast('网络刚刚中断，操作未发送，请稍后重试');
+    return;
+  }
   rematchRequested = true;
-  api.send({ type: 'rematch' });
   toast('已请求再来一局，等待对方同意…');
   // 两个入口共用同一状态（终局横幅 + 侧栏），避免一个禁用另一个还能点
-  ['btnRematch', 'bannerRematch'].forEach((id) => {
-    const b = $(id);
-    if (b) b.disabled = true;
-  });
+  refreshActionGuards();
   rematchTimer = setTimeout(() => {
     resetRematch();
     toast('对手暂未响应，可稍后重试');
@@ -378,6 +429,8 @@ bind($('bannerRematch'), 'click', () => {
 teardown.push(api.on('game_start', () => resetRematch())); // 对局重开 → 复位
 // 请求失败（不在对局中 / 赛事局 / 对局未结束）时服务端回 error，按钮必须恢复可点
 teardown.push(api.on('error', () => { if (rematchRequested) resetRematch(); }));
+// 断线时“等待对方同意”的状态无法确认：复位本地锁，重连后允许重试（服务端对重复请求幂等）
+teardown.push(api.on('close', () => { if (rematchRequested) resetRematch(); }));
 bind($('btnLeave'), 'click', () => leaveGame());
 // §R1：观战视角切换（先手 ⇄ 后手）。仅观战者可用——对局者固定自己视角。
 bind($('btnViewpoint'), 'click', () => {
@@ -426,6 +479,8 @@ function showResult(st) {
       renderPlayerBars,
       renderReportCategories,
       reportTarget,
+      refreshActionGuards,
+      resetRematch,
       scrollBoardIntoViewOnce,
       showResult,
       /** SPA：play.unmount 调用——退订 hello/reported/game_start、解绑全部按钮监听、清未触发滚动 */

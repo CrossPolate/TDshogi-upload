@@ -199,13 +199,49 @@ function recentSummaries(limit = 5) {
 }
 
 /**
+ * 规范化检索参数（REST / WS 共用，避免各入口各写一套解析）：
+ *  - `opening`：允许空格 / 中英文逗号 / 顿号分隔（用户常写 "7g7f 3c3d"），统一成 storage 约定的逗号序列
+ *  - `movesMin` / `movesMax`：允许数字字符串（REST query 已 parseInt，这里再兜底外部调用）
+ *  - 空白 `query` 丢弃，避免把空关键词带进 `LIKE '%%'`
+ * 其余字段原样透传（`limit` 的上下界由 storage 夹取）。
+ * @param {object} q
+ * @returns {object}
+ */
+function normalizeSearchQuery(q = {}) {
+  const out = { ...q };
+  if (typeof out.opening === 'string') {
+    const seq = out.opening.split(/[\s,，、]+/).map((s) => s.trim()).filter(Boolean);
+    if (seq.length) out.opening = seq.join(',');
+    else delete out.opening;
+  } else if (Array.isArray(out.opening)) {
+    const seq = out.opening.map((s) => String(s).trim()).filter(Boolean);
+    if (seq.length) out.opening = seq.join(',');
+    else delete out.opening;
+  } else if (out.opening != null) {
+    delete out.opening;
+  }
+  if (typeof out.query === 'string') {
+    const query = out.query.trim();
+    if (query) out.query = query;
+    else delete out.query;
+  }
+  for (const key of ['movesMin', 'movesMax']) {
+    if (out[key] === undefined || out[key] === null || out[key] === '') { delete out[key]; continue; }
+    const n = parseInt(out[key], 10);
+    if (Number.isFinite(n)) out[key] = n;
+    else delete out[key];
+  }
+  return out;
+}
+
+/**
  * 棋谱检索（SQL 层过滤）。
  * @param {object} q 见 storage.searchRecords
  * @returns {Array} 匹配的棋谱（附带 opening 开局特征）
  */
 function searchRecords(q = {}) {
   // storage 侧已返回摘要（含 moveCount / opening），无需再解析整谱（PLAN §Q7-2）
-  return dbSearch(q);
+  return dbSearch(normalizeSearchQuery(q));
 }
 
 // ======================================================================
@@ -359,10 +395,13 @@ function playbackData(rec) {
   const { Game } = require('./game');
   const game = new Game(rec.startSfen || DEFAULT_SFEN, rec.names);
   const positions = [];
-  // 初始局面（含持驹）
+  // 初始局面（含持驹）；`sfen` 供复盘页「分享局面」直接复制（与引擎/打谱工具通用）。
+  // shogi.js 的 toSFENString() 不会随走子累加末位手数（恒为 1），这里按 SFEN 规范
+  // 补正为“下一手序号”（初始 1、走 1 手后 2 …），避免分享出去的局面手数总是 1。
   const snap = () => {
     const s = game.state();
-    return { board: s.board, hands: s.hands || {} };
+    const sfen = String(s.sfen || '').replace(/ \d+$/, ` ${positions.length + 1}`);
+    return { board: s.board, hands: s.hands || {}, sfen };
   };
   positions.push(snap());
   for (const usi of rec.moves || []) {

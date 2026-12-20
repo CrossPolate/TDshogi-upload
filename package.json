@@ -1,6 +1,6 @@
 {
   "name": "tdshogi",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "TDShogi 在线将棋对战平台 - 轻量级 Node.js 实时对局",
   "main": "server.js",
   "type": "commonjs",
@@ -14,6 +14,10 @@
     "check": "node --check server.js",
     "backup": "node scripts/backup.js",
     "pack": "node scripts/pack.js",
+    "release:check": "node scripts/release-check.js",
+    "release:pack": "node scripts/release-pack.js",
+    "release:verify": "node scripts/release-verify.js",
+    "release:smoke": "node scripts/release-verify.js --smoke",
     "typecheck": "tsc -p jsconfig.json --noEmit",
     "release": "node scripts/release.js",
     "sync-engine": "node scripts/sync-engine.js"

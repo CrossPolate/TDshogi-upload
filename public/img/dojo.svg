@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="play" viewBox="0 0 24 24">
+    <path d="M3 21 5.5 6 12 3l6.5 3L21 21Z M9 10h6m-6.5 3.5h7M8 17h8m-4-7v7"/>
+  </symbol>
+  <symbol id="watch" viewBox="0 0 24 24">
+    <path d="M2 12Q6 5 12 5t10 7q-4 7-10 7T2 12Z"/><circle cx="12" cy="12" r="3.5"/>
+  </symbol>
+  <symbol id="match" viewBox="0 0 24 24">
+    <path d="M4 4h9l-1.2 7-3.3 1.6L5.2 11Z M11 20h9l-1.2-7-3.3-1.6-3.3 1.6ZM16 4a5 5 0 0 1 5 5l-2-2M8 20a5 5 0 0 1-5-5l2 2"/>
+  </symbol>
+  <symbol id="room" viewBox="0 0 24 24">
+    <path d="m2 10 10-7 10 7M5 9v11h14V9m-7 2v6m-3-3h6"/>
+  </symbol>
+  <symbol id="join" viewBox="0 0 24 24">
+    <path d="M12 4h8v16h-8m-9-8h12m-5-5 5 5-5 5"/>
+  </symbol>
+  <symbol id="book" viewBox="0 0 24 24">
+    <path d="M5 18V6q0-3 3-3h11v14H8c-4 0-4 4 0 4h11m-1-4v4M9 7h6m-6 4h4"/>
+  </symbol>
+  <symbol id="cup" viewBox="0 0 24 24">
+    <path d="M7 4h10v5q0 6-5 6T7 9ZM7 6H3q0 6 5 6M17 6h4q0 6-5 6m-4 3v5m-4 1h8"/>
+  </symbol>
+  <symbol id="player" viewBox="0 0 24 24">
+    <circle cx="12" cy="8" r="4.5"/><path d="M4 21a8 6 0 0 1 16 0Z"/>
+  </symbol>
+</svg>

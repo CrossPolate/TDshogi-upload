@@ -18,6 +18,7 @@
 const ratings = require('../ratings');
 const { STARTING_SFEN } = require('../game');
 const { DEFAULT_TIME_CONTROL, DROP_SYMBOL_BY_NAME } = require('./config');
+const log = require('../logger');
 
 module.exports = function applyState(X) {
   Object.assign(X.prototype, {
@@ -169,16 +170,23 @@ module.exports = function applyState(X) {
       const clientIds = new Set();
       for (const seat of ['b', 'w']) {
         const p = room.players[seat];
-        if (p) clientIds.add(p.clientId);
+        // 断线/已离开的座位 clientId 可能为 null —— 别把 null 当连接 id 塞进去（会多组装一次无用 state）
+        if (p && p.clientId) clientIds.add(p.clientId);
       }
       const specs = this.spectatorsByRoom.get(room.id) || new Set();
       for (const sid of specs) clientIds.add(sid);
       for (const cid of clientIds) {
-        const info = this.clientToPlayer.get(cid);
-        const state = this._gameState(room, info ? true : false);
-        state.seat = info ? info.seat : null;
-        state.isPlayer = !!info;
-        this.broadcaster(cid, { type: 'state', data: state });
+        // ⚠️ 2026-12-20：逐连接兜错。一个客户端/一次快照组装的异常不得中断其余成员的推送，
+        // 更不能把调用方（走子/认输/终局/tick）带崩 —— 终局推送失败绝不允许阻断结算落盘。
+        try {
+          const info = this.clientToPlayer.get(cid);
+          const state = this._gameState(room, info ? true : false);
+          state.seat = info ? info.seat : null;
+          state.isPlayer = !!info;
+          this.broadcaster(cid, { type: 'state', data: state });
+        } catch (err) {
+          log.error('rooms', 'state 推送失败', { err, roomId: room.id, clientId: cid });
+        }
       }
     },
 

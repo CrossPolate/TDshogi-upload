@@ -8,6 +8,7 @@
 
 const records = require('../../records');
 const ratings = require('../../ratings');
+const practice = require('../../practice');
 const { protocol, VERSION, resolvePlayer, resolveAccount } = require('../context');
 
 module.exports = function registerPublic(app) {
@@ -63,4 +64,9 @@ module.exports = function registerPublic(app) {
       limit: req.query.limit || 20,
     }));
   });
+
+  // 同屏双人练习棋盘（无登录 / 无持久状态 / 不记战绩 / 不调用 AI）：
+  // POST /api/practice/state 与 POST /api/practice/move 由 src/practice.js 自行挂载（含专属限流）。
+  // register 内部按 app 幂等，无论这里还是 server.js 调用都不会重复注册。
+  practice.register(app);
 };
