@@ -172,10 +172,8 @@ function applyGameResult(playerA, playerB, winner, opts = {}) {
   const rA = a.rating;
   const rB = b.rating;
   const scoreA = winner === 'b' ? 1 : winner === '-' ? 0.5 : 0;
-  const scoreB = 1 - scoreA;
 
   const eA = expectedScore(rA, rB);
-  const eB = expectedScore(rB, rA);
 
   a.rating = Math.round(rA + K * (scoreA - eA));
   // 零和：B 的增量取 A 实际增量的相反数。两次独立 Math.round 会让 rA+rB 产生 ±1 漂移

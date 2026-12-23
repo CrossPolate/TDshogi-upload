@@ -346,7 +346,10 @@
       const qs = new URLSearchParams(global.location.search);
       const recordId = (params && params.id) || qs.get('id');
       // 管理员访问他人棋谱：携带 adminToken（服务端校验通过则放行）
-      const adminToken = (params && params.adminToken) || qs.get('adminToken') || '';
+      let adminToken = (params && params.adminToken) || qs.get('adminToken') || '';
+      if (!adminToken && ((params && params.admin) || qs.get('admin'))) {
+        try { adminToken = global.localStorage.getItem(global.NAV.ADMIN_KEY) || ''; } catch (_) { /* 读不到存储 */ }
+      }
       // 管理员可编辑对局信息、公开设置与任意评论（真正的鉴权在服务端 admin.verify）
       const isAdmin = !!adminToken;
       let editingCommentId = null;   // 正在编辑的评论 id（null = 新增）
@@ -354,6 +357,13 @@
       /** 统一请求头：管理员带上 x-admin-token */
       function authHeaders() {
         const h = { 'Content-Type': 'application/json' };
+        if (adminToken) h['x-admin-token'] = adminToken;
+        return h;
+      }
+
+      /** 读请求的身份头（不放网址，避免进访问日志） */
+      function readHeaders() {
+        const h = { 'x-guest-id': guest.id };
         if (adminToken) h['x-admin-token'] = adminToken;
         return h;
       }
@@ -418,149 +428,22 @@
       // 复盘视角（PLAN §S6）：默认先手，可翻转。与对局页观战视角共用 FreeBoard.setViewpoint
       let viewpoint = 'b';
 
-      // ---- 1.6 引擎分析（FEATURE_ANALYSIS + 浏览器本地 WASM）----
-      let analysisData = null;
-      let analysisInit = false;
-
-      function setAnalysisState(text, isErr) {
-        const el = $('rvAnalysisState');
-        if (!el) return;
-        el.textContent = text;
-        el.classList.toggle('err', !!isErr);
-      }
-
-      function evalRate(cp) {
-        if (!Number.isFinite(cp)) return 0.5;
-        return 1 / (1 + Math.pow(10, -cp / 400));
-      }
-
-      function applyAnalysis(data) {
-        analysisData = data;
-        const body = $('rvAnalysisBody');
-        if (body) body.style.display = '';
-        const btn = $('btnAnalyze');
-        if (btn) { btn.disabled = true; btn.textContent = tr('已完成'); }
-        setAnalysisState(tr('已完成'));
-        renderAnalysisSummary();
-        drawAnalysisChart();
-        renderMoveList();
-      }
-
-      function renderAnalysisSummary() {
-        const box = $('rvAnalysisSummary');
-        if (!box) return;
-        if (!analysisData) { box.textContent = ''; return; }
-        const s = analysisData.summary || {};
-        const total = Math.max(0, (analysisData.positions || []).length - 1);
-        box.innerHTML = `<span>${tr('共 {n} 手', { n: total })}</span>`
-          + `<span>${tr('不精确')} <b>${s.inaccuracies || 0}</b></span>`
-          + `<span>${tr('失误')} <b>${s.mistakes || 0}</b></span>`
-          + `<span>${tr('恶手')} <b>${s.blunders || 0}</b></span>`
-          + `<span style="margin-left:auto;">${tr('深度 {n}', { n: esc(String(analysisData.depth || '—')) })}</span>`;
-      }
-
-      function drawAnalysisChart() {
-        const canvas = $('rvEvalChart');
-        const positions = analysisData && analysisData.positions;
-        if (!canvas || !positions || positions.length < 2) return;
-        const cssW = canvas.clientWidth || 640;
-        const cssH = canvas.clientHeight || 120;
-        const dpr = global.devicePixelRatio || 1;
-        canvas.width = Math.max(1, Math.round(cssW * dpr));
-        canvas.height = Math.max(1, Math.round(cssH * dpr));
-        const ctx = canvas.getContext && canvas.getContext('2d');
-        if (!ctx) return;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, cssW, cssH);
-        ctx.fillStyle = 'rgba(128,128,128,0.10)';
-        ctx.fillRect(0, 0, cssW, cssH);
-        ctx.strokeStyle = 'rgba(128,128,128,0.35)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(0, cssH / 2);
-        ctx.lineTo(cssW, cssH / 2);
-        ctx.stroke();
-        const pts = [];
-        positions.forEach((p, i) => {
-          const v = evalRate(p && p.cp);
-          pts.push({ x: (i / (positions.length - 1)) * cssW, y: cssH - v * cssH });
-        });
-        if (!pts.length) return;
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, cssH);
-        pts.forEach((pt) => ctx.lineTo(pt.x, pt.y));
-        ctx.lineTo(pts[pts.length - 1].x, cssH);
-        ctx.closePath();
-        ctx.fillStyle = 'rgba(201,162,39,0.12)';
-        ctx.fill();
-        ctx.beginPath();
-        pts.forEach((pt, i) => { if (i === 0) ctx.moveTo(pt.x, pt.y); else ctx.lineTo(pt.x, pt.y); });
-        ctx.strokeStyle = 'rgba(232,196,106,0.95)';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-        if (cursor >= 0 && cursor < pts.length) {
-          const pt = pts[cursor];
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 3.5, 0, Math.PI * 2);
-          ctx.fillStyle = '#e8c46a';
-          ctx.fill();
-        }
-      }
-
-      function loadCachedAnalysis() {
-        const cached = global.AnalysisEngine && global.AnalysisEngine.loadCached
-          ? global.AnalysisEngine.loadCached(recordId) : null;
-        if (cached) { applyAnalysis(cached); return; }
-        setAnalysisState(tr('尚未分析'));
-        const btn = $('btnAnalyze');
-        if (btn) { btn.disabled = false; btn.textContent = tr('开始分析'); }
-      }
-
-      async function runAnalysis() {
-        const btn = $('btnAnalyze');
-        if (!global.AnalysisEngine || !global.AnalysisEngine.isSupported || !global.AnalysisEngine.isSupported()) {
-          setAnalysisState(tr('当前浏览器不支持本地引擎'), true);
-          if (btn) { btn.disabled = false; btn.textContent = tr('重试'); }
-          return;
-        }
-        if (!review) return;
-        if (btn) { btn.disabled = true; btn.textContent = tr('分析中…'); }
-        setAnalysisState(tr('分析中…'));
-        try {
-          const data = await global.AnalysisEngine.analyze(review, {
-            onProgress: (done, total) => { if (alive) setAnalysisState(tr('分析中…') + ` ${done}/${total}`); },
-          });
-          if (alive) applyAnalysis(data);
-        } catch (e) {
-          if (!alive) return;
-          setAnalysisState((e && e.message) || tr('分析请求失败'), true);
-          if (btn) { btn.disabled = false; btn.textContent = tr('重试'); }
-        }
-      }
-
-      function setupAnalysis() {
-        if (!review || !alive) return;
-        const card = $('rvAnalysisCard');
-        if (!global.FEATURES || !global.FEATURES.isOn('analysis')) {
-          if (card) card.style.display = 'none';
-          return;
-        }
-        if (card) card.style.display = '';
-        if (analysisInit) return;
-        analysisInit = true;
-        on($('btnAnalyze'), 'click', runAnalysis);
-        loadCachedAnalysis();
-      }
-
-      if (global.FEATURES && global.FEATURES.ready) {
-        global.FEATURES.ready.then(() => setupAnalysis()).catch(() => {});
-      }
+      const reviewAnalysis = global.ReviewAnalysis.init({
+        $,
+        tr,
+        renderMoveList,
+        esc,
+        recordId,
+        on,
+        get cursor() { return cursor; },
+        get review() { return review; },
+        get alive() { return alive; },
+      });
 
       async function load() {
-        const authQ = `guest=${encodeURIComponent(guest.id)}${adminToken ? `&token=${encodeURIComponent(adminToken)}` : ''}`;
-        const url = `/api/records/${recordId}/review?${authQ}`;
+        const url = `/api/records/${recordId}/review`;
         try {
-          const r = await fetch(url);
+          const r = await fetch(url, { headers: readHeaders() });
           if (!alive) return;
           if (r.status === 403) throw new Error('只能复盘自己的棋谱');
           if (r.status === 404) throw new Error('棋谱不存在');
@@ -577,7 +460,7 @@
         // 加载回放中间局面（失败时同样落到错误态，避免 loading 永远转圈）
         let pb;
         try {
-          const pr = await fetch(`/api/records/${recordId}/playback?${authQ}`);
+          const pr = await fetch(`/api/records/${recordId}/playback`, { headers: readHeaders() });
           if (!alive) return;
           if (!pr.ok) throw new Error(pr.status === 403 ? '只能复盘自己的棋谱' : '局面加载失败');
           pb = await pr.json();
@@ -595,7 +478,7 @@
         cursor = clampPly(plyRaw, Math.max(0, positions.length - 1));
         render();
         initPermissionUI();
-        setupAnalysis();
+        reviewAnalysis.setupAnalysis();
         $('loading').style.display = 'none';
         $('review').style.display = 'block';
       }
@@ -843,7 +726,7 @@
         renderMoveList();
         renderAnnotations();
         renderVariations();
-        if (analysisData) drawAnalysisChart();
+        if (reviewAnalysis.analysisData) reviewAnalysis.drawAnalysisChart();
       }
 
       function renderMoveList() {
@@ -861,8 +744,8 @@
           const spent = Number(times[no - 1]) || 0;
           cum += spent;
           const timeTxt = spent ? ` <span style="color:var(--text-dim);font-size:11px;">(${Math.floor(spent / 60)}:${String(spent % 60).padStart(2, '0')}/${Math.floor(cum / 3600)}:${String(Math.floor((cum % 3600) / 60)).padStart(2, '0')}:${String(cum % 60).padStart(2, '0')})</span>` : '';
-          const ana = analysisData && analysisData.summary && analysisData.summary.moves
-            ? analysisData.summary.moves[no - 1] : null;
+          const ana = reviewAnalysis.analysisData && reviewAnalysis.analysisData.summary && reviewAnalysis.analysisData.summary.moves
+            ? reviewAnalysis.analysisData.summary.moves[no - 1] : null;
           const anaTxt = ana && Number.isFinite(ana.cp)
             ? `<span class="rv-eval-num">${(ana.cp / 100).toFixed(1)}</span>` + (ana.tag
               ? `<span class="rv-eval-tag ${ana.tag}" title="${ana.tag === 'blunder' ? '恶手' : ana.tag === 'mistake' ? '失误' : '不精确'}">${ana.tag === 'blunder' ? '???' : ana.tag === 'mistake' ? '??' : '?'}</span>`
@@ -1275,7 +1158,7 @@
           fb.setMode('review');
           fb.setInteractive(false);
         }
-        hidePalette(); // 编辑面板随自由摆放一起退出（键盘翻页不产生 document click，必须显式关）
+        reviewPalette.hidePalette(); // 编辑面板随自由摆放一起退出（键盘翻页不产生 document click，必须显式关）
         $('btnFreePlace').classList.remove('active');
         $('btnUndoFree').style.display = 'none';
         render();
@@ -1297,242 +1180,13 @@
       });
 
       // ==================================================================
-      // ⚠️ 2026-10-04 新功能：自由摆放棋子编辑面板 —— 面板逻辑与插入点
-      // ------------------------------------------------------------------
-      // 规格：自由摆放（freeMode）下单击选中棋盘一格后，在棋盘下方（#boardContainer
-      // 之后，即 review.html 里的 #freePalette 空容器）显示面板，提供
-      //   ① 棋种选择（基本 8 种 / 成駒 6 种）→ 就地替换该格棋种
-      //   ② 成 / 不成 切换（等价于原双击升变，只是多了一个显式按钮）
-      //   ③ 翻转归属（先手 ⇄ 后手）——**真的改数据**：free 模型 cell 本就有 color 字段，
-      //      board.js 渲染时按 piece.color 决定棋子朝向，翻转后视觉朝向随之改变；
-      //      若模型无法表达归属才该禁用此按钮，本仓库并不属于那种情况。
-      //   ④ 清空该格 / 关闭面板（Esc 亦可）
-      // 写入一律经 FreeBoard.getSquare / setSquare（复用 _pushHistory + _afterOp，
-      // 故 Ctrl+Z 同样能回退面板的编辑）；仍遵守自由摆放原语义：不入谱，
-      // 翻页 / 退出自由摆放时由 render() 重装局面丢弃。
-      // 按钮全部是真 <button>（Tab 可达、Enter/空格触发），样式全 inline（禁止改 CSS）。
-      // ==================================================================
-      const PALETTE_BASE = ['歩', '香', '桂', '銀', '金', '角', '飛', '玉'];
-      const PALETTE_PROMO = ['と', '杏', '圭', '全', '馬', '龍'];
-      const PK = window.PieceKinds || {}; // 棋种映射的单一来源（promoteOf / DEMOTE / isPromoted）
-      let paletteSq = null;               // 面板当前作用的格名（跟随 fb.selectedSq）
-
-      /** 面板宿主：优先用 review.html 的 #freePalette，缺失时兜底动态插到 #boardContainer 之后 */
-      function paletteHost() {
-        let host = $('freePalette');
-        if (host) return host;
-        const bc = $('boardContainer');
-        if (!bc || !bc.parentNode) return null;
-        host = document.createElement('div');
-        host.id = 'freePalette';
-        bc.parentNode.insertBefore(host, bc.nextSibling);
-        return host;
-      }
-
-      /** 面板当前是否可见（Esc 用它判断这次按键要不要处理） */
-      function paletteVisible() {
-        const host = $('freePalette');
-        return !!host && host.style.display !== 'none';
-      }
-
-      /** 创建面板骨架：幂等（按钮只建一次，之后靠 refreshPalette 改状态） */
-      function buildPalette() {
-        const host = paletteHost();
-        if (!host || host.dataset.fpBuilt === '1') return host;
-        host.dataset.fpBuilt = '1';
-        host.style.cssText = 'display:none;margin-top:10px;padding:10px 12px;'
-          + 'border:1px solid var(--border, #3a3f47);border-radius:10px;'
-          + 'background:rgba(255,255,255,0.03);font-size:13px;';
-
-        const mkRow = () => {
-          const d = document.createElement('div');
-          d.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
-          return d;
-        };
-        const mkLabel = (text) => {
-          const s = document.createElement('span');
-          s.textContent = text;
-          s.style.cssText = 'font-size:12px;color:var(--text-dim, #999);';
-          return s;
-        };
-        const mkBtn = (label, title) => {
-          const b = document.createElement('button');
-          b.type = 'button'; // 真按钮：可 Tab 聚焦、Enter/空格触发
-          b.className = 'btn btn-ghost btn-sm';
-          b.textContent = label;
-          b.style.minWidth = '38px';
-          if (title) b.title = title;
-          return b;
-        };
-
-        // 标题行：作用格 + 当前棋子状态（翻归属 / 升变后立刻反馈）
-        const head = mkRow();
-        const headTxt = mkLabel('');
-        headTxt.id = 'fpHead';
-        headTxt.style.cssText = 'font-weight:700;font-size:13px;color:var(--gold-light, #e0c46c);';
-        head.appendChild(headTxt);
-        const closeBtn = mkBtn('✕ 关闭', '关闭面板（Esc 亦可）');
-        closeBtn.id = 'fpClose';
-        closeBtn.style.marginLeft = 'auto';
-        closeBtn.addEventListener('click', () => {
-          // 只 hidePalette() 不够：事件冒泡到 document 的 syncPalette 看到 fb.selectedSq
-          // 仍在，会立刻把面板重新显示出来（表现为「关闭按钮没反应」）。同步清掉棋盘选中态。
-          if (freeMode && fb && fb.clearSelection) fb.clearSelection();
-          hidePalette();
-        });
-        head.appendChild(closeBtn);
-        host.appendChild(head);
-
-        // 棋种行（上）：基本 8 种
-        const rowBase = mkRow();
-        rowBase.style.marginTop = '8px';
-        rowBase.appendChild(mkLabel('基本：'));
-        PALETTE_BASE.forEach((name) => {
-          const b = mkBtn(name, `替换为「${name}」（保留原归属与成 / 不成）`);
-          b.dataset.piece = name;
-          b.addEventListener('click', () => applyPieceSel(name));
-          rowBase.appendChild(b);
-        });
-        host.appendChild(rowBase);
-
-        // 棋种行（下）：成駒 6 种
-        const rowPromo = mkRow();
-        rowPromo.style.marginTop = '6px';
-        rowPromo.appendChild(mkLabel('成駒：'));
-        PALETTE_PROMO.forEach((name) => {
-          const b = mkBtn(name, `替换为「${name}」（保留原归属）`);
-          b.dataset.piece = name;
-          b.addEventListener('click', () => applyPieceSel(name));
-          rowPromo.appendChild(b);
-        });
-        host.appendChild(rowPromo);
-
-        // 操作行：成 / 不成 · 翻转归属 · 清空该格
-        const rowOps = mkRow();
-        rowOps.style.marginTop = '10px';
-        const tgBtn = mkBtn('成 / 不成', '切换该格棋子的升变状态（金、玉不可成）');
-        tgBtn.id = 'fpPromote';
-        tgBtn.addEventListener('click', togglePromoteSel);
-        rowOps.appendChild(tgBtn);
-        const flipBtn = mkBtn('翻转（先手↔后手）', '把该格棋子的所属方取反，棋子朝向随之翻转');
-        flipBtn.id = 'fpFlip';
-        flipBtn.addEventListener('click', flipOwnerSel);
-        rowOps.appendChild(flipBtn);
-        const clrBtn = mkBtn('清空该格', '移除该格棋子（可继续用上方棋种按钮放新子）');
-        clrBtn.id = 'fpClear';
-        clrBtn.addEventListener('click', clearSquareSel);
-        rowOps.appendChild(clrBtn);
-        host.appendChild(rowOps);
-
-        const hint = mkLabel('自由摆放是本地草稿，不入谱；翻页 / 退出自由摆放即丢弃。');
-        hint.style.cssText = 'display:block;margin-top:8px;font-size:11px;color:var(--text-dim, #999);';
-        host.appendChild(hint);
-        return host;
-      }
-
-      /** 刷新面板状态：标题（格 / 归属 / 成不成）+ 成不成按钮可用性 + 棋种按钮高亮 */
-      function refreshPalette() {
-        if (!paletteSq || !fb) return;
-        const p = fb.getSquare(paletteSq);
-        const host = $('freePalette');
-        const head = $('fpHead');
-        if (head) {
-          head.textContent = (p && p.piece)
-            ? `${paletteSq} · ${p.color === 'b' ? '先手 ▲' : '后手 △'} ${p.piece}${p.promoted ? '（成）' : '（不成）'}`
-            : `${paletteSq} · 空格（点上方棋种放置；归属默认当前视角方）`;
-        }
-        const tg = $('fpPromote');
-        if (tg) {
-          tg.disabled = !(p && p.piece);
-          tg.style.opacity = tg.disabled ? '0.5' : '';
-        }
-        if (host && host.querySelectorAll) {
-          host.querySelectorAll('button[data-piece]').forEach((b) => {
-            b.style.outline = (p && p.piece && p.piece === b.dataset.piece) ? '2px solid var(--gold, #c9a227)' : '';
-          });
-        }
-      }
-
-      /** 显示面板并绑定作用格 */
-      function showPalette(sq) {
-        const host = buildPalette();
-        if (!host || !sq) return;
-        paletteSq = sq;
-        host.style.display = 'block';
-        refreshPalette();
-      }
-
-      /** 隐藏面板（不动棋盘选中态） */
-      function hidePalette() {
-        const host = $('freePalette');
-        paletteSq = null;
-        if (host) host.style.display = 'none';
-      }
-
-      /**
-       * 显隐同步：只有「自由摆放中 + 棋盘上选中了某格」才显示。两个触发源覆盖全部路径：
-       *   1) 棋盘点击 / 键盘 Enter 选格 → freeboard-dnd 的 _activateSq 回执 fb.onSqSelect；
-       *   2) 页面其它点击（点驹台、点棋盘空白、点工具按钮）→ 本监听（冒泡在 freeboard 的
-       *      处理器之后，读到的 fb.selectedSq 已是最终值）。
-       */
-      function syncPalette() {
-        if (fb && fb.onSqSelect !== syncPalette) fb.onSqSelect = syncPalette; // 幂等接线
-        if (!freeMode || !fb || !fb.selectedSq) { hidePalette(); return; }
-        showPalette(fb.selectedSq);
-      }
-      onDoc('click', syncPalette);
-
-      /** 棋种按钮：就地替换该格棋种（保留原归属）；空格则以当前视角方归属放一枚 */
-      function applyPieceSel(name) {
-        if (!freeMode || !fb || !paletteSq) return;
-        const cur = fb.getSquare(paletteSq);
-        const promoted = typeof PK.isPromoted === 'function'
-          ? PK.isPromoted(name)
-          : /^(と|成香|杏|成桂|圭|成銀|全|馬|龍)$/.test(name);
-        fb.setSquare(paletteSq, {
-          piece: name,
-          color: (cur && cur.color) ? cur.color : viewpoint, // 空格：归属取当前视角方
-          promoted,
-        });
-        refreshPalette();
-      }
-
-      /** 成 / 不成：复用 freeboard.togglePromote（与双击升变同一条路径，归属不变） */
-      function togglePromoteSel() {
-        if (!freeMode || !fb || !paletteSq) return;
-        const p = fb.getSquare(paletteSq);
-        if (!p || !p.piece) return toast('该格没有棋子，无法升变');
-        // 可成判定：未成駒查 PROMOTE，成駒查 DEMOTE；金 / 玉两边都查不到 → 不可成
-        const can = !!((PK.promoteOf && PK.promoteOf(p.piece)) || (PK.DEMOTE && PK.DEMOTE[p.piece]));
-        if (!can) return toast(`「${p.piece}」不能升变 / 降级（金、玉没有成駒形态）`);
-        fb.togglePromote(paletteSq);
-        refreshPalette();
-      }
-
-      /** 翻转归属：真的把模型里的 color 取反（先手 ⇄ 后手），重绘后朝向随之翻转 */
-      function flipOwnerSel() {
-        if (!freeMode || !fb || !paletteSq) return;
-        const p = fb.getSquare(paletteSq);
-        if (!p || !p.piece) return toast('该格没有棋子，无法翻转归属');
-        const next = p.color === 'b' ? 'w' : 'b';
-        fb.setSquare(paletteSq, { piece: p.piece, color: next, promoted: p.promoted });
-        refreshPalette();
-        toast(`已翻转归属：${next === 'b' ? '先手 ▲' : '后手 △'}`);
-      }
-
-      /** 清空该格（面板保留，紧接着可用棋种按钮放新子） */
-      function clearSquareSel() {
-        if (!freeMode || !fb || !paletteSq) return;
-        if (!fb.getSquare(paletteSq)) return toast('该格已是空格');
-        fb.setSquare(paletteSq, null);
-        refreshPalette();
-      }
-
-      // Esc 关闭面板（沿用页面「Esc 取消」的习惯，同时清掉棋盘上的选中态）
-      onDoc('keydown', (e) => {
-        if (e.key !== 'Escape' || !paletteVisible()) return;
-        if (freeMode && fb && fb.clearSelection) fb.clearSelection();
-        hidePalette();
+      const reviewPalette = global.ReviewPalette.init({
+        $,
+        onDoc,
+        toast,
+        get freeMode() { return freeMode; },
+        get fb() { return fb; },
+        get viewpoint() { return viewpoint; },
       });
 
       // 导出棋谱（KIF / CSA）
@@ -1543,9 +1197,8 @@
       //   2) 文件名优先用服务端 Content-Disposition 的 `filename*`（"先手_后手_日期.kif"，RFC 5987），
       //      拿不到再退回本地拼的默认名，保证「另存为」有可读文件名。
       async function doExport(fmt) {
-        const q = `fmt=${fmt}&guest=${encodeURIComponent(guest.id)}${adminToken ? `&token=${encodeURIComponent(adminToken)}` : ''}`;
         try {
-          const res = await fetch(`/api/records/${recordId}/export?${q}`);
+          const res = await fetch(`/api/records/${recordId}/export?fmt=${fmt}`, { headers: readHeaders() });
           if (!alive) return;
           if (!res.ok) {
             let msg = `导出失败（${res.status}）`;
@@ -1574,122 +1227,20 @@
           if (alive) toast('网络错误，导出失败');
         }
       }
-      // ---- 收藏到研究（1.9）：复盘页直接选研究，不再要求手输棋谱 ID ----
-      const accountToken = typeof guest.id === 'string' && guest.id.includes('.') ? guest.id : '';
-      const saveStudyBtn = $('btnSaveStudy');
-      if (saveStudyBtn && accountToken) {
-        saveStudyBtn.style.display = '';
-        if (global.FEATURES && global.FEATURES.ready) {
-          global.FEATURES.ready.then(() => {
-            if (saveStudyBtn && !global.FEATURES.isOn('studies')) saveStudyBtn.style.display = 'none';
-          });
-        }
-      }
-      async function openStudySave() {
-        try {
-          const r = await fetch('/api/studies', { headers: { 'X-Account-Token': accountToken } });
-          const d = await r.json().catch(() => ({}));
-          if (!r.ok || d.ok === false) throw new Error(d.error || '加载研究失败');
-          const mine = (d.studies || []).filter((s) => s.mine);
-          if (!mine.length) return toast('请先在研究页创建研究');
-          $('studySaveSelect').innerHTML = mine
-            .map((s) => `<option value="${UI.esc(s.id)}">${UI.esc(s.title)}（${s.itemCount || 0} 条）</option>`)
-            .join('');
-          $('studySavePly').textContent = String(cursor);
-          $('studySaveNote').value = '';
-          $('studySaveModal').style.display = 'flex';
-        } catch (e) { toast(e.message); }
-      }
-      async function confirmStudySave() {
-        const studyId = $('studySaveSelect') && $('studySaveSelect').value;
-        if (!studyId) return;
-        try {
-          const r = await fetch(`/api/studies/${encodeURIComponent(studyId)}/items`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Account-Token': accountToken },
-            body: JSON.stringify({ recordId, ply: cursor, note: $('studySaveNote').value || '' }),
-          });
-          const d = await r.json().catch(() => ({}));
-          if (!r.ok || d.ok === false) throw new Error(d.error || '收藏失败');
-          $('studySaveModal').style.display = 'none';
-          toast('已收藏到研究');
-        } catch (e) { toast(e.message); }
-      }
-      on($('btnSaveStudy'), 'click', openStudySave);
-      on($('studySaveConfirm'), 'click', confirmStudySave);
-      on($('studySaveClose'), 'click', () => { $('studySaveModal').style.display = 'none'; });
-      on($('studySaveModal'), 'click', (e) => {
-        if (e.target === $('studySaveModal')) $('studySaveModal').style.display = 'none';
-      });
-
-      on($('btnExportKif'), 'click', () => doExport('kif'));
-      on($('btnExportCsa'), 'click', () => doExport('csa'));
-
-      // ---- 分享当前局面：复制 SFEN（局面）或带 ?ply=N 的复盘深链 ----
-      const shareModal = $('shareModal');
-
-      /** 当前手 SFEN：优先用回放接口随局面下发的 sfen；仅初始局面可退回 startSfen */
-      function currentSfen() {
-        const pos = positions[cursor];
-        if (pos && typeof pos.sfen === 'string' && pos.sfen) return pos.sfen;
-        if (cursor === 0 && review && review.startSfen) return review.startSfen;
-        return '';
-      }
-
-      function closeShareModal() {
-        if (!shareModal || shareModal.style.display === 'none') return;
-        shareModal.style.display = 'none';
-        const trigger = $('btnSharePosition');
-        if (trigger && trigger.focus) trigger.focus(); // 关闭后焦点回到触发按钮
-      }
-
-      function openShareModal() {
-        if (!review || !shareModal) return;
-        if (freeMode) return toast('请先退出自由摆放，再分享棋谱局面');
-        $('sharePly').textContent = tr('第 {n} 手', { n: cursor });
-        $('shareSfen').value = currentSfen();
-        $('shareLink').value = buildShareLink(global.location.origin, recordId, cursor);
-        shareModal.style.display = 'flex';
-        const sfenEl = $('shareSfen');
-        if (sfenEl) { sfenEl.focus(); try { sfenEl.select(); } catch (_) {} }
-      }
-
-      /** 复制文本：优先 Clipboard API，失败时回退到选中只读输入框 + execCommand('copy') */
-      async function copyToClipboard(text, inputEl, okMsg) {
-        if (!text) return toast('暂无可复制的局面 SFEN');
-        let ok = false;
-        try {
-          if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
-            await global.navigator.clipboard.writeText(text);
-            ok = true;
-          }
-        } catch (_) { ok = false; }
-        if (!ok && inputEl) {
-          try {
-            inputEl.focus();
-            if (inputEl.select) inputEl.select();
-            if (inputEl.setSelectionRange) inputEl.setSelectionRange(0, text.length);
-            ok = !!(document.execCommand && document.execCommand('copy'));
-          } catch (_) { ok = false; }
-        }
-        if (ok) return toast(okMsg);
-        if (inputEl && inputEl.select) { try { inputEl.select(); } catch (_) {} }
-        toast('复制失败，请手动选择文本复制');
-      }
-
-      on($('btnSharePosition'), 'click', openShareModal);
-      on($('shareClose'), 'click', closeShareModal);
-      on($('shareModal'), 'click', (e) => { if (e.target === shareModal) closeShareModal(); });
-      onDoc('keydown', (e) => {
-        if (e.key === 'Escape' && shareModal && shareModal.style.display !== 'none') closeShareModal();
-      });
-      on($('btnCopySfen'), 'click', () => {
-        const el = $('shareSfen');
-        copyToClipboard((el && el.value) || '', el, '已复制');
-      });
-      on($('btnCopyLink'), 'click', () => {
-        const el = $('shareLink');
-        copyToClipboard((el && el.value) || '', el, '已复制');
+      global.ReviewShare.init({
+        guest,
+        $,
+        toast,
+        recordId,
+        on,
+        doExport,
+        tr,
+        buildShareLink,
+        onDoc,
+        get cursor() { return cursor; },
+        get positions() { return positions; },
+        get review() { return review; },
+        get freeMode() { return freeMode; },
       });
 
       // §S6：复盘视角翻转（先手 ⇄ 后手）——与对局页观战视角同一套 FreeBoard.setViewpoint

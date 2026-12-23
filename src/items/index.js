@@ -365,10 +365,10 @@ function redeem(accountId, code) {
 function assertRecipient(accountId) {
   const id = accountId ? String(accountId) : '';
   if (!id) return { ok: false, error: '收件人不能为空', code: 'NO_TARGET' };
-  let acct = null;
+  let acct;
   try { acct = require('../accounts').getAccount(id); } catch (_) { acct = null; }
   if (acct) return null;
-  let isGuest = false;
+  let isGuest;
   try { isGuest = !!(require('../auth').getSessionRaw(id)); } catch (_) { isGuest = false; }
   return isGuest
     ? { ok: false, error: '对方是游客，道具只发给注册账号（游客升级为账号后才能持有装扮）', code: 'GUEST' }

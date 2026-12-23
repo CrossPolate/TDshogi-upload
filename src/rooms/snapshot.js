@@ -139,7 +139,7 @@ module.exports = function applySnapshot(X) {
      */
     restoreSnapshots(now = Date.now()) {
       let restored = 0;
-      let snapshots = [];
+      let snapshots;
       try { snapshots = require('../storage').listGameSnapshots(); } catch (_) { return 0; }
       for (const { roomId, data } of snapshots) {
         try {

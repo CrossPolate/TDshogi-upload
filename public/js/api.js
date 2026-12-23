@@ -127,16 +127,18 @@
       this._manualClose = false;
       this._bindNetwork();
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      let url = `${proto}://${location.host}/ws?guest=${encodeURIComponent(this.guestId)}`;
+      const url = `${proto}://${location.host}/ws`;
+      // 身份走子协议而不是查询参数，避免写进反向代理访问日志
+      const protocols = ['tdshogi', `guest.${encodeURIComponent(this.guestId)}`];
       // B1：带上游客持有证明（非口令，仅作会话归属校验）。
       // 账号身份（token）时服务端会忽略它；游客身份则用于首次绑定 secret / 后续改名换头像校验。
       try {
         const g = global.NAV && global.NAV.getGuest && global.NAV.getGuest();
-        if (g && g.key) url += `&key=${encodeURIComponent(g.key)}`;
+        if (g && g.key) protocols.push(`key.${encodeURIComponent(g.key)}`);
       } catch (_) { /* 取不到就不带（老数据首次也会由 getGuest 惰性补发） */ }
       let ws;
       try {
-        ws = new WebSocket(url);
+        ws = new WebSocket(url, protocols);
       } catch (_) {
         // 旧实现在这里静默 return → 永不重试、页面无任何反馈。改为走统一断线/重连流程。
         this.connected = false;

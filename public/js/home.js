@@ -358,7 +358,7 @@
         if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
         const current = LEADERBOARD_CATEGORIES.indexOf(activeCategory);
         if (current < 0) return;
-        let next = current;
+        let next;
         if (key === 'ArrowLeft') next = (current - 1 + LEADERBOARD_CATEGORIES.length) % LEADERBOARD_CATEGORIES.length;
         else if (key === 'ArrowRight') next = (current + 1) % LEADERBOARD_CATEGORIES.length;
         else if (key === 'Home') next = 0;

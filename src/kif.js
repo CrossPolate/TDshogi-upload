@@ -188,7 +188,7 @@ function parseKif(text) {
     } catch (e) {
       // 解析/校验失败：跳过该行（容忍注释/杂项），但记谱错误应可感知
       // 仅对看起来像走法的行抛错
-      if (/^[１２３４５６７８９同]/.test(moveLine)) throw new Error(`第 ${moves.length + 1} 手解析失败: ${moveLine} (${e.message})`);
+      if (/^[１２３４５６７８９同]/.test(moveLine)) throw new Error(`第 ${moves.length + 1} 手解析失败: ${moveLine} (${e.message})`, { cause: e });
     }
   }
 

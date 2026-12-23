@@ -251,7 +251,7 @@ module.exports = function applyLifecycle(X) {
       if (!room) return { ok: false, error: '房间不存在或房间码错误' };
       if (room.status !== 'WAITING') return { ok: false, error: '对局已经开始，无法加入' };
       // 空位
-      let seat = null;
+      let seat;
       if (!room.players.b) seat = 'b';
       else if (!room.players.w) seat = 'w';
       else return { ok: false, error: '房间已满' };
@@ -801,7 +801,7 @@ module.exports = function applyLifecycle(X) {
       const now = Date.now();
       const cached = this._titleCache.get(playerId);
       if (cached && now - cached.at < TTL_MS) return cached.title;
-      let title = null;
+      let title;
       try {
         const sess = require('../auth').load(playerId);
         title = (sess && sess.title) || null;
@@ -861,7 +861,7 @@ module.exports = function applyLifecycle(X) {
       const now = Date.now();
       const cached = this._avatarCache.get(playerId);
       if (cached && now - cached.at < TTL_MS) return cached.avatar;
-      let avatar = null;
+      let avatar;
       try {
         const sess = require('../auth').load(playerId);
         avatar = (sess && sess.avatar) || null;
@@ -886,7 +886,7 @@ module.exports = function applyLifecycle(X) {
       const now = Date.now();
       const cached = this._itemsCache.get(playerId);
       if (cached && now - cached.at < TTL_MS) return cached.items;
-      let items = {};
+      let items;
       try {
         const it = require('../items');
         items = it.skinFor(playerId) || {};

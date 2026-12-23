@@ -111,7 +111,7 @@ async function isOfflineDocument(res) {
     ? String(res.headers.get('content-type') || '').toLowerCase()
     : '';
   if (ct && !ct.includes('text/html')) return false;
-  let html = '';
+  let html;
   try { html = await res.clone().text(); } catch (_) { return false; }
   if (!html.trim()) return false;
   return !looksLikeAppShellHtml(html);
@@ -143,7 +143,7 @@ async function offlineNavigationFallback() {
  */
 async function refreshAppShellFromNavigation(url, res) {
   if (!isPageLikePath(url.pathname) || !isCacheableResponse(res) || !isHtmlResponse(res)) return;
-  let html = '';
+  let html;
   try { html = await res.clone().text(); } catch (_) { return; }
   if (!looksLikeAppShellHtml(html)) return;
   await putShell(APP_SHELL_URL, res.clone());

@@ -26,7 +26,6 @@
     const api = deps.api;
     const ensureBoard = deps.ensureBoard;
     const guest = deps.guest;
-    const onSelectPiece = deps.onSelectPiece;
     const toast = deps.toast;
     // 「退出对局」按钮的跳转（确认 + 发 leave + 路由）统一由 play.js 注入——
     // 它还要置 confirmLeave 放行标志，避免离开守卫二次弹确认。

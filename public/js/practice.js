@@ -233,7 +233,7 @@
         } finally {
           if (timer) clearTimeout(timer);
         }
-        let data = null;
+        let data;
         try { data = await res.json(); } catch (_) { data = null; }
         if (!res.ok || !data || data.ok === false || !data.state) {
           const err = new Error((data && data.error) || tr('请求失败，请稍后重试。'));

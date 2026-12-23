@@ -199,7 +199,7 @@ function normalizeItem(raw) {
 
 /** 读外置目录（不存在/损坏 ⇒ 空数组，绝不影响内置目录） */
 function loadExternalItems() {
-  let raw = null;
+  let raw;
   try {
     raw = readJson(CATALOG_FILE, null);
   } catch (_) { return []; }
@@ -237,7 +237,7 @@ function reloadCatalog() {
 
 /** 读外置文件原始列表（未归一），用于就地改写 */
 function loadRawExternal() {
-  let raw = null;
+  let raw;
   try { raw = readJson(CATALOG_FILE, null); } catch (_) { return []; }
   if (Array.isArray(raw)) return raw;
   if (raw && Array.isArray(raw.items)) return raw.items;

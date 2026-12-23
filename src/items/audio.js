@@ -22,6 +22,18 @@ function baseInfo(buf) {
 }
 
 /**
+ * Ogg Vorbis 标识头里的标称码率。新版 music-metadata 返回的是按时长折算的平均码率，
+ * 短促的读秒音会因此远低于编码档位，误触发"码率偏低"提示。
+ */
+function vorbisNominalBitrate(buf) {
+  const i = buf.indexOf('\x01vorbis', 0, 'latin1');
+  // 标识头：7 字节签名 + 版本4 + 声道1 + 采样率4 + 最大码率4 + 标称码率4
+  if (i < 0 || buf.length < i + 24) return null;
+  const n = buf.readInt32LE(i + 20);
+  return n > 0 ? n : null;
+}
+
+/**
  * 读取音频元数据（直接在内存里解析，扩展包无需落临时文件）。
  * @param {Buffer} buf 文件内容
  * @returns {Promise<{ok:true, info:object}|{ok:false, error:string, code:string}>}
@@ -49,7 +61,7 @@ async function probe(buf) {
       codec: f.codec || null,
       sampleRate: Number(f.sampleRate) || null,
       channels: Number(f.numberOfChannels || f.channels) || null,
-      bitrate: Number(f.bitrate) || null,
+      bitrate: (b.kind === 'ogg' && vorbisNominalBitrate(buf)) || Number(f.bitrate) || null,
       durationMs: Math.round(duration * 1000),
     },
   };

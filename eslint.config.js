@@ -4,7 +4,7 @@ const js = require('@eslint/js');
 const globals = require('globals');
 
 const rules = {
-  'no-unused-vars': ['warn', { args: 'none', caughtErrors: 'none' }],
+  'no-unused-vars': ['warn', { args: 'none', caughtErrors: 'none', varsIgnorePattern: '^_' }],
   'no-empty': ['error', { allowEmptyCatch: true }],
   // 现有代码的风格类问题，先记为警告，改到时顺手清
   'no-useless-assignment': 'warn',
@@ -28,5 +28,11 @@ module.exports = [
     files: ['public/**/*.js'],
     languageOptions: { sourceType: 'script', globals: { ...globals.browser, ...globals.serviceworker, ...globals.worker } },
     rules: { ...rules, 'no-undef': 'off', 'no-redeclare': 'off' },
+  },
+  {
+    // 从大页面拆出的模块：依赖全部经 ctx 注入，可以开 no-undef 防漏引用
+    files: ['public/js/{review-analysis,review-palette,review-share,profile-items}.js'],
+    languageOptions: { globals: { global: 'readonly' } },
+    rules: { 'no-undef': 'error' },
   },
 ];

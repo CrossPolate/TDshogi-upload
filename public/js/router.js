@@ -226,7 +226,7 @@
 
   /** 渲染目标 View */
   function render(target, { restoreScroll = false } = {}) {
-    const { viewName, params, hash, path } = target;
+    const { viewName, params, hash } = target;
     const view = views[viewName];
     const box = getOutlet();
     if (!box) return;

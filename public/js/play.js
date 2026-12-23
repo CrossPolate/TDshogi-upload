@@ -228,7 +228,6 @@
       const guest = global.NAV.getGuest();   // 铁律1：替代原 NAV.renderNav('play')（导航由外壳渲染）
       const api = global.API;                // 铁律2：不再 api.connect（外壳持有唯一 WS）
       const $ = (id) => UI.$(id);
-      const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
       // 动态拼接文案（带数字/变量）无法靠 i18n 的 DOM 整段匹配翻译，必须在调用点走 t()
       const tr = (s, vars) => ((global.I18N && global.I18N.t) ? global.I18N.t(s, vars) : s);

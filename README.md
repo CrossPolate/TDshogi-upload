@@ -158,7 +158,7 @@ npm run release:smoke    # 包校验 + 临时目录生产冒烟（npm ci --omit=
 npm run backup           # 升级前备份真实数据（SQLite）
 ```
 
-环境要求：**Node.js 22+**（better-sqlite3 v13 硬性要求）。无需 C++ 编译工具链——
+环境要求：**Node.js 22.12+**（better-sqlite3 v13 硬性要求）。无需 C++ 编译工具链——
 仓库根 `.npmrc` 的 `ignore-scripts=true` 阻止 npm 对自带预编译二进制的包做无谓的 `node-gyp rebuild`。
 
 若 `npm install` 报 node-gyp / gyp ERR，检查 `.npmrc` 是否被改坏；验证依赖健康：
@@ -276,7 +276,7 @@ node -e "const db=require('better-sqlite3')(':memory:');db.exec('create table t(
 
 ## WebSocket 协议
 
-连接：`ws://<host>/ws?guest=<guestId|accountToken>`
+连接：`ws://<host>/ws`，子协议 `['tdshogi', 'guest.<guestId|accountToken>', 'key.<持有证明>']`（`key.` 可省略；旧的 `?guest=&key=` 查询参数仍兼容）
 
 客户端消息：`create_room {timeControl?,isPrivate?,password?,handicap?}` `join_room {code}` `quick_match`
 `cancel_match` `move {usi}` `resign`
@@ -382,4 +382,4 @@ node -e "const db=require('better-sqlite3')(':memory:');db.exec('create table t(
 
 ## License
 
-MIT
+MIT（见 `LICENSE`）。`public/engine/` 内的 Fairy-Stockfish 单独按 GPL-3.0 授权，见 `public/engine/README.md`。

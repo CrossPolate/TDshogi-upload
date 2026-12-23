@@ -1,6 +1,6 @@
 # TDShogi 维护说明
 
-在线将棋对战平台。Node 22+（见 `.nvmrc`），Express + ws 单进程，SQLite；前端原生 JS 单页应用。
+在线将棋对战平台。Node 22.12+（见 `.nvmrc`），Express + ws 单进程，SQLite；前端原生 JS 单页应用。
 功能与环境变量见 `README.md`，部署见 `DEPLOY.md`。
 
 ## 常用命令
@@ -20,6 +20,9 @@ npm run pack -- app    # 改了 public/js 后必须运行
 - 新增页面脚本要登记到 `scripts/pack.js` 的 `FILES`。
 - 新功能挂在 `FEATURE_*` 开关后（`src/features.js`），默认全关。本地调试时按需设环境变量。
 - 新增 WebSocket 客户端消息要同步 `src/messages.js` 的 `C2S`。
+- 前端请求的身份放请求头（`x-admin-token` / `x-account-token` / `x-guest-id`），WebSocket 放子协议；不要放网址。
+  服务端仍接受旧的查询参数，仅为兼容。
+- `review-*.js`、`profile-items.js` 的依赖经 `init(ctx)` 注入，eslint 对它们开了 `no-undef`。
 - 运行数据在 `data/`、`public/uploads/`，不进 git。
 - `public/engine/` 是 GPL-3.0 的 Fairy-Stockfish，已提交进仓库。
 

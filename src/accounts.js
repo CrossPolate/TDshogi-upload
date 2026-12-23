@@ -248,7 +248,7 @@ function verifyToken(token) {
   if (typeof sig !== 'string' || !/^[0-9a-f]{64}$/.test(sig) || sig.length !== expected.length) {
     return null;
   }
-  let same = false;
+  let same;
   try {
     same = crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'));
   } catch (_) {

@@ -115,6 +115,11 @@ function resolveAccount(req) {
   try { return accounts.verifyToken(String(raw)) || null; } catch (_) { return null; }
 }
 
+/** 读接口的游客身份：`x-guest-id` 头优先，`?guest=` 仅为兼容旧页面 */
+function guestOf(req) {
+  return (req.headers && req.headers['x-guest-id']) || req.query.guest;
+}
+
 /** 文件名清洗：去掉路径分隔与危险字符 */
 function sanitize(s) {
   return String(s || '').replace(/[\\/:*?"<>|\r\n]/g, '_').slice(0, 20) || '无名';
@@ -132,4 +137,4 @@ function checkAdmin(req) {
   return admin.verify(token) ? token : null;
 }
 
-module.exports = { protocol, VERSION, resolvePlayer, resolveOwner, resolveOwnerWrite, resolveAccount, sanitize, checkAdmin };
+module.exports = { protocol, VERSION, resolvePlayer, resolveOwner, resolveOwnerWrite, resolveAccount, guestOf, sanitize, checkAdmin };

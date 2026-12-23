@@ -6,7 +6,7 @@
 本平台是**单进程 Node.js 常驻服务**（Express REST + ws WebSocket 同端口），依赖：
 - 常驻进程（对局状态、WebSocket 长连接、棋钟 tick）
 - 可写文件系统（`data/` 目录落盘棋谱、会话、评级；`public/uploads/` 落盘管理员上传素材）
-- Node.js 22+ 运行时（better-sqlite3 v13 硬性要求，npm install 会因 engines 不符直接报错）
+- Node.js 22.12+ 运行时（better-sqlite3 v13 硬性要求，npm install 会因 engines 不符直接报错）
 
 > ⚠️ 因此它**不是纯静态站**，部署目标必须是能运行 Node.js 常驻进程的服务器（云主机 / VPS / Docker / PaaS）。
 

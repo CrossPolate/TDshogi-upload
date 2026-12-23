@@ -467,7 +467,6 @@
   // ⚠️ 2026-10-21 商城化：代码不再内置任何 BGM；默认三轨 null（静音）。
   // 素材缺失/自动播放被拦 → **静音**，不再合成 ambient pad。
   // ==================================================================
-  const BGM_GAIN = 0.35;   // BGM 基准音量（再乘用户百分比）
 
   let bgmEl = null;        // 当前 <audio>（素材路径）
   let bgmUrl = null;       // 当前素材 URL（切换/判等用）
@@ -976,8 +975,8 @@
     };
 
     try {
-      const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-      fetch('/api/items/bgm-roles' + qs)
+      const opts = token ? { headers: { 'x-account-token': token } } : {};
+      fetch('/api/items/bgm-roles', opts)
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
           if (!d || !d.ok) return;

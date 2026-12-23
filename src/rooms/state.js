@@ -122,7 +122,7 @@ module.exports = function applyState(X) {
       const n = (room.game.moves || []).length;
       const c = room._kifCache;
       if (c && c.sfen === sfen && c.n === n) return c.kif;
-      let kif = [];
+      let kif;
       try {
         const { movesToKif } = require('../records');
         kif = movesToKif(sfen, room.game.moves || []);

@@ -50,7 +50,7 @@
     }
 
     async function apiGet(path) {
-      const res = await fetch(`${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(getToken() || '')}`);
+      const res = await fetch(path, { headers: { 'x-admin-token': getToken() || '' } });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.ok === false) throw new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
       return data;

@@ -251,7 +251,7 @@
   let renderedIdentityId = null; // 本标签当前"已渲染 / 已连接"的身份 id，用于判断身份是否变了
   function onStorageSync(e) {
     if (e && e.key && e.key !== GUEST_KEY) return; // 只关心身份键（主题 / 管理员键无关）
-    let next = null;
+    let next;
     try { next = JSON.parse(localStorage.getItem(GUEST_KEY)); } catch (_) { return; }
     if (!next || !next.id) return;
     if (renderedIdentityId === null) { renderedIdentityId = next.id; return; } // 还没渲染：交给 renderNav

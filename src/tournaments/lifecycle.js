@@ -526,8 +526,8 @@ function startMatch(playerId, spec) {
   if (!t) return { ok: false, error: '赛事不存在' };
   if (normalizeStatus(t.status) !== 'playing') return { ok: false, error: '赛事不在进行中' };
 
-  let players = null;
-  let commit = null;
+  let players;
+  let commit;
 
   if (['swiss', 'round-robin'].includes(t.format || 'single-elimination')) {
     const rec = (t.rounds || []).find((r) => r.round === s.round);
