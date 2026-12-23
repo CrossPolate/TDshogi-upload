@@ -85,7 +85,7 @@
           <span>🔒 私人房间 <span style="color:var(--text-dim);font-size:12px;">（不计 ELO · 设了密码才需密码加入）</span></span>
         </label>
         <div id="roomPasswordWrap" style="display:none;margin:0 0 14px;">
-          <input class="input" id="roomPassword" type="password" placeholder="房间密码（4-8 位，可留空表示不设密码）" maxlength="8" style="width:100%;">
+          <input class="input" id="roomPassword" type="password" autocomplete="new-password" placeholder="房间密码（4-8 位，可留空表示不设密码）" maxlength="8" style="width:100%;">
         </div>
 
         <button class="btn btn-ghost btn-lg" id="btnCreateRoom" style="width:100%;">创建房间</button>
@@ -104,7 +104,7 @@
         <input class="input" id="joinCode" placeholder="AB3X7Q" maxlength="6" autocomplete="off" spellcheck="false" autocapitalize="characters">
         <!-- 私人房间密码：仅在服务端回「需要密码」后出现（PLAN §T2），平时不占版面 -->
         <div id="joinPasswordWrap" style="display:none;margin-bottom:12px;">
-          <input class="input" id="joinPassword" type="password" placeholder="该房间需要密码" maxlength="8" style="width:100%;">
+          <input class="input" id="joinPassword" type="password" autocomplete="off" placeholder="该房间需要密码" maxlength="8" style="width:100%;">
         </div>
         <div class="dojo-line">
         <button class="btn btn-primary btn-lg" id="btnJoinRoom">加入房间</button>

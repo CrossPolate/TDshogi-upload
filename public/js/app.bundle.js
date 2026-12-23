@@ -5235,7 +5235,7 @@
  *  - 事件订阅（on(type, handler)）
  *  - REST 请求工具（get/post）
  *
- * WS 路径：ws(s)://host/ws?guest=<guestId>
+ * WS 路径：ws(s)://host/ws（身份由连接后的首条 `auth` 消息提供）
  */
 (function (global) {
   // 离线消息队列上限：避免长时间断线时消息无限增长（旧实现无上限）。
@@ -5327,6 +5327,19 @@
       this.scheduleReconnect(this.guestId);
     }
 
+    /** 身份放在消息里而不是网址或请求头，避免写进代理访问日志 */
+    _sendAuth(ws) {
+      let key = null;
+      // B1：游客持有证明（非口令，仅作会话归属校验）。账号身份时服务端会忽略它。
+      try {
+        const g = global.NAV && global.NAV.getGuest && global.NAV.getGuest();
+        key = (g && g.key) || null;
+      } catch (_) { /* 取不到就不带（老数据首次也会由 getGuest 惰性补发） */ }
+      try {
+        ws.send(JSON.stringify({ type: 'auth', data: { guestId: this.guestId || null, key } }));
+      } catch (_) { /* 发送失败时服务端会因认证超时关闭，走正常重连 */ }
+    }
+
     _flushQueue() {
       if (!this.isConnected() || !this.messageQueue.length) return;
       const q = this.messageQueue;
@@ -5355,17 +5368,9 @@
       this._bindNetwork();
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       const url = `${proto}://${location.host}/ws`;
-      // 身份走子协议而不是查询参数，避免写进反向代理访问日志
-      const protocols = ['tdshogi', `guest.${encodeURIComponent(this.guestId)}`];
-      // B1：带上游客持有证明（非口令，仅作会话归属校验）。
-      // 账号身份（token）时服务端会忽略它；游客身份则用于首次绑定 secret / 后续改名换头像校验。
-      try {
-        const g = global.NAV && global.NAV.getGuest && global.NAV.getGuest();
-        if (g && g.key) protocols.push(`key.${encodeURIComponent(g.key)}`);
-      } catch (_) { /* 取不到就不带（老数据首次也会由 getGuest 惰性补发） */ }
       let ws;
       try {
-        ws = new WebSocket(url, protocols);
+        ws = new WebSocket(url);
       } catch (_) {
         // 旧实现在这里静默 return → 永不重试、页面无任何反馈。改为走统一断线/重连流程。
         this.connected = false;
@@ -5385,6 +5390,8 @@
       ws.onopen = () => {
         if (this.ws !== ws) return;
         this._clearConnectTimer();
+        // 必须是本连接的第一条消息，早于 emit('open') 与离线队列
+        this._sendAuth(ws);
         this.connected = true;
         this.lastMessageAt = Date.now();
         const reconnected = this._everOpened || this.reconnectAttempts > 0;
@@ -9226,7 +9233,7 @@
           <span>🔒 私人房间 <span style="color:var(--text-dim);font-size:12px;">（不计 ELO · 设了密码才需密码加入）</span></span>
         </label>
         <div id="roomPasswordWrap" style="display:none;margin:0 0 14px;">
-          <input class="input" id="roomPassword" type="password" placeholder="房间密码（4-8 位，可留空表示不设密码）" maxlength="8" style="width:100%;">
+          <input class="input" id="roomPassword" type="password" autocomplete="new-password" placeholder="房间密码（4-8 位，可留空表示不设密码）" maxlength="8" style="width:100%;">
         </div>
 
         <button class="btn btn-ghost btn-lg" id="btnCreateRoom" style="width:100%;">创建房间</button>
@@ -9245,7 +9252,7 @@
         <input class="input" id="joinCode" placeholder="AB3X7Q" maxlength="6" autocomplete="off" spellcheck="false" autocapitalize="characters">
         <!-- 私人房间密码：仅在服务端回「需要密码」后出现（PLAN §T2），平时不占版面 -->
         <div id="joinPasswordWrap" style="display:none;margin-bottom:12px;">
-          <input class="input" id="joinPassword" type="password" placeholder="该房间需要密码" maxlength="8" style="width:100%;">
+          <input class="input" id="joinPassword" type="password" autocomplete="off" placeholder="该房间需要密码" maxlength="8" style="width:100%;">
         </div>
         <div class="dojo-line">
         <button class="btn btn-primary btn-lg" id="btnJoinRoom">加入房间</button>
@@ -12927,20 +12934,20 @@
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;" class="account-grid">
             <!-- 注册 -->
-            <div>
+            <form id="registerForm">
               <div style="font-size:14px;font-weight:700;margin-bottom:10px;color:var(--gold-light);">注册新账号</div>
-              <input class="input" id="regUsername" placeholder="用户名（2-16 字符）" style="margin-bottom:8px;">
-              <input type="password" class="input" id="regPassword" placeholder="密码（至少 8 位）" style="margin-bottom:8px;">
-              <input type="password" class="input" id="regPassword2" placeholder="确认密码" style="margin-bottom:8px;">
-              <button class="btn btn-primary" id="btnRegister" style="width:100%;">注册并保留游客数据</button>
-            </div>
+              <input class="input" id="regUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="用户名（2-16 字符）" style="margin-bottom:8px;">
+              <input type="password" class="input" id="regPassword" name="new-password" autocomplete="new-password" placeholder="密码（至少 8 位）" style="margin-bottom:8px;">
+              <input type="password" class="input" id="regPassword2" name="confirm-password" autocomplete="new-password" placeholder="确认密码" style="margin-bottom:8px;">
+              <button class="btn btn-primary" id="btnRegister" type="submit" style="width:100%;">注册并保留游客数据</button>
+            </form>
             <!-- 登录 -->
-            <div>
+            <form id="loginForm">
               <div style="font-size:14px;font-weight:700;margin-bottom:10px;color:var(--gold-light);">已有账号登录</div>
-              <input class="input" id="loginUsername" placeholder="用户名" style="margin-bottom:8px;">
-              <input type="password" class="input" id="loginPassword" placeholder="密码" style="margin-bottom:8px;">
-              <button class="btn btn-ghost" id="btnLogin" style="width:100%;">登录</button>
-            </div>
+              <input class="input" id="loginUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="用户名" style="margin-bottom:8px;">
+              <input type="password" class="input" id="loginPassword" name="current-password" autocomplete="current-password" placeholder="密码" style="margin-bottom:8px;">
+              <button class="btn btn-ghost" id="btnLogin" type="submit" style="width:100%;">登录</button>
+            </form>
           </div>
         </div>
 
@@ -12964,13 +12971,13 @@
           </div>
           <div id="accountSecurityRow" style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px;">
             <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px;">修改密码</div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <input class="input" id="pwCurrent" type="password" placeholder="当前密码" style="max-width:160px;">
-              <input class="input" id="pwNew" type="password" placeholder="新密码（至少 8 位）" style="max-width:190px;">
-              <input class="input" id="pwConfirm" type="password" placeholder="确认新密码" style="max-width:160px;">
-              <button class="btn btn-ghost btn-sm" id="btnChangePassword" type="button">更新密码</button>
+            <form id="passwordForm" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <input class="input" id="pwCurrent" type="password" name="current-password" autocomplete="current-password" placeholder="当前密码" style="max-width:160px;">
+              <input class="input" id="pwNew" type="password" name="new-password" autocomplete="new-password" placeholder="新密码（至少 8 位）" style="max-width:190px;">
+              <input class="input" id="pwConfirm" type="password" name="confirm-password" autocomplete="new-password" placeholder="确认新密码" style="max-width:160px;">
+              <button class="btn btn-ghost btn-sm" id="btnChangePassword" type="submit">更新密码</button>
               <button class="btn btn-ghost btn-sm" id="btnLogoutAll" type="button" style="color:var(--red-light);">退出所有设备</button>
-            </div>
+            </form>
           </div>
         </div>
       </div>
@@ -13363,7 +13370,8 @@
 
       // ---- 注册 ----
       // 失败原因用 `UI.alert` 弹窗展示（toast 2.5s 就没，用户读不到「密码至少 8 位」这类文案）
-      on($('btnRegister'), 'click', async () => {
+      on($('registerForm'), 'submit', async (e) => {
+        e.preventDefault();
         const username = $('regUsername').value.trim();
         const password = $('regPassword').value;
         const password2 = $('regPassword2').value;
@@ -13396,7 +13404,8 @@
       });
 
       // ---- 登录 ----
-      on($('btnLogin'), 'click', async () => {
+      on($('loginForm'), 'submit', async (e) => {
+        e.preventDefault();
         const username = $('loginUsername').value.trim();
         const password = $('loginPassword').value;
         if (!username || !password) return UI.alert('登录失败', '请填写用户名和密码');
@@ -13434,7 +13443,8 @@
       });
 
       // ---- 修改密码 / 退出所有设备 ----
-      on($('btnChangePassword'), 'click', async () => {
+      on($('passwordForm'), 'submit', async (e) => {
+        e.preventDefault();
         const currentPassword = $('pwCurrent').value;
         const newPassword = $('pwNew').value;
         if (!currentPassword || !newPassword) return UI.alert('修改密码', '请填写当前密码和新密码');
@@ -14403,14 +14413,14 @@
         <input class="input" id="resetIdentifier" placeholder="用户名或邮箱" style="margin-bottom:10px;">
         <button class="btn btn-primary" id="btnForgot" style="width:100%;">发送重置邮件</button>
       </div>
-      <div id="resetWithToken" style="display:${token ? 'block' : 'none'};">
+      <form id="resetWithToken" style="display:${token ? 'block' : 'none'};">
         <div style="font-size:12px;color:var(--text-dim);line-height:1.8;margin-bottom:12px;">
           设置新密码。提交后该账号所有旧会话会立即失效。
         </div>
-        <input type="password" class="input" id="resetPassword" placeholder="新密码（至少 8 位）" style="margin-bottom:10px;">
-        <input type="password" class="input" id="resetPassword2" placeholder="确认新密码" style="margin-bottom:10px;">
-        <button class="btn btn-primary" id="btnReset" style="width:100%;">设置新密码</button>
-      </div>
+        <input type="password" class="input" id="resetPassword" name="new-password" autocomplete="new-password" placeholder="新密码（至少 8 位）" style="margin-bottom:10px;">
+        <input type="password" class="input" id="resetPassword2" name="confirm-password" autocomplete="new-password" placeholder="确认新密码" style="margin-bottom:10px;">
+        <button class="btn btn-primary" id="btnReset" type="submit" style="width:100%;">设置新密码</button>
+      </form>
       <div id="resetMsg" role="status" aria-live="polite" style="margin-top:12px;font-size:12px;color:var(--gold-light);line-height:1.7;"></div>
       <div style="margin-top:16px;"><a class="btn btn-ghost btn-sm" href="index.html">返回首页</a></div>
     </div>
@@ -14428,11 +14438,11 @@
         el.textContent = text;
         el.style.color = err ? 'var(--red-light)' : 'var(--gold-light)';
       };
-      const on = (id, fn) => {
+      const on = (id, fn, type = 'click') => {
         const el = $(id);
         if (!el) return;
-        el.addEventListener('click', fn);
-        teardown.push(() => el.removeEventListener('click', fn));
+        el.addEventListener(type, fn);
+        teardown.push(() => el.removeEventListener(type, fn));
       };
 
       on('btnForgot', async () => {
@@ -14450,7 +14460,8 @@
         } catch (_) { msg('发送失败，请稍后重试', true); }
       });
 
-      on('btnReset', async () => {
+      on('resetWithToken', async (e) => {
+        e.preventDefault();
         const p1 = (($('resetPassword') && $('resetPassword').value) || '');
         const p2 = (($('resetPassword2') && $('resetPassword2').value) || '');
         if (!p1 || p1 !== p2) return msg('两次密码不一致', true);
@@ -14481,7 +14492,7 @@
           const t = setTimeout(() => global.Router.navigate('profile.html'), 800);
           teardown.push(() => clearTimeout(t));
         } catch (_) { msg('重置失败，请稍后重试', true); }
-      });
+      }, 'submit');
     },
     unmount() {
       (this._teardown || []).forEach((fn) => { try { fn(); } catch (_) {} });
@@ -21173,7 +21184,8 @@ function showResult(st) {
     }
 
     // ---- 登录 / 登出 ----
-    on($('btnAdminLogin'), 'click', () => {
+    on($('adminLoginCard'), 'submit', (e) => {
+      e.preventDefault();
       const pwEl = $('adminPassword');
       const password = pwEl ? pwEl.value : '';
       if (!password) return toast('请输入管理密码');
@@ -24388,12 +24400,12 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
     -->
 
     <!-- 管理员未登录时 -->
-    <div class="card" id="adminLoginCard" style="max-width:420px;padding:28px;">
+    <form class="card" id="adminLoginCard" style="max-width:420px;padding:28px;">
       <div class="section-title">管理员登录</div>
       <div style="font-size:13px;color:var(--text-dim);margin:10px 0 16px;">请输入管理密码以访问全部棋谱与用户数据</div>
-      <input type="password" class="input" id="adminPassword" placeholder="管理密码" style="width:100%;">
-      <button class="btn btn-primary" id="btnAdminLogin" style="margin-top:14px;width:100%;">登录</button>
-    </div>
+      <input type="password" class="input" id="adminPassword" name="password" autocomplete="current-password" placeholder="管理密码" style="width:100%;">
+      <button class="btn btn-primary" id="btnAdminLogin" type="submit" style="margin-top:14px;width:100%;">登录</button>
+    </form>
 
     <!-- 管理员已登录 -->
     <div id="adminPanel" style="display:none;">

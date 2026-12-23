@@ -32,10 +32,8 @@ const { checkAdmin, protocol } = require('./context');
  *  - `X-Content-Type-Options: nosniff` —— 禁止浏览器猜类型（挡"上传的 .png 其实是 HTML"这类）；
  *  - `X-Frame-Options` + `frame-ancestors` —— 防点击劫持（管理后台尤其需要）；
  *  - `Referrer-Policy` —— 跨站时不泄露完整 URL（对局/复盘页 URL 里带 room/record id）；
- *  - `Content-Security-Policy` —— ⚠️ 保留 `'unsafe-inline'` 是**被迫的**：
- *    页面里有大量 inline `onclick` / `style`（历史写法），一旦收紧会直接打挂整个前端。
- *    现阶段它的实际价值是**兜住外链脚本**：`script-src` 只允许本站。
- *    等 inline 写法清理干净后，再把 `'unsafe-inline'` 去掉（那时 CSP 才真正形成防线）。
+ *  - `Content-Security-Policy` —— `script-src` 只允许本站文件，**不允许内联脚本和 `onclick=` 之类的内联事件**；
+ *    新代码要用 `addEventListener` 或 `UI.onAction`。`style-src` 仍保留 `'unsafe-inline'`（页面里有大量 inline `style`）。
  */
 function securityHeaders(req, res, next) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -47,7 +45,7 @@ function securityHeaders(req, res, next) {
   res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
   res.setHeader('Content-Security-Policy', [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+    "script-src 'self' 'wasm-unsafe-eval'",
     // ⚠️ Google Fonts 必须显式放行：`public/css/style.css` 用 `@import` 引了
     // Noto Serif SC / Noto Sans SC。收紧 CSP 时漏掉这两个 host，字体会**静默回退到系统字体**
     // —— 没有任何报错，只是全站排版悄悄变了样（本次就是这样被发现的）。

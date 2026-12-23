@@ -79,12 +79,12 @@
     -->
 
     <!-- 管理员未登录时 -->
-    <div class="card" id="adminLoginCard" style="max-width:420px;padding:28px;">
+    <form class="card" id="adminLoginCard" style="max-width:420px;padding:28px;">
       <div class="section-title">管理员登录</div>
       <div style="font-size:13px;color:var(--text-dim);margin:10px 0 16px;">请输入管理密码以访问全部棋谱与用户数据</div>
-      <input type="password" class="input" id="adminPassword" placeholder="管理密码" style="width:100%;">
-      <button class="btn btn-primary" id="btnAdminLogin" style="margin-top:14px;width:100%;">登录</button>
-    </div>
+      <input type="password" class="input" id="adminPassword" name="password" autocomplete="current-password" placeholder="管理密码" style="width:100%;">
+      <button class="btn btn-primary" id="btnAdminLogin" type="submit" style="margin-top:14px;width:100%;">登录</button>
+    </form>
 
     <!-- 管理员已登录 -->
     <div id="adminPanel" style="display:none;">

@@ -348,8 +348,6 @@ const wss = new WebSocketServer({
   // 也就几十字节（走法/聊天/建房参数），64 KB 已经宽得离谱。留着默认值等于给"发一个巨大帧
   // 把内存吃满"留门（限流只限制**频率**，不限制**单帧体积**）。
   maxPayload: 64 * 1024,
-  // 只回显固定名称；ws 默认回第一个子协议，绝不能把携带凭证的那几项写进响应头
-  handleProtocols: (protocols) => (protocols.has('tdshogi') ? 'tdshogi' : false),
   // IP 封禁的**第二个生效点**（PLAN §X4）：在握手阶段就拒绝。
   //
   // ⚠️ 少了这里就是**假封禁**：WS 才是对局主通道，只挡 HTTP 的话，
@@ -390,6 +388,8 @@ const wss = new WebSocketServer({
  */
 const WS_MAX_CONN_PER_IP = Math.max(1, Number(process.env.WS_MAX_CONN_PER_IP) || 60);
 const wsConnsByIp = new Map();
+/** 连上后多久内必须发出认证消息，超时关闭（防止只占连接不认证） */
+const WS_AUTH_TIMEOUT_MS = 10000;
 
 wss.on('connection', (ws, req) => {
   // ⚠️⚠️ 握手回调**必须整体兜住异常**（2026-09-21 安全审查 P0-1，已实测复现）：
@@ -420,21 +420,39 @@ wss.on('connection', (ws, req) => {
   ws.on('close', release);
   ws.on('error', release);
 
+  // 身份由连接后的**第一条消息** `{type:'auth', data:{guestId, key}}` 提供：
+  // 网址和握手请求头都可能被反向代理记进日志，凭证两处都不放。
+  const reject = (reason) => { try { ws.close(1008, reason); } catch (_) { /* 忽略 */ } };
+  const str = (v) => (typeof v === 'string' && v ? v : null);
+  const enter = (guestId, key) => {
+    // 传入客户端 IP/UA（PLAN §K1：登录记录与管理员审计的数据来源）；
+    // key 是游客持有证明（B1，非口令，仅作会话归属校验）
+    protocol.handleConnection(ws, guestId, Object.assign(netInfo.clientInfo(req), { key }));
+  };
+
   try {
-    // 身份优先走 Sec-WebSocket-Protocol（不进访问日志）；查询参数仅为兼容旧页面。
-    // 解析 guestId。⚠️ **不信任 Host**：畸形 Host 会让 new URL 抛错，
+    // 查询参数仅为兼容仍在运行旧脚本的页面。
+    // ⚠️ **不信任 Host**：畸形 Host 会让 new URL 抛错，
     // 而 Host 在这里只用来凑基地址（req.url 本身是绝对路径），固定 localhost 即可。
     const url = new URL(req.url, 'http://localhost');
-    const offered = String(req.headers['sec-websocket-protocol'] || '').split(',').map((p) => p.trim());
-    const fromProtocol = (prefix) => {
-      const hit = offered.find((p) => p.startsWith(prefix));
-      return hit ? hit.slice(prefix.length) : null;
-    };
-    const guestId = fromProtocol('guest.') || url.searchParams.get('guest') || null;
-    // B1：游客持有证明（非口令，仅作会话归属校验）
-    const key = fromProtocol('key.') || url.searchParams.get('key') || null;
-    // 传入客户端 IP/UA（PLAN §K1：登录记录与管理员审计的数据来源）
-    protocol.handleConnection(ws, guestId, Object.assign(netInfo.clientInfo(req), { key }));
+    if (url.searchParams.get('guest')) {
+      enter(url.searchParams.get('guest'), url.searchParams.get('key') || null);
+      return;
+    }
+    const timer = setTimeout(() => reject('auth timeout'), WS_AUTH_TIMEOUT_MS);
+    ws.once('close', () => clearTimeout(timer));
+    ws.once('message', (raw) => {
+      clearTimeout(timer);
+      try {
+        const msg = JSON.parse(raw);
+        if (!msg || msg.type !== 'auth') { reject('auth required'); return; }
+        const data = msg.data || {};
+        enter(str(data.guestId), str(data.key));
+      } catch (err) {
+        log.warn('ws', 'WS 认证消息无法处理，关闭该连接', { err: err && err.message });
+        reject('bad auth');
+      }
+    });
   } catch (err) {
     log.error('ws', 'WS 握手异常，仅拒绝该连接', { err: err && err.message });
     try { ws.close(); } catch (_) { /* 忽略 */ }

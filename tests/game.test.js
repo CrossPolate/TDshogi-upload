@@ -19,7 +19,8 @@ const freePort = () => new Promise((resolve) => {
 async function client(port, id, { legacy = false } = {}) {
   const base = `ws://127.0.0.1:${port}/ws`;
   // legacy：旧页面仍把身份放在查询参数里，保持兼容
-  const ws = legacy ? new WebSocket(`${base}?guest=${id}`) : new WebSocket(base, ['tdshogi', `guest.${id}`]);
+  const ws = legacy ? new WebSocket(`${base}?guest=${id}`) : new WebSocket(base);
+  if (!legacy) ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', data: { guestId: id } }));
   const inbox = [];
   let wake = () => {};
   ws.onmessage = (e) => { inbox.push(JSON.parse(e.data)); wake(); };
@@ -32,11 +33,10 @@ async function client(port, id, { legacy = false } = {}) {
   }
   const { playerId } = await next('hello');
   assert.strictEqual(playerId, id);
-  assert.strictEqual(ws.protocol, legacy ? '' : 'tdshogi', '不能回显携带凭证的子协议');
   return { next, send: (type, data) => ws.send(JSON.stringify({ type, data })), close: () => ws.close() };
 }
 
-test('两名游客可以建房、走子、认输', { timeout: 30000 }, async (t) => {
+test('两名游客可以建房、走子、认输；未认证的连接被拒', { timeout: 30000 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdshogi-game-'));
   const port = await freePort();
   const child = spawn(process.execPath, ['server.js'], {
@@ -64,6 +64,11 @@ test('两名游客可以建房、走子、认输', { timeout: 30000 }, async (t)
   const a = await client(port, 'a'.repeat(24));
   const b = await client(port, 'b'.repeat(24), { legacy: true });
   clients.push(a, b);
+
+  const stranger = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  stranger.onopen = () => stranger.send(JSON.stringify({ type: 'create_room', data: {} }));
+  const closed = await new Promise((r) => { stranger.onclose = r; });
+  assert.strictEqual(closed.code, 1008);
 
   a.send('create_room', { timeControl: '10:00' });
   const { code } = await a.next('room_created');

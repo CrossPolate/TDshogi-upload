@@ -41,4 +41,8 @@ test('服务能启动并通过探针', { timeout: 30000 }, async (t) => {
   for (const p of ['/healthz', '/api/home', '/play', '/js/app.bundle.js']) {
     assert.strictEqual((await fetch(base + p)).status, 200, p);
   }
+
+  const csp = (await fetch(base + '/')).headers.get('content-security-policy');
+  const scriptSrc = csp.split(';').find((d) => d.trim().startsWith('script-src'));
+  assert.ok(!scriptSrc.includes("'unsafe-inline'"), scriptSrc);
 });

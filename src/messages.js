@@ -22,7 +22,10 @@
  */
 'use strict';
 
-/** 客户端 → 服务端消息类型（`msg.type` 的取值全集） */
+/**
+ * 客户端 → 服务端消息类型（`msg.type` 的取值全集）。
+ * 例外：连接后的首条 `auth` 消息由 server.js 在进入协议层之前处理，不在此列。
+ */
 const C2S = {
   CREATE_ROOM: 'create_room',
   JOIN_ROOM: 'join_room',

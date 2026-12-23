@@ -54,20 +54,20 @@
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;" class="account-grid">
             <!-- 注册 -->
-            <div>
+            <form id="registerForm">
               <div style="font-size:14px;font-weight:700;margin-bottom:10px;color:var(--gold-light);">注册新账号</div>
-              <input class="input" id="regUsername" placeholder="用户名（2-16 字符）" style="margin-bottom:8px;">
-              <input type="password" class="input" id="regPassword" placeholder="密码（至少 8 位）" style="margin-bottom:8px;">
-              <input type="password" class="input" id="regPassword2" placeholder="确认密码" style="margin-bottom:8px;">
-              <button class="btn btn-primary" id="btnRegister" style="width:100%;">注册并保留游客数据</button>
-            </div>
+              <input class="input" id="regUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="用户名（2-16 字符）" style="margin-bottom:8px;">
+              <input type="password" class="input" id="regPassword" name="new-password" autocomplete="new-password" placeholder="密码（至少 8 位）" style="margin-bottom:8px;">
+              <input type="password" class="input" id="regPassword2" name="confirm-password" autocomplete="new-password" placeholder="确认密码" style="margin-bottom:8px;">
+              <button class="btn btn-primary" id="btnRegister" type="submit" style="width:100%;">注册并保留游客数据</button>
+            </form>
             <!-- 登录 -->
-            <div>
+            <form id="loginForm">
               <div style="font-size:14px;font-weight:700;margin-bottom:10px;color:var(--gold-light);">已有账号登录</div>
-              <input class="input" id="loginUsername" placeholder="用户名" style="margin-bottom:8px;">
-              <input type="password" class="input" id="loginPassword" placeholder="密码" style="margin-bottom:8px;">
-              <button class="btn btn-ghost" id="btnLogin" style="width:100%;">登录</button>
-            </div>
+              <input class="input" id="loginUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="用户名" style="margin-bottom:8px;">
+              <input type="password" class="input" id="loginPassword" name="current-password" autocomplete="current-password" placeholder="密码" style="margin-bottom:8px;">
+              <button class="btn btn-ghost" id="btnLogin" type="submit" style="width:100%;">登录</button>
+            </form>
           </div>
         </div>
 
@@ -91,13 +91,13 @@
           </div>
           <div id="accountSecurityRow" style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px;">
             <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px;">修改密码</div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <input class="input" id="pwCurrent" type="password" placeholder="当前密码" style="max-width:160px;">
-              <input class="input" id="pwNew" type="password" placeholder="新密码（至少 8 位）" style="max-width:190px;">
-              <input class="input" id="pwConfirm" type="password" placeholder="确认新密码" style="max-width:160px;">
-              <button class="btn btn-ghost btn-sm" id="btnChangePassword" type="button">更新密码</button>
+            <form id="passwordForm" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <input class="input" id="pwCurrent" type="password" name="current-password" autocomplete="current-password" placeholder="当前密码" style="max-width:160px;">
+              <input class="input" id="pwNew" type="password" name="new-password" autocomplete="new-password" placeholder="新密码（至少 8 位）" style="max-width:190px;">
+              <input class="input" id="pwConfirm" type="password" name="confirm-password" autocomplete="new-password" placeholder="确认新密码" style="max-width:160px;">
+              <button class="btn btn-ghost btn-sm" id="btnChangePassword" type="submit">更新密码</button>
               <button class="btn btn-ghost btn-sm" id="btnLogoutAll" type="button" style="color:var(--red-light);">退出所有设备</button>
-            </div>
+            </form>
           </div>
         </div>
       </div>
@@ -490,7 +490,8 @@
 
       // ---- 注册 ----
       // 失败原因用 `UI.alert` 弹窗展示（toast 2.5s 就没，用户读不到「密码至少 8 位」这类文案）
-      on($('btnRegister'), 'click', async () => {
+      on($('registerForm'), 'submit', async (e) => {
+        e.preventDefault();
         const username = $('regUsername').value.trim();
         const password = $('regPassword').value;
         const password2 = $('regPassword2').value;
@@ -523,7 +524,8 @@
       });
 
       // ---- 登录 ----
-      on($('btnLogin'), 'click', async () => {
+      on($('loginForm'), 'submit', async (e) => {
+        e.preventDefault();
         const username = $('loginUsername').value.trim();
         const password = $('loginPassword').value;
         if (!username || !password) return UI.alert('登录失败', '请填写用户名和密码');
@@ -561,7 +563,8 @@
       });
 
       // ---- 修改密码 / 退出所有设备 ----
-      on($('btnChangePassword'), 'click', async () => {
+      on($('passwordForm'), 'submit', async (e) => {
+        e.preventDefault();
         const currentPassword = $('pwCurrent').value;
         const newPassword = $('pwNew').value;
         if (!currentPassword || !newPassword) return UI.alert('修改密码', '请填写当前密码和新密码');
