@@ -50,12 +50,20 @@ function getItem(itemId) {
  * ⚠️ 2026-10-12：附带 `equipSlot`（来自 slotForItem，槽位的**唯一真相源**）——
  * 前端展示"装备到 XX"与发请求都读它，不再自己推导（双真相源是 BAD_SLOT 类缺陷的温床）。 */
 function catalog() {
-  return getCatalog().map((it) => ({ ...it, equipSlot: slotForItem(it) }));
+  return getCatalog().map((it) => ({ ...it, equipSlot: slotForItem(it), equipSlots: equipSlotsFor(it) }));
 }
 
 /** 公开目录：仅已发布的商品（草稿只在管理端可见；素材可公开预览） */
 function publicCatalog() {
-  return getCatalog().filter(isPublished).map((it) => ({ ...it, equipSlot: slotForItem(it) }));
+  return getCatalog().filter(isPublished).map((it) => ({ ...it, equipSlot: slotForItem(it), equipSlots: equipSlotsFor(it) }));
+}
+
+/** 该道具可装备的全部槽位：BGM 可装到任意 BGM 栏（菜单/开局/终盘），其余只有各自类型槽 */
+function equipSlotsFor(item) {
+  if (!item) return [];
+  if (isBgmType(item.type)) return BGM_SLOTS.slice();
+  const slot = slotForItem(item);
+  return slot ? [slot] : [];
 }
 
 /** 重载目录（外置 `data/items-catalog.json` 改完后调用；CLI/后台可用），返回条目数 */
@@ -95,20 +103,23 @@ function checkUnlock(accountId, item) {
  * 此前槽位推导有两份：服务端 `equip` 一份、前端 `itemCard` 又自己算一遍（`it.type` 或
  * `bgm-<role>`）。两份一不同步就出「BGM 缺 role → 槽位退化成 'bgm' → 永远 BAD_SLOT」
  * 这种"发了也用不了"的缺陷。现在统一在这里推导：
- *  - BGM：有 role ⇒ 装到唯一场景槽（`bgm-<role>`）；无 role ⇒ 尊重调用方指定的三槽之一，
- *    都没有就兜底 `bgm-game`（**绝不返回 'bgm' 这类非法槽**）；
+ *  - BGM：玩家可自由装配到任意 BGM 栏（menu/game/endgame）——调用方传入合法 hint 时优先采用；
+ *    hint 缺省（如目录默认展示/旧调用）才退回曲目 role 或兜底 `bgm-game`
+ *    （**绝不返回 'bgm' 这类非法槽**）；
  *  - 其余：类型即槽位。
- * 目录响应（`catalog()`）给每条带 `equipSlot`，前端直接读，不再自算。
+ * 目录响应（`catalog()`）给每条带 `equipSlot`（默认槽）与 `equipSlots`（全部可选槽），
+ * 前端直接读，不再自算。
  *
  * @param {object} item 目录条目
- * @param {string} [hint] 调用方指定的槽位（仅在 BGM 无 role 且 hint 合法时采用）
+ * @param {string} [hint] 调用方指定的槽位（BGM 传三个 BGM 槽之一即可装到对应栏）
  * @returns {string|null} SLOTS 中的槽位名
  */
 function slotForItem(item, hint) {
   if (!item) return null;
   if (isBgmType(item.type)) {
+    if (hint && BGM_SLOTS.includes(hint)) return hint;
     if (item.role && BGM_SLOTS.includes('bgm-' + item.role)) return 'bgm-' + item.role;
-    return (hint && BGM_SLOTS.includes(hint)) ? hint : 'bgm-game';
+    return 'bgm-game';
   }
   return SLOTS.includes(item.type) ? item.type : null;
 }
@@ -143,7 +154,7 @@ function snapshot(accountId) {
   const own = new Set(store.owned(id));
   const list = getCatalog().filter(isPublished).map((it) => {
     const unlocked = it.price === null || own.has(it.id);
-    const withSlot = { ...it, equipSlot: slotForItem(it) };
+    const withSlot = { ...it, equipSlot: slotForItem(it), equipSlots: equipSlotsFor(it) };
     return unlocked ? withSlot : { ...withSlot, locked: true };
   });
   return {
@@ -186,7 +197,9 @@ function equip(accountId, slot, itemId) {
   const id = accountId ? String(accountId) : '';
   // ⚠️ 2026-10-12（P1-④）：槽位**归一**必须发生在校验之前。旧实现先按裸 slot 拒绝、
   // 后才做 BGM 映射，于是"槽位退化成 'bgm'"的请求连兜底都来不及生效 → 永远 BAD_SLOT。
-  const rawSlot = SLOTS.includes(slot) ? slot : (slot === 'bgm' ? 'bgm-game' : slot);
+  const bgmAlias = slot === 'bgm';
+  const requestedSlot = slot;
+  const rawSlot = SLOTS.includes(slot) ? slot : (bgmAlias ? 'bgm-game' : slot);
 
   // 卸下
   if (itemId === null || itemId === undefined) {
@@ -210,9 +223,24 @@ function equip(accountId, slot, itemId) {
   if (!item) return { ok: false, error: '道具不存在', code: 'NO_ITEM' };
   // 扩展包草稿：管理员预览用，玩家不可装备（id 可猜，必须在业务层挡）
   if (!isPublished(item)) return { ok: false, error: '道具尚未上架', code: 'NOT_PUBLISHED' };
-  // 槽位确定：统一走 slotForItem（唯一真相源）——BGM 按 role 落到 bgm-menu/game/endgame，
-  // 缺 role 时按调用方 hint / 兜底 bgm-game，**绝不产生 'bgm' 这类非法槽**
-  const effectiveSlot = slotForItem(item, rawSlot);
+  // 显式传入的槽位先做白名单校验：不能因为 slotForItem 会按 item.type 回落，
+  // 就把 'garbage' / 'pieces' 这类非法或错配槽位悄悄改写成别的槽位后返回成功。
+  if (!bgmAlias && !SLOTS.includes(requestedSlot)) {
+    return { ok: false, error: '槽位不合法', code: 'BAD_SLOT' };
+  }
+  // 槽位确定：统一走 slotForItem（唯一真相源）——BGM 优先用调用方选择的任一 BGM 栏，
+  // 旧别名 'bgm' / 未传 hint 时才按 role 或兜底 bgm-game，**绝不产生 'bgm' 这类非法槽**
+  let effectiveSlot;
+  if (isBgmType(item.type)) {
+    if (bgmAlias) effectiveSlot = slotForItem(item, undefined);
+    else if (BGM_SLOTS.includes(requestedSlot)) effectiveSlot = requestedSlot;
+    else return { ok: false, error: '道具类型与槽位不匹配', code: 'TYPE_MISMATCH' };
+  } else {
+    if (bgmAlias || requestedSlot !== item.type) {
+      return { ok: false, error: '道具类型与槽位不匹配', code: 'TYPE_MISMATCH' };
+    }
+    effectiveSlot = slotForItem(item, undefined);
+  }
   if (!effectiveSlot || !SLOTS.includes(effectiveSlot)) {
     return { ok: false, error: '槽位不合法', code: 'BAD_SLOT' };
   }

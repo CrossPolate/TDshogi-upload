@@ -980,6 +980,8 @@
         };
         // 与 src/items/catalog.js 的 SLOTS 顺序一致
         const SLOTS = ['avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
+        // BGM 可自由装配到任意一栏（菜单/开局/终盘），顺序与 SLOTS 中 BGM 槽一致
+        const BGM_SLOTS = [['bgm-menu', '菜单'], ['bgm-game', '开局'], ['bgm-endgame', '终盘']];
         const el = (id) => $(id);
 
         // 本地快照：接口返回值合并后整体重渲染（局部刷新，不再整页拉取）
@@ -1063,32 +1065,51 @@
         function itemCard(it) {
           const owned = isOwned(it.id);
           const free = it.price === null;
-          // BGM 有唯一使用场景（role→bgm-menu/game/endgame）；其余按 type 匹配槽位
           const isBgm = it.type === 'bgm';
+          const eq = snap.equipped || {};
+          // BGM 可装配到任意 BGM 栏：以 equipped 里实际占用情况判断（同一首可装多栏）
+          const bgmEquippedSlots = isBgm ? BGM_SLOTS.filter(([slot]) => eq[slot] === it.id).map(([slot]) => slot) : [];
           // ⚠️ 2026-10-12（P1-④）：槽位用服务端下发的 `it.equipSlot`（唯一真相源），不再自算——
           // 自算遇到"缺 role 的 BGM"会退化成 'bgm'（非法槽 → 装备必报「槽位不合法」）。
           const equipSlot = it.equipSlot || (isBgm && it.role ? 'bgm-' + it.role : it.type);
-          const equippedSlot = snap.equipped && snap.equipped[equipSlot] === it.id ? equipSlot : null;
+          const equippedSlot = isBgm ? (bgmEquippedSlots[0] || null) : (eq[equipSlot] === it.id ? equipSlot : null);
           const rarity = it.rarity || 'N';
           const unlocked = unlockHint(it);
           const audioSrc = it.asset && it.asset.kind === 'audio' && it.asset.value ? it.asset.value : null;
           const previewBtn = audioSrc
             ? `<button class="btn btn-ghost btn-sm shop-preview" data-preview="${esc(audioSrc)}" type="button" title="试听" aria-label="试听">▶</button>`
             : '';
-          let action;
-          if (equippedSlot) {
+          let action = '';
+          if (isBgm) {
+            if (owned || free) {
+              // 装配栏选择放在卡片正文里（每个 BGM 栏一个按钮，点已装配的栏可卸下）
+              action = '';
+            } else {
+              action = `<button class="btn btn-primary btn-sm" data-buy="${esc(it.id)}" type="button">购买</button>`;
+            }
+          } else if (equippedSlot) {
             action = `<button class="btn btn-ghost btn-sm" disabled type="button">已装备</button>`;
-          } else if (isBgm && owned && it.role) {
-            const roleLabel = { menu: '菜单', game: '开局', endgame: '终盘' }[it.role] || it.role;
-            action = `<button class="btn btn-primary btn-sm" data-equip="${esc(it.id)}" data-slot="${esc(equipSlot)}" type="button">装备到${roleLabel}</button>`;
           } else if (owned || free) {
             action = `<button class="btn btn-primary btn-sm" data-equip="${esc(it.id)}" data-slot="${esc(equipSlot)}" type="button">装备</button>`;
           } else {
             action = `<button class="btn btn-primary btn-sm" data-buy="${esc(it.id)}" type="button">购买</button>`;
           }
+          const bgmSlotRow = (isBgm && (owned || free))
+            ? `<div class="shop-bgm-slots"><span class="shop-bgm-label">装配到</span>`
+              + BGM_SLOTS.map(([slot, label]) => {
+                const on = eq[slot] === it.id;
+                return on
+                  ? `<button class="btn btn-primary btn-sm shop-bgm-slot active" data-unequip="${slot}" type="button" title="点击从${label}栏卸下">${label}✓</button>`
+                  : `<button class="btn btn-ghost btn-sm shop-bgm-slot" data-equip="${esc(it.id)}" data-slot="${slot}" type="button">${label}</button>`;
+              }).join('')
+              + `</div>`
+            : '';
           const priceHtml = free
             ? `<span class="shop-price free">自带</span>`
-            : `<span class="shop-price">💰 ${esc(String(it.price))}</span>`;
+            : owned
+              ? `<span class="shop-price owned">已拥有</span>`
+              : `<span class="shop-price">💰 ${esc(String(it.price))}</span>`;
+          const fullDesc = (it.desc || SLOT_LABELS[it.type] || it.type) + (unlocked ? ' · ' + unlocked : '');
           return `<div class="shop-card rarity-${esc(rarity)}${equippedSlot ? ' equipped' : ''}">`
             + `<div class="shop-card-badge rarity-${esc(rarity)}">${esc(rarity)}</div>`
             + (equippedSlot
@@ -1096,8 +1117,9 @@
               : owned ? `<div class="shop-card-badge owned">已拥有</div>` : '')
             + `<div class="shop-card-art">${artOf(it)}</div>`
             + `<div class="shop-card-body">`
-            + `<div class="shop-card-name">${esc(it.name)}</div>`
-            + `<div class="shop-card-desc">${esc(it.desc || SLOT_LABELS[it.type] || it.type)}${unlocked ? ' · ' + unlocked : ''}</div>`
+            + `<div class="shop-card-name" title="${esc(it.name)}">${esc(it.name)}</div>`
+            + `<div class="shop-card-desc" title="${esc(fullDesc)}">${esc(fullDesc)}</div>`
+            + bgmSlotRow
             + `<div class="shop-card-foot">${priceHtml}<span class="shop-actions">${previewBtn}${action}</span></div>`
             + `</div></div>`;
         }
@@ -1267,6 +1289,8 @@
         function onGridClick(e) {
           const pv = e.target.closest('[data-preview]');
           if (pv) return togglePreview(pv, pv.getAttribute('data-preview'));
+          const un = e.target.closest('[data-unequip]');
+          if (un) return doEquip(un.getAttribute('data-unequip'), null);
           const eq = e.target.closest('[data-equip]');
           if (eq) return doEquip(eq.getAttribute('data-slot'), eq.getAttribute('data-equip'));
           const buy = e.target.closest('[data-buy]');

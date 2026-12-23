@@ -27,7 +27,7 @@
   const MODES = ['play', 'demo-rules', 'free', 'review'];
   // 拖拽阈值：手指比鼠标抖，触屏放宽一点，避免点一下被判成拖拽
   const DRAG_THRESHOLD_MOUSE = 6;
-  const DRAG_THRESHOLD_TOUCH = 12;
+  const DRAG_THRESHOLD_TOUCH = 16;
 
   function sqToRC(sq) {
     const x = parseInt(sq[0], 10) - 1;
@@ -61,6 +61,15 @@
       this._onKey = (e) => this._handleKeydown(e);
       this._drag = null;
       this._onViewport = null;
+      // 设置项（棋盘坐标 / 上一步高亮）改变后即时重绘：此前只有 play/review 自己订阅，
+      // 练习/残局/通信将棋页改了设置要等到下一手或刷新才生效。集中到组件层一次解决。
+      this._unsubscribeSettings = null;
+      if (typeof window !== 'undefined' && window.Settings
+        && typeof window.Settings.subscribe === 'function') {
+        this._unsubscribeSettings = window.Settings.subscribe((all, key) => {
+          if ((key === 'showCoords' || key === 'highlightLastMove') && this.model) this.render();
+        });
+      }
       this._bindViewport();
     }
 
@@ -252,6 +261,10 @@
         if (g.visualViewport) g.visualViewport.removeEventListener('resize', this._onViewport);
       }
       this._onViewport = null;
+      if (this._unsubscribeSettings) {
+        try { this._unsubscribeSettings(); } catch (_) { /* 忽略退订异常 */ }
+        this._unsubscribeSettings = null;
+      }
       this.detach();
       this._removeGhost();
       this.model = null;

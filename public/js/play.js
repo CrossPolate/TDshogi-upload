@@ -541,6 +541,12 @@
       /** 棋盘可交互的统一口径：在线 + 轮到自己 + 没有在途走子/动作/升变选择 */
       function syncBoardInteractive() {
         if (!fb) return;
+        // 终局进入感想战/自由摆棋后，棋盘交互由 PlayDemo 管理（演示者在历史手也可走子）；
+        // 重连/状态同步等再次走到这里时不能按对局口径把棋盘禁用。
+        if (global.PlayDemo && global.PlayDemo.isActive()) {
+          try { global.PlayDemo.updateUI(); } catch (_) {}
+          return;
+        }
         const canMove = !!(state && isPlayer && state.status === 'PLAYING'
           && mySeat === state.turn
           && connState === 'online' && api.isConnected() && !replacedByOther

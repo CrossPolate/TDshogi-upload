@@ -106,6 +106,7 @@
     theme: 'dark',              // dark | light
     sound: true,                // 行棋/吃子音效
     showCoords: false,          // 棋盘坐标（筋 1–9 / 段 一–九），默认隐藏
+    pieceScale: 100,            // 棋子占格子大小（%，70–120），默认 100%
     dragToMove: false,          // 触屏拖拽走子；关闭时用「点选两步」避免误触
     highlightLastMove: true,    // 上一步落点高亮
     animateMoves: true,         // 走子特效（落子涟漪/吃子火花/升变金光，2026-10-31 升级）
@@ -130,6 +131,9 @@
       options: [['dark', '深色'], ['light', '浅色']] },
     { group: '显示', key: 'showCoords', type: 'bool', label: '棋盘坐标',
       hint: '棋盘四周显示 1–9 筋、一–九 段' },
+    { group: '显示', key: 'pieceScale', type: 'range', label: '棋子占格大小',
+      min: 70, max: 120, step: 5,
+      hint: '调整棋子相对格子的显示比例（100% 为默认）；嫌棋子太小可调大，太大可调小' },
     { group: '显示', key: 'highlightLastMove', type: 'bool', label: '上一步高亮' },
     { group: '显示', key: 'animateMoves', type: 'bool', label: '走子特效',
       hint: '落子涟漪 / 吃子火花 / 升变金光的动效；关闭则棋子直接到位' },
@@ -198,6 +202,9 @@
     // 音量：0–100 整数百分比，默认 50
     const vol = Number(cache.musicVolume);
     cache.musicVolume = Number.isFinite(vol) ? Math.min(100, Math.max(0, Math.round(vol))) : 50;
+    // 棋子占格大小：70–120 整数百分比，默认 100
+    const pscale = Number(cache.pieceScale);
+    cache.pieceScale = Number.isFinite(pscale) ? Math.min(120, Math.max(70, Math.round(pscale))) : 100;
     // select 项白名单：取值必须在 SCHEMA 的 options 里（音效/BGM 选项随素材扩充，
     // 手写死白名单会漏维护；从 SCHEMA 派生则加选项时只改一处）
     for (const it of SCHEMA) {
@@ -225,6 +232,10 @@
    */
   function set(key, value) {
     if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) return false;
+    if (key === 'pieceScale') {
+      const n = Number(value);
+      value = Number.isFinite(n) ? Math.min(120, Math.max(70, Math.round(n))) : 100;
+    }
     const cur = load();
     if (cur[key] === value) return false;
     cur[key] = value;
@@ -259,6 +270,13 @@
       // 保留类名兜底：万一导航还没渲染（面板先打开），至少别报错。
       const btn = document.getElementById('themeToggle') || document.querySelector('.theme-toggle');
       if (btn) btn.textContent = s.theme === 'light' ? '☀️' : '🌙';
+    }
+
+    if (!key || key === 'pieceScale') {
+      const root = document.documentElement;
+      if (root && root.style && typeof root.style.setProperty === 'function') {
+        root.style.setProperty('--piece-scale', String((s.pieceScale || 100) / 100));
+      }
     }
 
     if (!key || key === 'sound') {
@@ -6522,28 +6540,34 @@
     // 注意：CSS 自定义属性不解析 vw/min()（getComputedStyle 拿到的是原始 token），
     // 因此手机端媒体查询里 --cell-size 设为 auto，由这里按视口算出像素值。
     const vw = Math.min(window.innerWidth, 640);
-    // 扣除页面与棋盘自身的留白（≤640px 时容器左右各 12px、棋盘 padding 6px；
-    // 开启坐标后棋盘 padding 变 16px）。此前按 70/92 预留，白白浪费了近一格宽度，
-    // 手机上棋盘偏小；现在按实际占用量计算，并留 4px 安全边。
-    const coordsOn = !!(window.Settings && window.Settings.get('showCoords'));
-    const chrome = coordsOn ? 58 : 40;
-    const byViewport = Math.floor((vw - chrome) / 9);
-    // 高度也要参与：横屏手机宽度够、高度不够，只看宽度会让棋盘超出屏幕。
+    // 扣除页面与棋盘自身的留白（≤640px 时普通页面容器左右各 12px、棋盘 padding 6px；
+    // 对局页移动端收窄为左右各 4px、棋盘 padding 4px，尽量把宽度让给棋盘；
+    // 开启坐标后棋盘 padding 变大）。留 4px 安全边。
     const vv = window.visualViewport;
     const vvH = vv && Number.isFinite(vv.height) ? vv.height : 0;
     const rawVh = vvH || window.innerHeight;
     const vh = Number.isFinite(rawVh) && rawVh > 0 ? rawVh : 0;
     const landscape = vh > 0 && window.innerWidth > vh;
     const playPage = !!(typeof document.querySelector === 'function' && document.querySelector('.play-layout'));
-    // 预留：导航 + 双方玩家栏 + 双方持驹 + 底部操作条/边距。数值按移动端实际布局估。
-    // 360px 档手机的房间栏/按钮会多折一行，额外预留一格左右的空间。
-    const narrow = !landscape && window.innerWidth < 400 ? 24 : 0;
+    // 对局页竖屏手机：页面可以纵向滚动，不能拿「整页必须一屏放下」来压缩棋盘
+    // （移动浏览器地址栏会让 visualViewport.height 明显小于 innerHeight，旧算法在
+    //  375×~560 的可用高度下会把格子压到 18px）。竖屏时只按宽度铺满。
+    const mobilePlay = playPage && !landscape && vw <= 640;
+    const coordsOn = !!(window.Settings && window.Settings.get('showCoords'));
+    const chrome = coordsOn
+      ? (mobilePlay ? 40 : 58)
+      : (mobilePlay ? 20 : 40);
+    const byViewport = Math.floor((vw - chrome) / 9);
+    // 高度约束只用于横屏手机（宽度够、高度不够，只看宽度会让棋盘超出屏幕）。
+    // 非对局页（练习/复盘等）竖屏沿用原预留，避免短视口溢出。
     const reserved = playPage
-      ? (landscape ? 175 : 348 + narrow)
+      ? (landscape ? 175 : 0)
       : (landscape ? 130 : 200);
     // 测试/无头环境可能没有 innerHeight：此时只用宽度约束，避免退化到最小格。
-    const byHeight = vh ? Math.floor((vh - reserved - (coordsOn ? 32 : 12)) / 9) : Infinity;
-    const byBoard = Math.min(byViewport, byHeight);
+    const byHeight = (vh && (landscape || !playPage)) 
+      ? Math.floor((vh - reserved - (coordsOn ? 32 : 12)) / 9)
+      : Infinity;
+    const byBoard = mobilePlay ? byViewport : Math.min(byViewport, byHeight);
     return Math.max(18, Math.min(48, byBoard));
   }
 
@@ -6901,6 +6925,9 @@
     // 只清除已渲染的棋子节点，保留容器内的 label 等
     container.querySelectorAll('.hand-piece').forEach((el) => el.remove());
     const list = hands && hands[color] ? hands[color] : [];
+    // 与 board.css 的断点保持一致：≤640px 时 .hand-piece 盒为 36px，
+    // 此前仍按 44px 画内层棋子 → 溢出盒外 8px 并和相邻持驹重叠。
+    const handSize = (typeof window !== 'undefined' && Number(window.innerWidth) <= 640) ? 36 : 44;
     list.forEach((h) => {
       const wrap = document.createElement('div');
       wrap.className = 'hand-piece';
@@ -6910,7 +6937,7 @@
       wrap.setAttribute('aria-label', `${color === 'b' ? '先手' : '后手'}持驹 ${h.piece}${h.count > 1 ? ' ×' + h.count : ''}`);
       const key = NAME_TO_KEY[h.piece] || 'FU';
       wrap.innerHTML = window.pieceHTML({
-        kind: key, color, promoted: false, size: 44, atlas: getAtlas(), viewpoint,
+        kind: key, color, promoted: false, size: handSize, atlas: getAtlas(), viewpoint,
       });
       if (h.count > 1) {
         const count = document.createElement('span');
@@ -7043,6 +7070,9 @@
     } else {
       this.selectedHand = { color, piece, sym: sym || Object.keys(DROP_NAME).find((k) => DROP_NAME[k] === piece) };
       this.selectedSq = null;
+      // 移动端兜底：同一次点按有时会被浏览器补发成另一次落在棋盘格上的 click，
+      // 记下选驹时刻，见 _handleClick 里的穿透拦截（真正的第二次点按会先触发棋盘 pointerdown 清掉它）
+      this._handPickAt = Date.now();
     }
     this.render();
   }
@@ -7074,6 +7104,14 @@
       return; // 该棋子无合法打点
     }
     const cell = e.target.closest('.cell');
+    // 点驹台选子后，Touch 端若浏览器把同一次点按再补发成棋盘格的 click（或 DOM 重绘导致
+    // 落点漂移），不能当成「第二下」直接打入。真正的第二步点按会先经过 _handlePointerDown
+    // 清掉 _handPickAt，因此这里只拦截没有经过棋盘 pointerdown 的补发 click。
+    if (cell && cell.dataset.sq && this._handPickAt) {
+      const dt = Date.now() - this._handPickAt;
+      this._handPickAt = 0;
+      if (dt >= 0 && dt < 600) return;
+    }
     // ⚠️ 2026-10-02 体验修复：点在棋盘容器的**空白区域**（格子之间的内边距/边框，closest 不到 .cell）
     // 时不能静默 return——否则已选中的棋子/持驹与高亮会一直挂着。这里改为清除当前选中。
     if (!cell || !cell.dataset.sq) {
@@ -7204,6 +7242,8 @@
 
   // ---------- 拖拽行棋（Pointer Events：鼠标/触屏通用） ----------
   function _handlePointerDown(e) {
+    // 新的真实触摸/鼠标按下落在棋盘上 → 允许后续 click 执行落子（解除选驹后的穿透拦截）
+    this._handPickAt = 0;
     if (!this.interactive || !this.model || (e.button !== undefined && e.button !== 0)) return;
     if (!this._dragEnabled()) return; // §S3：触屏默认不拖拽（点选两步走子）
     const hand = e.target.closest('.hand-piece');
@@ -7297,6 +7337,7 @@
 
   /** 驹台拖拽起点：按住驹台棋子拖到目标格（rules 校验合法打点；free 自由放置） */
   function _handleHandPointerDown(e, color) {
+    this._handPickAt = 0;
     if (!this.interactive || !this.model) return;
     if (!this._dragEnabled()) return; // §S3：触屏默认不拖拽（点选两步打入）
     // 视角翻转后，监听器闭包捕获的 color 会与当前左右驹台不符
@@ -7404,7 +7445,7 @@
   const MODES = ['play', 'demo-rules', 'free', 'review'];
   // 拖拽阈值：手指比鼠标抖，触屏放宽一点，避免点一下被判成拖拽
   const DRAG_THRESHOLD_MOUSE = 6;
-  const DRAG_THRESHOLD_TOUCH = 12;
+  const DRAG_THRESHOLD_TOUCH = 16;
 
   function sqToRC(sq) {
     const x = parseInt(sq[0], 10) - 1;
@@ -7438,6 +7479,15 @@
       this._onKey = (e) => this._handleKeydown(e);
       this._drag = null;
       this._onViewport = null;
+      // 设置项（棋盘坐标 / 上一步高亮）改变后即时重绘：此前只有 play/review 自己订阅，
+      // 练习/残局/通信将棋页改了设置要等到下一手或刷新才生效。集中到组件层一次解决。
+      this._unsubscribeSettings = null;
+      if (typeof window !== 'undefined' && window.Settings
+        && typeof window.Settings.subscribe === 'function') {
+        this._unsubscribeSettings = window.Settings.subscribe((all, key) => {
+          if ((key === 'showCoords' || key === 'highlightLastMove') && this.model) this.render();
+        });
+      }
       this._bindViewport();
     }
 
@@ -7629,6 +7679,10 @@
         if (g.visualViewport) g.visualViewport.removeEventListener('resize', this._onViewport);
       }
       this._onViewport = null;
+      if (this._unsubscribeSettings) {
+        try { this._unsubscribeSettings(); } catch (_) { /* 忽略退订异常 */ }
+        this._unsubscribeSettings = null;
+      }
       this.detach();
       this._removeGhost();
       this.model = null;
@@ -13390,6 +13444,8 @@
         };
         // 与 src/items/catalog.js 的 SLOTS 顺序一致
         const SLOTS = ['avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
+        // BGM 可自由装配到任意一栏（菜单/开局/终盘），顺序与 SLOTS 中 BGM 槽一致
+        const BGM_SLOTS = [['bgm-menu', '菜单'], ['bgm-game', '开局'], ['bgm-endgame', '终盘']];
         const el = (id) => $(id);
 
         // 本地快照：接口返回值合并后整体重渲染（局部刷新，不再整页拉取）
@@ -13473,32 +13529,51 @@
         function itemCard(it) {
           const owned = isOwned(it.id);
           const free = it.price === null;
-          // BGM 有唯一使用场景（role→bgm-menu/game/endgame）；其余按 type 匹配槽位
           const isBgm = it.type === 'bgm';
+          const eq = snap.equipped || {};
+          // BGM 可装配到任意 BGM 栏：以 equipped 里实际占用情况判断（同一首可装多栏）
+          const bgmEquippedSlots = isBgm ? BGM_SLOTS.filter(([slot]) => eq[slot] === it.id).map(([slot]) => slot) : [];
           // ⚠️ 2026-10-12（P1-④）：槽位用服务端下发的 `it.equipSlot`（唯一真相源），不再自算——
           // 自算遇到"缺 role 的 BGM"会退化成 'bgm'（非法槽 → 装备必报「槽位不合法」）。
           const equipSlot = it.equipSlot || (isBgm && it.role ? 'bgm-' + it.role : it.type);
-          const equippedSlot = snap.equipped && snap.equipped[equipSlot] === it.id ? equipSlot : null;
+          const equippedSlot = isBgm ? (bgmEquippedSlots[0] || null) : (eq[equipSlot] === it.id ? equipSlot : null);
           const rarity = it.rarity || 'N';
           const unlocked = unlockHint(it);
           const audioSrc = it.asset && it.asset.kind === 'audio' && it.asset.value ? it.asset.value : null;
           const previewBtn = audioSrc
             ? `<button class="btn btn-ghost btn-sm shop-preview" data-preview="${esc(audioSrc)}" type="button" title="试听" aria-label="试听">▶</button>`
             : '';
-          let action;
-          if (equippedSlot) {
+          let action = '';
+          if (isBgm) {
+            if (owned || free) {
+              // 装配栏选择放在卡片正文里（每个 BGM 栏一个按钮，点已装配的栏可卸下）
+              action = '';
+            } else {
+              action = `<button class="btn btn-primary btn-sm" data-buy="${esc(it.id)}" type="button">购买</button>`;
+            }
+          } else if (equippedSlot) {
             action = `<button class="btn btn-ghost btn-sm" disabled type="button">已装备</button>`;
-          } else if (isBgm && owned && it.role) {
-            const roleLabel = { menu: '菜单', game: '开局', endgame: '终盘' }[it.role] || it.role;
-            action = `<button class="btn btn-primary btn-sm" data-equip="${esc(it.id)}" data-slot="${esc(equipSlot)}" type="button">装备到${roleLabel}</button>`;
           } else if (owned || free) {
             action = `<button class="btn btn-primary btn-sm" data-equip="${esc(it.id)}" data-slot="${esc(equipSlot)}" type="button">装备</button>`;
           } else {
             action = `<button class="btn btn-primary btn-sm" data-buy="${esc(it.id)}" type="button">购买</button>`;
           }
+          const bgmSlotRow = (isBgm && (owned || free))
+            ? `<div class="shop-bgm-slots"><span class="shop-bgm-label">装配到</span>`
+              + BGM_SLOTS.map(([slot, label]) => {
+                const on = eq[slot] === it.id;
+                return on
+                  ? `<button class="btn btn-primary btn-sm shop-bgm-slot active" data-unequip="${slot}" type="button" title="点击从${label}栏卸下">${label}✓</button>`
+                  : `<button class="btn btn-ghost btn-sm shop-bgm-slot" data-equip="${esc(it.id)}" data-slot="${slot}" type="button">${label}</button>`;
+              }).join('')
+              + `</div>`
+            : '';
           const priceHtml = free
             ? `<span class="shop-price free">自带</span>`
-            : `<span class="shop-price">💰 ${esc(String(it.price))}</span>`;
+            : owned
+              ? `<span class="shop-price owned">已拥有</span>`
+              : `<span class="shop-price">💰 ${esc(String(it.price))}</span>`;
+          const fullDesc = (it.desc || SLOT_LABELS[it.type] || it.type) + (unlocked ? ' · ' + unlocked : '');
           return `<div class="shop-card rarity-${esc(rarity)}${equippedSlot ? ' equipped' : ''}">`
             + `<div class="shop-card-badge rarity-${esc(rarity)}">${esc(rarity)}</div>`
             + (equippedSlot
@@ -13506,8 +13581,9 @@
               : owned ? `<div class="shop-card-badge owned">已拥有</div>` : '')
             + `<div class="shop-card-art">${artOf(it)}</div>`
             + `<div class="shop-card-body">`
-            + `<div class="shop-card-name">${esc(it.name)}</div>`
-            + `<div class="shop-card-desc">${esc(it.desc || SLOT_LABELS[it.type] || it.type)}${unlocked ? ' · ' + unlocked : ''}</div>`
+            + `<div class="shop-card-name" title="${esc(it.name)}">${esc(it.name)}</div>`
+            + `<div class="shop-card-desc" title="${esc(fullDesc)}">${esc(fullDesc)}</div>`
+            + bgmSlotRow
             + `<div class="shop-card-foot">${priceHtml}<span class="shop-actions">${previewBtn}${action}</span></div>`
             + `</div></div>`;
         }
@@ -13677,6 +13753,8 @@
         function onGridClick(e) {
           const pv = e.target.closest('[data-preview]');
           if (pv) return togglePreview(pv, pv.getAttribute('data-preview'));
+          const un = e.target.closest('[data-unequip]');
+          if (un) return doEquip(un.getAttribute('data-unequip'), null);
           const eq = e.target.closest('[data-equip]');
           if (eq) return doEquip(eq.getAttribute('data-slot'), eq.getAttribute('data-equip'));
           const buy = e.target.closest('[data-buy]');
@@ -18545,6 +18623,7 @@
   let pendingDemoPromo = null;    // 感想战升变选择
   let freeMode = false;           // 自由摆棋（本地草稿，不入谱不同步）
   let demoLegalCache = {};        // 历史手合法走法按需缓存（PLAN §H）
+  let demoLegalReqKeys = {};      // 在途 demo_legal 请求对应的缓存键（防旧分支响应串味）
   let teardown = [];              // SPA：本模块的副作用句柄（api.on 退订 + DOM 解绑），destroy 全清
 
   function demoEdge() {
@@ -18567,6 +18646,12 @@
     // 所以玩家栏必须在这里补渲染一次，否则重进者永远看不到双方名字与 id
     renderPlayerBars(st);
     if (reviewActive && getFb()) {
+      if (st && st.demo) {
+        demoInfo = st.demo;
+        demoLegalCache = {};
+        demoLegalReqKeys = {};
+      }
+      if (demoCursor > demoEdge()) demoCursor = demoEdge();
       applyDemoMode();
       renderDemoMoveList();
       updateDemoUI();
@@ -18597,6 +18682,7 @@
     // 终局缓存属于「这一局」：对局重开/换房后必须清掉，否则下一局终局会沿用上一局的原谱局面
     originalPositions = null;
     demoLegalCache = {};
+    demoLegalReqKeys = {};
     if ($('demoBar')) $('demoBar').style.display = 'none';
   }
 
@@ -18646,7 +18732,14 @@
     let lastMove = null;
     if (k > 0) lastMove = k <= bi ? ((state.moves || [])[k - 1] || null) : (demoInfo.moves[k - bi - 1] || null);
     fb.setModel(model, lastMove);
-    fb.setLegalTargets(demoInfo.legalTargetsBySq || {});
+    // 合法走法表：最新一手用服务端随 demo_state 下发的；历史手不能用最新一手的目标表，
+    // 否则高亮/走法全是错的（应取 demo_legal 缓存，没有则先留空，由 updateDemoUI 请求）。
+    if (k === demoEdge()) {
+      fb.setLegalTargets(demoInfo.legalTargetsBySq || {});
+    } else {
+      const cached = demoLegalCache[demoLegalKey(k)];
+      fb.setLegalTargets(cached || {});
+    }
   }
 
   function renderDemoMoveList() {
@@ -18736,18 +18829,27 @@
       // 感想战不限制驹台：演示时两方持驹都要能选（手番合法性由服务端校验），
       // 清掉对战模式留下的手番限制
       fb.setTurn(null);
-      // 合法走法表：最新一手用 demo_state 下发的；历史手按需向服务端请求（demo_legal）
+      // 合法走法表：最新一手用 demo_state 下发的；历史手按需向服务端请求（demo_legal）。
+      // ⚠️ 演示者在历史手也应可点：服务端 demo_legal 会按该手局面给出合法目标，
+      // 之前这里写成 `amDemo && (freeMode || atEdge)` 把历史手的棋盘直接禁用，
+      // 导致「点历史手后棋盘完全没反应」（感想战看起来像失灵）。
       const atEdge = demoCursor === demoEdge();
       if (freeMode) fb.setLegalTargets({});
       else if (atEdge) fb.setLegalTargets(demoInfo.legalTargetsBySq || {});
-      else requestDemoLegal(demoCursor);
-      fb.setInteractive(amDemo && (freeMode || atEdge));
+      else {
+        const cached = demoLegalCache[demoLegalKey(demoCursor)];
+        fb.setLegalTargets(cached || {});
+        if (!cached) requestDemoLegal(demoCursor);
+      }
+      fb.setInteractive(amDemo);
     }
   }
 
   function requestDemoLegal(index) {
     const key = demoLegalKey(index);
     if (demoLegalCache[key]) { getFb().setLegalTargets(demoLegalCache[key]); return; }
+    if (demoLegalReqKeys[index] === key) return; // 同一局面已有在途请求
+    demoLegalReqKeys[index] = key;
     api.send({ type: 'demo_legal', data: { index } });
   }
 
@@ -18788,7 +18890,13 @@
     if (typeof c.clearSelection === 'function') clearSelection = c.clearSelection;
 
     teardown.push(api.on('demo_legal', (d) => {
-      demoLegalCache[demoLegalKey(d.index)] = d.legalTargetsBySq;
+      const curKey = demoLegalKey(d.index);
+      const reqKey = demoLegalReqKeys[d.index];
+      delete demoLegalReqKeys[d.index];
+      // 请求发出后推演谱可能已经变化（新分支/撤销），旧响应不能写进新谱的缓存
+      if (reqKey && reqKey !== curKey) return;
+      const key = reqKey || curKey;
+      demoLegalCache[key] = d.legalTargetsBySq;
       const fb = getFb();
       if (fb && reviewActive && demoCursor === d.index) {
         fb.setLegalTargets(d.legalTargetsBySq);
@@ -18832,6 +18940,8 @@
       // 光标自动跟随：之前在最新一手 → 跟进新一手；浏览历史则停留（可点「回到最新」）
       const prevEdge = demoEdge();
       demoInfo = d;
+      demoLegalCache = {};
+      demoLegalReqKeys = {};
       if (demoCursor >= prevEdge || demoCursor > demoEdge()) demoCursor = demoEdge();
       applyDemoMode();
       renderDemoMoveList();
@@ -18854,6 +18964,7 @@
     pendingDemoPromo = null;
     freeMode = false;
     demoLegalCache = {};
+    demoLegalReqKeys = {};
     // 注入回调复位为安全默认值（避免 destroy 后仍摸到旧页面的 DOM / 闭包）
     getState = function () { return null; };
     getFb = function () { return null; };
@@ -19925,6 +20036,12 @@ function showResult(st) {
       /** 棋盘可交互的统一口径：在线 + 轮到自己 + 没有在途走子/动作/升变选择 */
       function syncBoardInteractive() {
         if (!fb) return;
+        // 终局进入感想战/自由摆棋后，棋盘交互由 PlayDemo 管理（演示者在历史手也可走子）；
+        // 重连/状态同步等再次走到这里时不能按对局口径把棋盘禁用。
+        if (global.PlayDemo && global.PlayDemo.isActive()) {
+          try { global.PlayDemo.updateUI(); } catch (_) {}
+          return;
+        }
         const canMove = !!(state && isPlayer && state.status === 'PLAYING'
           && mySeat === state.turn
           && connState === 'online' && api.isConnected() && !replacedByOther

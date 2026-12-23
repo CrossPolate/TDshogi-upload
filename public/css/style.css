@@ -1434,6 +1434,8 @@ body { -webkit-text-size-adjust: 100%; }
    ============================================================ */
 @media (max-width: 640px) {
   .play-page {
+    padding-left: 4px;
+    padding-right: 4px;
     padding-top: 8px;
     padding-bottom: calc(70px + env(safe-area-inset-bottom, 0px));
   }

@@ -99,6 +99,9 @@
     } else {
       this.selectedHand = { color, piece, sym: sym || Object.keys(DROP_NAME).find((k) => DROP_NAME[k] === piece) };
       this.selectedSq = null;
+      // 移动端兜底：同一次点按有时会被浏览器补发成另一次落在棋盘格上的 click，
+      // 记下选驹时刻，见 _handleClick 里的穿透拦截（真正的第二次点按会先触发棋盘 pointerdown 清掉它）
+      this._handPickAt = Date.now();
     }
     this.render();
   }
@@ -130,6 +133,14 @@
       return; // 该棋子无合法打点
     }
     const cell = e.target.closest('.cell');
+    // 点驹台选子后，Touch 端若浏览器把同一次点按再补发成棋盘格的 click（或 DOM 重绘导致
+    // 落点漂移），不能当成「第二下」直接打入。真正的第二步点按会先经过 _handlePointerDown
+    // 清掉 _handPickAt，因此这里只拦截没有经过棋盘 pointerdown 的补发 click。
+    if (cell && cell.dataset.sq && this._handPickAt) {
+      const dt = Date.now() - this._handPickAt;
+      this._handPickAt = 0;
+      if (dt >= 0 && dt < 600) return;
+    }
     // ⚠️ 2026-10-02 体验修复：点在棋盘容器的**空白区域**（格子之间的内边距/边框，closest 不到 .cell）
     // 时不能静默 return——否则已选中的棋子/持驹与高亮会一直挂着。这里改为清除当前选中。
     if (!cell || !cell.dataset.sq) {
@@ -260,6 +271,8 @@
 
   // ---------- 拖拽行棋（Pointer Events：鼠标/触屏通用） ----------
   function _handlePointerDown(e) {
+    // 新的真实触摸/鼠标按下落在棋盘上 → 允许后续 click 执行落子（解除选驹后的穿透拦截）
+    this._handPickAt = 0;
     if (!this.interactive || !this.model || (e.button !== undefined && e.button !== 0)) return;
     if (!this._dragEnabled()) return; // §S3：触屏默认不拖拽（点选两步走子）
     const hand = e.target.closest('.hand-piece');
@@ -353,6 +366,7 @@
 
   /** 驹台拖拽起点：按住驹台棋子拖到目标格（rules 校验合法打点；free 自由放置） */
   function _handleHandPointerDown(e, color) {
+    this._handPickAt = 0;
     if (!this.interactive || !this.model) return;
     if (!this._dragEnabled()) return; // §S3：触屏默认不拖拽（点选两步打入）
     // 视角翻转后，监听器闭包捕获的 color 会与当前左右驹台不符

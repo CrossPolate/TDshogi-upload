@@ -39,6 +39,10 @@
   cursor: default;
 }
 .cell svg { width: 82%; height: 82%; }
+/* 棋子占格大小（设置项 pieceScale，70–120%，默认 100%）。
+   用独立 scale 属性而非 transform：后手棋子的内联 transform:rotate(180deg) 仍生效，
+   两者按 CSS Transforms Level 2 叠加；走子动画挂在 .piece-anim 包裹层上也不受影响。 */
+.cell .piece-img { scale: var(--piece-scale, 1); }
 
 /* 交互格 */
 .cell.clickable { cursor: pointer; }
@@ -142,6 +146,9 @@
 /* ---- 移动端（PLAN §N）：棋盘 padding 收窄、持驹棋子缩小 ---- */
 @media (max-width: 640px) {
   .shogi-board { padding: 6px; border-radius: 8px; }
+  /* 对局页竖屏：收窄棋盘留白，把宽度让给格子（与 board.js cellSize 的 chrome 计算对应）。
+     44px 档手机可多出约一格宽度，降低点错概率。 */
+  .play-page .shogi-board { padding: 4px; }
   .hand-row { min-height: 44px; padding: 5px 8px; }
   .hand-piece { width: 36px; height: 36px; }
   .hand-label { width: 30px; font-size: 11px; }
@@ -195,6 +202,7 @@
 @media (max-width: 640px) {
   /* 窄屏用更小的留白，减小「棋盘变宽」带来的溢出风险 */
   .shogi-board.coords-on { padding: 16px; }
+  .play-page .shogi-board.coords-on { padding: 14px; }
   .board-coords { font-size: 9px; }
   .board-coords .coords-files { left: 16px; right: 16px; }
   .board-coords .coords-ranks { top: 16px; bottom: 16px; }

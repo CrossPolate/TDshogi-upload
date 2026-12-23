@@ -48,6 +48,7 @@
   let pendingDemoPromo = null;    // 感想战升变选择
   let freeMode = false;           // 自由摆棋（本地草稿，不入谱不同步）
   let demoLegalCache = {};        // 历史手合法走法按需缓存（PLAN §H）
+  let demoLegalReqKeys = {};      // 在途 demo_legal 请求对应的缓存键（防旧分支响应串味）
   let teardown = [];              // SPA：本模块的副作用句柄（api.on 退订 + DOM 解绑），destroy 全清
 
   function demoEdge() {
@@ -70,6 +71,12 @@
     // 所以玩家栏必须在这里补渲染一次，否则重进者永远看不到双方名字与 id
     renderPlayerBars(st);
     if (reviewActive && getFb()) {
+      if (st && st.demo) {
+        demoInfo = st.demo;
+        demoLegalCache = {};
+        demoLegalReqKeys = {};
+      }
+      if (demoCursor > demoEdge()) demoCursor = demoEdge();
       applyDemoMode();
       renderDemoMoveList();
       updateDemoUI();
@@ -100,6 +107,7 @@
     // 终局缓存属于「这一局」：对局重开/换房后必须清掉，否则下一局终局会沿用上一局的原谱局面
     originalPositions = null;
     demoLegalCache = {};
+    demoLegalReqKeys = {};
     if ($('demoBar')) $('demoBar').style.display = 'none';
   }
 
@@ -149,7 +157,14 @@
     let lastMove = null;
     if (k > 0) lastMove = k <= bi ? ((state.moves || [])[k - 1] || null) : (demoInfo.moves[k - bi - 1] || null);
     fb.setModel(model, lastMove);
-    fb.setLegalTargets(demoInfo.legalTargetsBySq || {});
+    // 合法走法表：最新一手用服务端随 demo_state 下发的；历史手不能用最新一手的目标表，
+    // 否则高亮/走法全是错的（应取 demo_legal 缓存，没有则先留空，由 updateDemoUI 请求）。
+    if (k === demoEdge()) {
+      fb.setLegalTargets(demoInfo.legalTargetsBySq || {});
+    } else {
+      const cached = demoLegalCache[demoLegalKey(k)];
+      fb.setLegalTargets(cached || {});
+    }
   }
 
   function renderDemoMoveList() {
@@ -239,18 +254,27 @@
       // 感想战不限制驹台：演示时两方持驹都要能选（手番合法性由服务端校验），
       // 清掉对战模式留下的手番限制
       fb.setTurn(null);
-      // 合法走法表：最新一手用 demo_state 下发的；历史手按需向服务端请求（demo_legal）
+      // 合法走法表：最新一手用 demo_state 下发的；历史手按需向服务端请求（demo_legal）。
+      // ⚠️ 演示者在历史手也应可点：服务端 demo_legal 会按该手局面给出合法目标，
+      // 之前这里写成 `amDemo && (freeMode || atEdge)` 把历史手的棋盘直接禁用，
+      // 导致「点历史手后棋盘完全没反应」（感想战看起来像失灵）。
       const atEdge = demoCursor === demoEdge();
       if (freeMode) fb.setLegalTargets({});
       else if (atEdge) fb.setLegalTargets(demoInfo.legalTargetsBySq || {});
-      else requestDemoLegal(demoCursor);
-      fb.setInteractive(amDemo && (freeMode || atEdge));
+      else {
+        const cached = demoLegalCache[demoLegalKey(demoCursor)];
+        fb.setLegalTargets(cached || {});
+        if (!cached) requestDemoLegal(demoCursor);
+      }
+      fb.setInteractive(amDemo);
     }
   }
 
   function requestDemoLegal(index) {
     const key = demoLegalKey(index);
     if (demoLegalCache[key]) { getFb().setLegalTargets(demoLegalCache[key]); return; }
+    if (demoLegalReqKeys[index] === key) return; // 同一局面已有在途请求
+    demoLegalReqKeys[index] = key;
     api.send({ type: 'demo_legal', data: { index } });
   }
 
@@ -291,7 +315,13 @@
     if (typeof c.clearSelection === 'function') clearSelection = c.clearSelection;
 
     teardown.push(api.on('demo_legal', (d) => {
-      demoLegalCache[demoLegalKey(d.index)] = d.legalTargetsBySq;
+      const curKey = demoLegalKey(d.index);
+      const reqKey = demoLegalReqKeys[d.index];
+      delete demoLegalReqKeys[d.index];
+      // 请求发出后推演谱可能已经变化（新分支/撤销），旧响应不能写进新谱的缓存
+      if (reqKey && reqKey !== curKey) return;
+      const key = reqKey || curKey;
+      demoLegalCache[key] = d.legalTargetsBySq;
       const fb = getFb();
       if (fb && reviewActive && demoCursor === d.index) {
         fb.setLegalTargets(d.legalTargetsBySq);
@@ -335,6 +365,8 @@
       // 光标自动跟随：之前在最新一手 → 跟进新一手；浏览历史则停留（可点「回到最新」）
       const prevEdge = demoEdge();
       demoInfo = d;
+      demoLegalCache = {};
+      demoLegalReqKeys = {};
       if (demoCursor >= prevEdge || demoCursor > demoEdge()) demoCursor = demoEdge();
       applyDemoMode();
       renderDemoMoveList();
@@ -357,6 +389,7 @@
     pendingDemoPromo = null;
     freeMode = false;
     demoLegalCache = {};
+    demoLegalReqKeys = {};
     // 注入回调复位为安全默认值（避免 destroy 后仍摸到旧页面的 DOM / 闭包）
     getState = function () { return null; };
     getFb = function () { return null; };

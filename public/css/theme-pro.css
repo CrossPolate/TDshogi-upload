@@ -348,7 +348,7 @@ body {
 
 .shop-slots {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 10px;
 }
 .shop-slot {
@@ -390,6 +390,10 @@ body {
   transition: opacity 0.15s;
 }
 .shop-slot:hover .shop-slot-unequip { opacity: 1; }
+/* 触屏没有 hover：卸下按钮常显，否则用户看不到可卸下入口 */
+@media (hover: none) {
+  .shop-slot-unequip { opacity: 1; }
+}
 
 .shop-toolbar {
   display: flex;
@@ -562,6 +566,7 @@ body {
   flex-shrink: 0;
 }
 .shop-price.free { color: var(--green, #3dcf7a); }
+.shop-price.owned { color: var(--text-dim); font-size: 12px; font-weight: 700; }
 .shop-card .btn { flex-shrink: 0; }
 .shop-actions {
   display: inline-flex;
@@ -570,6 +575,27 @@ body {
   flex-wrap: wrap;
   justify-content: flex-end;
 }
+.shop-bgm-slots {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 6px;
+}
+.shop-bgm-label {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.shop-bgm-slot {
+  min-width: 0;
+  width: 100%;
+  padding: 2px 4px !important;
+  min-height: 28px !important;
+  font-size: 11px !important;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.shop-bgm-slot.active { opacity: 0.92; }
 .shop-preview {
   min-width: 30px;
   min-height: 30px;
@@ -619,4 +645,5 @@ body {
   .shop-msg { margin: 8px 16px 16px; }
   .shop-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
   .shop-redeem .input { width: 120px; }
+  .shop-bgm-slot { font-size: 10px !important; padding: 2px 2px !important; }
 }

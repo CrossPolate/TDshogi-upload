@@ -22,6 +22,7 @@
     theme: 'dark',              // dark | light
     sound: true,                // 行棋/吃子音效
     showCoords: false,          // 棋盘坐标（筋 1–9 / 段 一–九），默认隐藏
+    pieceScale: 100,            // 棋子占格子大小（%，70–120），默认 100%
     dragToMove: false,          // 触屏拖拽走子；关闭时用「点选两步」避免误触
     highlightLastMove: true,    // 上一步落点高亮
     animateMoves: true,         // 走子特效（落子涟漪/吃子火花/升变金光，2026-10-31 升级）
@@ -46,6 +47,9 @@
       options: [['dark', '深色'], ['light', '浅色']] },
     { group: '显示', key: 'showCoords', type: 'bool', label: '棋盘坐标',
       hint: '棋盘四周显示 1–9 筋、一–九 段' },
+    { group: '显示', key: 'pieceScale', type: 'range', label: '棋子占格大小',
+      min: 70, max: 120, step: 5,
+      hint: '调整棋子相对格子的显示比例（100% 为默认）；嫌棋子太小可调大，太大可调小' },
     { group: '显示', key: 'highlightLastMove', type: 'bool', label: '上一步高亮' },
     { group: '显示', key: 'animateMoves', type: 'bool', label: '走子特效',
       hint: '落子涟漪 / 吃子火花 / 升变金光的动效；关闭则棋子直接到位' },
@@ -114,6 +118,9 @@
     // 音量：0–100 整数百分比，默认 50
     const vol = Number(cache.musicVolume);
     cache.musicVolume = Number.isFinite(vol) ? Math.min(100, Math.max(0, Math.round(vol))) : 50;
+    // 棋子占格大小：70–120 整数百分比，默认 100
+    const pscale = Number(cache.pieceScale);
+    cache.pieceScale = Number.isFinite(pscale) ? Math.min(120, Math.max(70, Math.round(pscale))) : 100;
     // select 项白名单：取值必须在 SCHEMA 的 options 里（音效/BGM 选项随素材扩充，
     // 手写死白名单会漏维护；从 SCHEMA 派生则加选项时只改一处）
     for (const it of SCHEMA) {
@@ -141,6 +148,10 @@
    */
   function set(key, value) {
     if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) return false;
+    if (key === 'pieceScale') {
+      const n = Number(value);
+      value = Number.isFinite(n) ? Math.min(120, Math.max(70, Math.round(n))) : 100;
+    }
     const cur = load();
     if (cur[key] === value) return false;
     cur[key] = value;
@@ -175,6 +186,13 @@
       // 保留类名兜底：万一导航还没渲染（面板先打开），至少别报错。
       const btn = document.getElementById('themeToggle') || document.querySelector('.theme-toggle');
       if (btn) btn.textContent = s.theme === 'light' ? '☀️' : '🌙';
+    }
+
+    if (!key || key === 'pieceScale') {
+      const root = document.documentElement;
+      if (root && root.style && typeof root.style.setProperty === 'function') {
+        root.style.setProperty('--piece-scale', String((s.pieceScale || 100) / 100));
+      }
     }
 
     if (!key || key === 'sound') {

@@ -132,28 +132,34 @@
     // 注意：CSS 自定义属性不解析 vw/min()（getComputedStyle 拿到的是原始 token），
     // 因此手机端媒体查询里 --cell-size 设为 auto，由这里按视口算出像素值。
     const vw = Math.min(window.innerWidth, 640);
-    // 扣除页面与棋盘自身的留白（≤640px 时容器左右各 12px、棋盘 padding 6px；
-    // 开启坐标后棋盘 padding 变 16px）。此前按 70/92 预留，白白浪费了近一格宽度，
-    // 手机上棋盘偏小；现在按实际占用量计算，并留 4px 安全边。
-    const coordsOn = !!(window.Settings && window.Settings.get('showCoords'));
-    const chrome = coordsOn ? 58 : 40;
-    const byViewport = Math.floor((vw - chrome) / 9);
-    // 高度也要参与：横屏手机宽度够、高度不够，只看宽度会让棋盘超出屏幕。
+    // 扣除页面与棋盘自身的留白（≤640px 时普通页面容器左右各 12px、棋盘 padding 6px；
+    // 对局页移动端收窄为左右各 4px、棋盘 padding 4px，尽量把宽度让给棋盘；
+    // 开启坐标后棋盘 padding 变大）。留 4px 安全边。
     const vv = window.visualViewport;
     const vvH = vv && Number.isFinite(vv.height) ? vv.height : 0;
     const rawVh = vvH || window.innerHeight;
     const vh = Number.isFinite(rawVh) && rawVh > 0 ? rawVh : 0;
     const landscape = vh > 0 && window.innerWidth > vh;
     const playPage = !!(typeof document.querySelector === 'function' && document.querySelector('.play-layout'));
-    // 预留：导航 + 双方玩家栏 + 双方持驹 + 底部操作条/边距。数值按移动端实际布局估。
-    // 360px 档手机的房间栏/按钮会多折一行，额外预留一格左右的空间。
-    const narrow = !landscape && window.innerWidth < 400 ? 24 : 0;
+    // 对局页竖屏手机：页面可以纵向滚动，不能拿「整页必须一屏放下」来压缩棋盘
+    // （移动浏览器地址栏会让 visualViewport.height 明显小于 innerHeight，旧算法在
+    //  375×~560 的可用高度下会把格子压到 18px）。竖屏时只按宽度铺满。
+    const mobilePlay = playPage && !landscape && vw <= 640;
+    const coordsOn = !!(window.Settings && window.Settings.get('showCoords'));
+    const chrome = coordsOn
+      ? (mobilePlay ? 40 : 58)
+      : (mobilePlay ? 20 : 40);
+    const byViewport = Math.floor((vw - chrome) / 9);
+    // 高度约束只用于横屏手机（宽度够、高度不够，只看宽度会让棋盘超出屏幕）。
+    // 非对局页（练习/复盘等）竖屏沿用原预留，避免短视口溢出。
     const reserved = playPage
-      ? (landscape ? 175 : 348 + narrow)
+      ? (landscape ? 175 : 0)
       : (landscape ? 130 : 200);
     // 测试/无头环境可能没有 innerHeight：此时只用宽度约束，避免退化到最小格。
-    const byHeight = vh ? Math.floor((vh - reserved - (coordsOn ? 32 : 12)) / 9) : Infinity;
-    const byBoard = Math.min(byViewport, byHeight);
+    const byHeight = (vh && (landscape || !playPage)) 
+      ? Math.floor((vh - reserved - (coordsOn ? 32 : 12)) / 9)
+      : Infinity;
+    const byBoard = mobilePlay ? byViewport : Math.min(byViewport, byHeight);
     return Math.max(18, Math.min(48, byBoard));
   }
 
@@ -511,6 +517,9 @@
     // 只清除已渲染的棋子节点，保留容器内的 label 等
     container.querySelectorAll('.hand-piece').forEach((el) => el.remove());
     const list = hands && hands[color] ? hands[color] : [];
+    // 与 board.css 的断点保持一致：≤640px 时 .hand-piece 盒为 36px，
+    // 此前仍按 44px 画内层棋子 → 溢出盒外 8px 并和相邻持驹重叠。
+    const handSize = (typeof window !== 'undefined' && Number(window.innerWidth) <= 640) ? 36 : 44;
     list.forEach((h) => {
       const wrap = document.createElement('div');
       wrap.className = 'hand-piece';
@@ -520,7 +529,7 @@
       wrap.setAttribute('aria-label', `${color === 'b' ? '先手' : '后手'}持驹 ${h.piece}${h.count > 1 ? ' ×' + h.count : ''}`);
       const key = NAME_TO_KEY[h.piece] || 'FU';
       wrap.innerHTML = window.pieceHTML({
-        kind: key, color, promoted: false, size: 44, atlas: getAtlas(), viewpoint,
+        kind: key, color, promoted: false, size: handSize, atlas: getAtlas(), viewpoint,
       });
       if (h.count > 1) {
         const count = document.createElement('span');
