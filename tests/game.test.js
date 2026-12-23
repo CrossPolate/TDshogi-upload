@@ -1,0 +1,79 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const net = require('net');
+const { spawn } = require('child_process');
+
+const freePort = () => new Promise((resolve) => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => {
+    const { port } = s.address();
+    s.close(() => resolve(port));
+  });
+});
+
+/** 打开一条 WS 连接，按类型等待服务端消息 */
+async function client(port, id) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?guest=${id}`);
+  const inbox = [];
+  let wake = () => {};
+  ws.onmessage = (e) => { inbox.push(JSON.parse(e.data)); wake(); };
+  async function next(type, match = () => true) {
+    for (;;) {
+      const i = inbox.findIndex((m) => m.type === type && match(m.data));
+      if (i >= 0) return inbox.splice(i, 1)[0].data;
+      await new Promise((r) => { wake = r; });
+    }
+  }
+  await next('hello');
+  return { next, send: (type, data) => ws.send(JSON.stringify({ type, data })), close: () => ws.close() };
+}
+
+test('两名游客可以建房、走子、认输', { timeout: 30000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdshogi-game-'));
+  const port = await freePort();
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), DATA_DIR: dir },
+    stdio: 'ignore',
+  });
+  const clients = [];
+  t.after(async () => {
+    clients.forEach((c) => c.close());
+    if (child.exitCode === null) {
+      child.kill();
+      await new Promise((r) => child.once('exit', r));
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  let ready = false;
+  for (let i = 0; i < 100 && !ready; i += 1) {
+    ready = await fetch(`http://127.0.0.1:${port}/readyz`).then((r) => r.ok, () => false);
+    if (!ready) await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(ready, '服务未就绪');
+
+  const a = await client(port, 'a'.repeat(24));
+  const b = await client(port, 'b'.repeat(24));
+  clients.push(a, b);
+
+  a.send('create_room', { timeControl: '10:00' });
+  const { code } = await a.next('room_created');
+  b.send('join_room', { code });
+
+  // 先后手由服务端决定，按下发的 seat 找出先手
+  const first = await a.next('state', (s) => s.seat && s.legalMoves && s.status === 'PLAYING');
+  const [black, white] = first.seat === 'b' ? [a, b] : [b, a];
+
+  white.send('move', { usi: '3c3d' });
+  await white.next('error', (e) => e.message === '还没轮到你');
+  black.send('move', { usi: '7g7f' });
+  await white.next('state', (s) => JSON.stringify(s).includes('7g7f'));
+
+  white.send('resign');
+  await black.next('game_over');
+});
