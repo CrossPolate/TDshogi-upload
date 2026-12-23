@@ -1,6 +1,6 @@
 # TDShogi 维护说明
 
-在线将棋对战平台。Node 22.12+（见 `.nvmrc`），Express + ws 单进程，SQLite；前端原生 JS 单页应用。
+在线将棋对战平台。Node 22+（见 `.nvmrc`），Express + ws 单进程，SQLite；前端原生 JS 单页应用。
 功能与环境变量见 `README.md`，部署见 `DEPLOY.md`。
 
 ## 常用命令

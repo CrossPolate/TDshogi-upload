@@ -11,7 +11,6 @@
 'use strict';
 
 const assets = require('./assets');
-const mm = require('music-metadata');
 
 const BYOYOMI_MAX_BYTES = 2 * 1024 * 1024;
 const BGM_MAX_BYTES = 12 * 1024 * 1024;
@@ -43,6 +42,8 @@ async function probe(buf) {
   if (!b.kind) return { ok: false, error: '无法识别的音频容器（仅支持 mp3 / ogg / wav）', code: 'BAD_AUDIO' };
   let meta;
   try {
+    // music-metadata 只发布 ES 模块；用 import() 加载，Node 22.0 起都能用
+    const mm = await import('music-metadata');
     meta = await mm.parseBuffer(buf, { size: buf.length }, { duration: true, skipCovers: true });
   } catch (_) {
     return { ok: false, error: '音频文件损坏或无法解析', code: 'BAD_AUDIO' };

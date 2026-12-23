@@ -24,7 +24,7 @@
     "sync-engine": "node scripts/sync-engine.js"
   },
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22"
   },
   "dependencies": {
     "better-sqlite3": "^13.0.3",

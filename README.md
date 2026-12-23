@@ -158,7 +158,7 @@ npm run release:smoke    # 包校验 + 临时目录生产冒烟（npm ci --omit=
 npm run backup           # 升级前备份真实数据（SQLite）
 ```
 
-环境要求：**Node.js 22.12+**（better-sqlite3 v13 硬性要求）。无需 C++ 编译工具链——
+环境要求：**Node.js 22+**（better-sqlite3 v13 硬性要求）。无需 C++ 编译工具链——
 仓库根 `.npmrc` 的 `ignore-scripts=true` 阻止 npm 对自带预编译二进制的包做无谓的 `node-gyp rebuild`。
 
 若 `npm install` 报 node-gyp / gyp ERR，检查 `.npmrc` 是否被改坏；验证依赖健康：
