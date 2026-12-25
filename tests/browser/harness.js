@@ -223,9 +223,13 @@ async function startChrome() {
   return {
     open,
     async close() {
-      ws.close();
+      try { ws.close(); } catch (_) { /* 已断开 */ }
       await stop(child, 'SIGKILL');
-      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      // Windows 上 Chrome 子进程可能比主进程晚一点释放 profile 锁：重试清理，
+      // 且清理失败不应把已经通过的用例判为失败。
+      for (let i = 0; i < 30; i += 1) {
+        try { fs.rmSync(profile, { recursive: true, force: true }); return; } catch (_) { await sleep(250); }
+      }
     },
   };
 }
