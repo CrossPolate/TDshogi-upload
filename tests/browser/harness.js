@@ -39,12 +39,19 @@ async function until(fn, what, ms = 10000) {
   }
 }
 
-/** 停掉子进程并等它真正退出 */
+/** 停掉子进程并等它真正退出（无 signal 时优先走服务支持的 IPC 优雅停机，Windows 也能落快照） */
 async function stop(child, signal) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise((r) => { child.once('exit', r); });
-  child.kill(signal);
-  await exited;
+  if (!signal && child.connected) {
+    try { child.send({ type: 'shutdown' }); } catch (_) { child.kill(); }
+    const force = setTimeout(() => { try { if (child.exitCode === null) child.kill('SIGKILL'); } catch (_) {} }, 15000);
+    await exited;
+    clearTimeout(force);
+  } else {
+    child.kill(signal);
+    await exited;
+  }
 }
 
 /** 隔离的服务进程：临时数据目录，可原地重启 */
@@ -56,7 +63,7 @@ async function startServer(env = {}) {
     child = spawn(process.execPath, ['server.js'], {
       cwd: ROOT,
       env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), DATA_DIR: dir, ...env },
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     });
     await until(() => fetch(`http://127.0.0.1:${port}/readyz`).then((r) => r.ok, () => false), '服务启动');
   };
