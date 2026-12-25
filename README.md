@@ -277,7 +277,7 @@ node -e "const db=require('better-sqlite3')(':memory:');db.exec('create table t(
 
 ## WebSocket 协议
 
-连接：`ws://<host>/ws`，子协议 `['tdshogi', 'guest.<guestId|accountToken>', 'key.<持有证明>']`（`key.` 可省略；旧的 `?guest=&key=` 查询参数仍兼容）
+连接：`ws://<host>/ws`，连接后的第一条消息发送 `{"type":"auth","data":{"guestId":"<游客 ID 或账号 token>","key":"<游客持有证明，可省略>"}}`；10 秒内未认证即断开。旧的 `?guest=&key=` 查询参数仍兼容；不要把凭证放进网址或子协议。
 
 客户端消息：`create_room {timeControl?,isPrivate?,password?,handicap?}` `join_room {code}` `quick_match`
 `cancel_match` `move {usi}` `resign`
