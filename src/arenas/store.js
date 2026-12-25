@@ -6,14 +6,13 @@
  * Arena-lite（1.8 WP8）与淘汰赛/瑞士制不同：没有固定报名名单和固定轮次，
  * 而是在时间窗口内持续加入、按积分反复配对，所以单独存 `arenas.json`。
  */
-const { readJson, writeJson } = require('../storage');
+const { readJson, asTable, writeJson } = require('../storage');
 
 let cache = null;
 
 function getCache() {
   if (!cache) {
-    const data = readJson('arenas.json', {});
-    cache = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    cache = asTable(readJson('arenas.json', {}));
   }
   return cache;
 }

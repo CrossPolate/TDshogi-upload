@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const { readJson, writeJson } = require('./storage');
+const { readJson, asTable, writeJson } = require('./storage');
 const auth = require('./auth');
 const log = require('./logger');
 
@@ -55,9 +55,7 @@ function defaultRating() {
  * 加载全部评级表（内存缓存）。
  */
 function loadRatings() {
-  const data = readJson('ratings.json', {});
-  if (!data || typeof data !== 'object') return {};
-  return data;
+  return asTable(readJson('ratings.json', {}));
 }
 
 let cache = null;

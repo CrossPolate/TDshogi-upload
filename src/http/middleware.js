@@ -56,6 +56,7 @@ function securityHeaders(req, res, next) {
     "connect-src 'self' ws: wss:", // WS 是对局主通道，必须放行
     "frame-ancestors 'self'",
     "base-uri 'self'",
+    "form-action 'self'",
     "object-src 'none'",
   ].join('; '));
   next();

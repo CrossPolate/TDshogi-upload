@@ -17,7 +17,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { readJson, writeJson } = require('./storage');
+const { readJson, writeJson, asTable } = require('./storage');
 const auth = require('./auth');
 const log = require('./logger');
 
@@ -79,7 +79,7 @@ function paramsFor(alg) {
 
 let cache = null;
 function getCache() {
-  if (!cache) cache = readJson(ACCOUNTS_FILE, {}) || {};
+  if (!cache) cache = asTable(readJson(ACCOUNTS_FILE, {}));
   return cache;
 }
 function persist() {

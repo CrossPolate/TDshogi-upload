@@ -364,6 +364,7 @@
       /** 读请求的身份头（不放网址，避免进访问日志） */
       function readHeaders() {
         const h = { 'x-guest-id': guest.id };
+        if (guest.key) h['x-guest-key'] = guest.key;
         if (adminToken) h['x-admin-token'] = adminToken;
         return h;
       }
@@ -753,7 +754,7 @@
             : '';
           html.push(`<div class="rv-move-row${cursor === no ? ' current' : ''}">
         <span class="rv-no">${no}</span>
-        <span class="rv-mv${cursor === no ? ' cursor' : ''}${isBookmarked(no) ? ' bookmark' : ''}${hasComment(no) ? ' has-comment' : ''}${hasVariation(no) ? ' has-var' : ''}" data-no="${no}">${mark} ${text}${timeTxt}${anaTxt}</span>
+        <span class="rv-mv${cursor === no ? ' cursor' : ''}${isBookmarked(no) ? ' bookmark' : ''}${hasComment(no) ? ' has-comment' : ''}${hasVariation(no) ? ' has-var' : ''}" data-no="${no}">${mark} ${esc(text)}${timeTxt}${anaTxt}</span>
       </div>`);
           // §L：评论直接展示在手数下方（旧格式位置），管理员可就地编辑/删除
           const cs = (review.comments && review.comments[no]) || [];

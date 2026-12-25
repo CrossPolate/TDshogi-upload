@@ -362,6 +362,13 @@ const wss = new WebSocketServer({
       try { cb(false, 503, 'Service Unavailable', { 'Retry-After': '5' }); } catch (_) { /* 忽略 */ }
       return;
     }
+    if (!netInfo.originAllowed(info.req)) {
+      log.warn('ws', '拒绝来自其他网站的 WebSocket 握手（反代需传 Host，或设置 WS_ALLOWED_ORIGINS）', {
+        origin: info.req.headers.origin, host: info.req.headers.host,
+      });
+      cb(false, 403, 'Forbidden');
+      return;
+    }
     try {
       const ip = netInfo.clientIp(info.req);
       const r = require('./src/ipban').check(ip);

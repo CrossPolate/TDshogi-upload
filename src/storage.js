@@ -949,7 +949,16 @@ function listRecordFiles(exts = ['.json']) {
   return [];
 }
 
+/**
+ * 以外部传入的 id 为键的表用无原型对象承载：否则 `__proto__` / `constructor` 会查到内建对象，
+ * 被当成一条存在的记录，写入时还会污染全局原型。
+ */
+function asTable(data) {
+  return Object.assign(Object.create(null), data && typeof data === 'object' && !Array.isArray(data) ? data : {});
+}
+
 module.exports = {
+  asTable,
   DATA_DIR,
   DB_PATH, // src/backup.js 需要（避免在别处重复推导路径）
   RECORDS_DIR,

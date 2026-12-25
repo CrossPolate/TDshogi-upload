@@ -126,6 +126,12 @@ module.exports = function applyDemo(X) {
       const rid = roomId || (seatInfo ? seatInfo.roomId : this.clientToRoom.get(clientId));
       const room = this._room(rid);
       if (!room) return { ok: false, error: '对局房间不存在（可能已清理，请到棋谱页复盘）' };
+      // 私人房间只对对局双方和已在房内的人开放，知道房间 id 也不能绕过密码
+      const me = this.playerRegistry ? this.playerRegistry(clientId) : null;
+      const isPlayer = !!me && ['b', 'w'].some((seat) => room.players[seat] && room.players[seat].playerId === me.playerId);
+      if (room.isPrivate && !isPlayer && this.clientToRoom.get(clientId) !== room.id) {
+        return { ok: false, error: '这是私人房间，请先进入房间' };
+      }
       if (room.status !== 'FINISHED') return { ok: false, error: '对局尚未结束' };
       if (!room.demo) this._initDemo(room);
       const demo = room.demo;

@@ -120,6 +120,14 @@ function guestOf(req) {
   return (req.headers && req.headers['x-guest-id']) || req.query.guest;
 }
 
+/**
+ * 读接口的归属判定：游客 id 会随公开战绩下发，只凭 id 不能读私有棋谱，
+ * 已绑定持有证明的会话还要带对 `x-guest-key`。
+ */
+function resolveReader(req) {
+  return resolveOwnerWrite(guestOf(req), req.headers['x-guest-key']).owner;
+}
+
 /** 文件名清洗：去掉路径分隔与危险字符 */
 function sanitize(s) {
   return String(s || '').replace(/[\\/:*?"<>|\r\n]/g, '_').slice(0, 20) || '无名';
@@ -137,4 +145,4 @@ function checkAdmin(req) {
   return admin.verify(token) ? token : null;
 }
 
-module.exports = { protocol, VERSION, resolvePlayer, resolveOwner, resolveOwnerWrite, resolveAccount, guestOf, sanitize, checkAdmin };
+module.exports = { protocol, VERSION, resolvePlayer, resolveOwner, resolveOwnerWrite, resolveReader, resolveAccount, sanitize, checkAdmin };

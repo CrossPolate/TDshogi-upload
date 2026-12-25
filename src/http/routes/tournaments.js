@@ -18,6 +18,7 @@
 'use strict';
 
 const tournaments = require('../../tournaments');
+const auth = require('../../auth');
 const records = require('../../records');
 const { checkAdmin, resolveAccount } = require('../context');
 
@@ -165,7 +166,7 @@ module.exports = function registerTournaments(app) {
       req.params.id,
       req.body && req.body.matchId,
       req.body && req.body.reason,
-      { id: actor.id, name: (req.body && req.body.name) || null }
+      { id: actor.id, name: (auth.load(actor.id) || {}).name || null }
     );
     if (!r.ok) return fail(res, r.error);
     res.json({ ok: true, rematch: r.rematch, tournament: r.tournament });

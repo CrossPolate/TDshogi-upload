@@ -65,7 +65,7 @@
       const $ = (id) => UI.$(id);
       const teardown = this._teardown;
       const guest = global.NAV.getGuest();
-      const guestHeaders = { headers: { 'x-guest-id': guest.id } };
+      const guestHeaders = { headers: { 'x-guest-id': guest.id, 'x-guest-key': guest.key || '' } };
 
       let puzzle = null;
       let state = null;

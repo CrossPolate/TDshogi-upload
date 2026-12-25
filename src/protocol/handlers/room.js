@@ -13,6 +13,8 @@
  */
 'use strict';
 
+const ratelimit = require('../../ratelimit');
+
 /**
  * 统一的失败回执（⚠️ 2026-10-02 体验修复，问题 3/6）。
  *
@@ -34,6 +36,19 @@ function fail(h, clientId, res) {
   h._error(clientId, (res && res.error) || '操作失败', Object.keys(extra).length ? extra : undefined);
 }
 
+/** 带密码进房：同一 IP 对同一房间猜错太多次后，直接拒绝而不再校验 */
+function withPasswordLimit(h, clientId, room, password, enter) {
+  if (!password) return enter();
+  const info = h.playerRegistry.get(clientId);
+  const key = `${(info && info.ip) || clientId}|${String(room).trim().toUpperCase()}`;
+  if (ratelimit.roomPassword.peek(key).remaining <= 0) {
+    return { ok: false, needPassword: true, error: '密码错误次数过多，请 10 分钟后再试' };
+  }
+  const res = enter();
+  if (!res.ok && res.needPassword) ratelimit.roomPassword.hit(key);
+  return res;
+}
+
 module.exports = {
   /** create_room：参数校验/建房规则在 `rooms.createRoom`，这里只透传 */
   _hCreateRoom(clientId, player, data) {
@@ -50,7 +65,9 @@ module.exports = {
   },
 
   _hJoinRoom(clientId, player, data) {
-    const res = this.rooms.joinRoom(player, data && data.code, (data && data.password) || '');
+    const password = (data && data.password) || '';
+    const res = withPasswordLimit(this, clientId, data.code, password,
+      () => this.rooms.joinRoom(player, data.code, password));
     if (res.ok) {
       this._send(clientId, { type: 'room_joined', data: res });
     } else {
@@ -79,7 +96,9 @@ module.exports = {
 
   /** spectate：roomId 也可传 6 位房间码；password 用于私人房间观战（PLAN §T2） */
   _hSpectate(clientId, player, data) {
-    const res = this.rooms.spectate(clientId, data && (data.roomId || data.code), player.playerId, data && data.password);
+    const room = data.roomId || data.code;
+    const res = withPasswordLimit(this, clientId, room, data.password,
+      () => this.rooms.spectate(clientId, room, player.playerId, data.password));
     if (res.ok) {
       this._send(clientId, { type: 'spectating', data: { roomId: res.roomId, seat: res.seat || null, rebind: !!res.rebind } });
       const state = this.rooms.getRoomStateForClient(clientId);
