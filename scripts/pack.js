@@ -74,8 +74,17 @@ const FILES = [
   'boot.js',
 ];
 
+/** 统一按 LF 读取/比较：Windows 上 core.autocrlf 把工作区换成 CRLF，但提交的 bundle 是 LF */
+function readScript(file) {
+  return fs.readFileSync(path.join(DIR, file), 'utf8').replace(/\r\n/g, '\n');
+}
+
+function readBundle() {
+  return fs.readFileSync(OUT, 'utf8').replace(/\r\n/g, '\n');
+}
+
 function build() {
-  return FILES.map((f) => `/* ==== js/${f} ==== */\n${fs.readFileSync(path.join(DIR, f), 'utf8')}`).join('\n');
+  return FILES.map((f) => `/* ==== js/${f} ==== */\n${readScript(f)}`).join('\n');
 }
 
 /** 磁盘上有、清单里没有的脚本（漏登记会导致页面静默缺功能） */
@@ -93,7 +102,7 @@ if (require.main === module) {
     process.exit(1);
   }
   if (mode === 'check') {
-    if (fs.readFileSync(OUT, 'utf8') !== build()) {
+    if (readBundle() !== build()) {
       console.error('app.bundle.js 与源文件不一致，请运行 npm run pack -- app');
       process.exit(1);
     }
