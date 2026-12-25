@@ -154,6 +154,12 @@
   .hand-label { width: 30px; font-size: 11px; }
 }
 
+/* 横屏手机：7 种持驹竖排要放进棋盘高度（尺寸与 board.js renderHands 一致） */
+@media (max-height: 520px) and (orientation: landscape) {
+  .play-page .shogi-board { padding: 4px; }
+  .hand-piece { width: 34px; height: 34px; }
+}
+
 /* ============================================================
    棋盘坐标（PLAN §S4，设置里可开关，默认隐藏）
    ------------------------------------------------------------

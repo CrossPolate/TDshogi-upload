@@ -6574,8 +6574,9 @@
     const byViewport = Math.floor((vw - chrome) / 9);
     // 高度约束只用于横屏手机（宽度够、高度不够，只看宽度会让棋盘超出屏幕）。
     // 非对局页（练习/复盘等）竖屏沿用原预留，避免短视口溢出。
+    // 横屏手机的对局页把玩家栏放到棋盘右侧（style.css 同条件），只需扣掉导航栏与边距。
     const reserved = playPage
-      ? (landscape ? 175 : 0)
+      ? (landscape ? (vh <= 520 ? 62 : 175) : 0)
       : (landscape ? 130 : 200);
     // 测试/无头环境可能没有 innerHeight：此时只用宽度约束，避免退化到最小格。
     const byHeight = (vh && (landscape || !playPage)) 
@@ -6941,7 +6942,10 @@
     const list = hands && hands[color] ? hands[color] : [];
     // 与 board.css 的断点保持一致：≤640px 时 .hand-piece 盒为 36px，
     // 此前仍按 44px 画内层棋子 → 溢出盒外 8px 并和相邻持驹重叠。
-    const handSize = (typeof window !== 'undefined' && Number(window.innerWidth) <= 640) ? 36 : 44;
+    const vw = typeof window !== 'undefined' ? Number(window.innerWidth) : 0;
+    const vh = typeof window !== 'undefined' ? Number(window.innerHeight) : 0;
+    const landscapePhone = vh > 0 && vh <= 520 && vw > vh;
+    const handSize = landscapePhone ? 34 : (vw > 0 && vw <= 640 ? 36 : 44);
     list.forEach((h) => {
       const wrap = document.createElement('div');
       wrap.className = 'hand-piece';
@@ -19280,7 +19284,12 @@ function scrollBoardIntoViewOnce() {
   if (boardScrolled) return;
   boardScrolled = true;
   if (window.innerWidth > 900) return;
-  const el = $('roomTop') || $('boardContainer');
+  // 屏幕矮的手机放不下房间信息栏：横屏直接对齐棋盘，竖屏从对手玩家栏开始，双方棋钟都留在屏内
+  const { innerWidth: vw, innerHeight: vh } = window;
+  let id = 'roomTop';
+  if (vh <= 520 && vw > vh) id = 'spriteStage';
+  else if (vh <= 700 && vw <= 640) id = 'topPlayerBar';
+  const el = $(id) || $('boardContainer');
   if (!el) return;
   const t = setTimeout(() => {
     try { el.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_) {}
@@ -20387,7 +20396,9 @@ function showResult(st) {
       }
 
       function checkSilentConnection() {
-        if (disposed || replacedByOther || connState !== 'online' || !api.isConnected()) return;
+        if (disposed || replacedByOther || !api.isConnected()) return;
+        // syncing 也要查：走子确认超时会先切到 syncing，若连接其实已假死，在旧连接上重试多少次都没用
+        if (connState !== 'online' && connState !== 'syncing') return;
         if (!state || state.status !== 'PLAYING') return;
         const last = api.lastMessageAt || lastStateAt || 0;
         if (!last) return;

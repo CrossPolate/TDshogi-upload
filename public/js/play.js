@@ -738,7 +738,9 @@
       }
 
       function checkSilentConnection() {
-        if (disposed || replacedByOther || connState !== 'online' || !api.isConnected()) return;
+        if (disposed || replacedByOther || !api.isConnected()) return;
+        // syncing 也要查：走子确认超时会先切到 syncing，若连接其实已假死，在旧连接上重试多少次都没用
+        if (connState !== 'online' && connState !== 'syncing') return;
         if (!state || state.status !== 'PLAYING') return;
         const last = api.lastMessageAt || lastStateAt || 0;
         if (!last) return;

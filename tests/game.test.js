@@ -76,12 +76,25 @@ test('两名游客可以建房、走子、认输；未认证的连接被拒', { 
 
   // 先后手由服务端决定，按下发的 seat 找出先手
   const first = await a.next('state', (s) => s.seat && s.legalMoves && s.status === 'PLAYING');
-  const [black, white] = first.seat === 'b' ? [a, b] : [b, a];
+  const black = first.seat === 'b' ? a : b;
+  let white = black === a ? b : a;
 
   white.send('move', { usi: '3c3d' });
   await white.next('error', (e) => e.message === '还没轮到你');
   black.send('move', { usi: '7g7f' });
   await white.next('state', (s) => JSON.stringify(s).includes('7g7f'));
+
+  // 断线后重连：对手要立刻收到“已断线”和“已回来”，而不是等到下一手
+  const id = white === a ? 'a'.repeat(24) : 'b'.repeat(24);
+  white.close();
+  await black.next('state', (s) => s.players.w.connected === false);
+  white = await client(port, id);
+  clients.push(white);
+  white.send('request_state', {});
+  const back = await white.next('state');
+  assert.strictEqual(back.seat, 'w');
+  assert.deepStrictEqual(back.moves, ['7g7f']);
+  await black.next('state', (s) => s.players.w.connected === true);
 
   white.send('resign');
   const over = await black.next('game_over');

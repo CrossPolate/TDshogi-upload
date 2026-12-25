@@ -2,13 +2,14 @@
  * 不缓存 API / 健康探针 / WS / 用户上传数据；activate 只清理本站 tdshogi- 前缀的旧 cache。 */
 'use strict';
 
-const CACHE = 'tdshogi-shell-evening-1';
+const CACHE = 'tdshogi-shell-evening-2';
 const CACHE_PREFIX = 'tdshogi-';
 const APP_SHELL_URL = '/app.html';
 const OFFLINE_URL = '/offline.html';
 const SHELL = [
   '/app.html',
   '/offline.html',
+  '/offline.js',
   '/manifest.webmanifest',
   '/favicon.svg',
   '/icons/icon-192.png',

@@ -114,12 +114,13 @@ module.exports = {
       const wantRoom = data && data.roomId;
       const rec = this.rooms.reconnect(clientId, player.playerId, wantRoom);
       if (rec.ok) {
-        state = this.rooms.getRoomStateForClient(clientId);
-      } else {
-        // 页面跳转竞态兜底：新连接先于旧连接 close 到达时无绑定
-        const bound = this.rooms.bindToActiveGame(clientId, player.playerId, wantRoom);
-        if (bound && bound.ok) state = this.rooms.getRoomStateForClient(clientId);
+        // 推给整个房间（含本连接）：只回给重连方的话，对手会一直看到“断线 · 将判你获胜”，直到下一手
+        this.rooms.pushRoomState(rec.roomId);
+        return;
       }
+      // 页面跳转竞态兜底：新连接先于旧连接 close 到达时无绑定
+      const bound = this.rooms.bindToActiveGame(clientId, player.playerId, wantRoom);
+      if (bound && bound.ok) state = this.rooms.getRoomStateForClient(clientId);
     }
     if (state) {
       this._send(clientId, { type: 'state', data: state });

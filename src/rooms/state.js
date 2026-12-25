@@ -190,6 +190,12 @@ module.exports = function applyState(X) {
       }
     },
 
+    /** 向房间全员（双方与观战者）推送最新状态 */
+    pushRoomState(roomId) {
+      const room = this._room(roomId);
+      if (room) this._pushState(room);
+    },
+
     /**
      * 大厅「进行中对局」列表（REST 轮询用）。
      * 私人房间不出现（PLAN §T2）——这个列表就是给陌生人点进去观战用的。

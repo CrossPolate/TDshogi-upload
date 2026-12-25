@@ -9,6 +9,7 @@
 npm ci                 # 安装依赖（.npmrc 里 ignore-scripts=true，不要删）
 npm run dev            # http://localhost:3000
 npm test               # tests/*.test.js
+npm run test:browser   # 对局页浏览器测试（超时、断线、手机布局、离线页），需本机 Chrome，约 2 分钟；可加名称片段只跑一项
 npm run lint           # 应为 0 error；现有 warning 改到时顺手清
 npm run typecheck      # 只检查带 // @ts-check 的文件
 npm run pack -- app    # 改了 public/js 后必须运行
@@ -23,6 +24,9 @@ npm run pack -- app    # 改了 public/js 后必须运行
 - 前端请求的身份放请求头（`x-admin-token` / `x-account-token` / `x-guest-id`），WebSocket 放在连接后的首条 `auth` 消息里；不要放网址或子协议。
   服务端仍接受旧的查询参数，仅为兼容。
 - `review-*.js`、`profile-items.js` 的依赖经 `init(ctx)` 注入，eslint 对它们开了 `no-undef`。
+- 改了 `public/sw.js` 的预缓存清单或其中不走网络优先的文件（离线页、图片），要改 `CACHE` 名，否则老用户拿到旧文件。
+- 横屏手机的对局布局分三处，条件都是“高 ≤520 且横屏”，要一起改：`style.css` 的媒体查询、`board.js` 的 `cellSize()` / `renderHands()`、
+  `play-views.js` 的自动滚动。
 - 运行数据在 `data/`、`public/uploads/`，不进 git。
 - `public/engine/` 是 GPL-3.0 的 Fairy-Stockfish，已提交进仓库。
 
