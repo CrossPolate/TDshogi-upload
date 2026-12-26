@@ -112,7 +112,7 @@ function safeCall(fn, fallback) {
 function computeReadiness(opts) {
   let state = safeCall(() => opts.getState(), 'unknown');
   if (typeof state !== 'string' || !state) state = 'unknown';
-  let dbOk = false;
+  let dbOk;
   try {
     dbOk = !!opts.probeDb();
   } catch (_) {
@@ -169,7 +169,7 @@ function createHealthHandlers(options = {}) {
 
   /** 管理员诊断：未授权 403；授权后返回详细运行态（始终 200，便于排障） */
   function adminDetail(req, res) {
-    let allowed = false;
+    let allowed;
     try { allowed = !!checkAdmin(req); } catch (_) { allowed = false; }
     try { res.setHeader('Cache-Control', NO_STORE); } catch (_) { /* 忽略 */ }
     if (!allowed) {

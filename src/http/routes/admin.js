@@ -27,7 +27,7 @@ const announcements = require('../../announcements');
 const reports = require('../../reports');
 const puzzles = require('../../puzzles');
 const { adminOnly, adminWrite, adminWriteAsync, tournamentAction } = require('../middleware');
-const { protocol, resolvePlayer } = require('../context');
+const { protocol } = require('../context');
 
 /**
  * 管理端「用户 id」解析（Bug3）。

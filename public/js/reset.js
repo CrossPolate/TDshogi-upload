@@ -22,14 +22,14 @@
         <input class="input" id="resetIdentifier" placeholder="用户名或邮箱" style="margin-bottom:10px;">
         <button class="btn btn-primary" id="btnForgot" style="width:100%;">发送重置邮件</button>
       </div>
-      <div id="resetWithToken" style="display:${token ? 'block' : 'none'};">
+      <form id="resetWithToken" style="display:${token ? 'block' : 'none'};">
         <div style="font-size:12px;color:var(--text-dim);line-height:1.8;margin-bottom:12px;">
           设置新密码。提交后该账号所有旧会话会立即失效。
         </div>
-        <input type="password" class="input" id="resetPassword" placeholder="新密码（至少 8 位）" style="margin-bottom:10px;">
-        <input type="password" class="input" id="resetPassword2" placeholder="确认新密码" style="margin-bottom:10px;">
-        <button class="btn btn-primary" id="btnReset" style="width:100%;">设置新密码</button>
-      </div>
+        <input type="password" class="input" id="resetPassword" name="new-password" autocomplete="new-password" placeholder="新密码（至少 8 位）" style="margin-bottom:10px;">
+        <input type="password" class="input" id="resetPassword2" name="confirm-password" autocomplete="new-password" placeholder="确认新密码" style="margin-bottom:10px;">
+        <button class="btn btn-primary" id="btnReset" type="submit" style="width:100%;">设置新密码</button>
+      </form>
       <div id="resetMsg" role="status" aria-live="polite" style="margin-top:12px;font-size:12px;color:var(--gold-light);line-height:1.7;"></div>
       <div style="margin-top:16px;"><a class="btn btn-ghost btn-sm" href="index.html">返回首页</a></div>
     </div>
@@ -47,11 +47,11 @@
         el.textContent = text;
         el.style.color = err ? 'var(--red-light)' : 'var(--gold-light)';
       };
-      const on = (id, fn) => {
+      const on = (id, fn, type = 'click') => {
         const el = $(id);
         if (!el) return;
-        el.addEventListener('click', fn);
-        teardown.push(() => el.removeEventListener('click', fn));
+        el.addEventListener(type, fn);
+        teardown.push(() => el.removeEventListener(type, fn));
       };
 
       on('btnForgot', async () => {
@@ -69,7 +69,8 @@
         } catch (_) { msg('发送失败，请稍后重试', true); }
       });
 
-      on('btnReset', async () => {
+      on('resetWithToken', async (e) => {
+        e.preventDefault();
         const p1 = (($('resetPassword') && $('resetPassword').value) || '');
         const p2 = (($('resetPassword2') && $('resetPassword2').value) || '');
         if (!p1 || p1 !== p2) return msg('两次密码不一致', true);
@@ -100,7 +101,7 @@
           const t = setTimeout(() => global.Router.navigate('profile.html'), 800);
           teardown.push(() => clearTimeout(t));
         } catch (_) { msg('重置失败，请稍后重试', true); }
-      });
+      }, 'submit');
     },
     unmount() {
       (this._teardown || []).forEach((fn) => { try { fn(); } catch (_) {} });

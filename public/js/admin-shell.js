@@ -43,7 +43,8 @@
     }
 
     // ---- 登录 / 登出 ----
-    on($('btnAdminLogin'), 'click', () => {
+    on($('adminLoginCard'), 'submit', (e) => {
+      e.preventDefault();
       const pwEl = $('adminPassword');
       const password = pwEl ? pwEl.value : '';
       if (!password) return toast('请输入管理密码');

@@ -13,13 +13,15 @@
     p{font-size:15px;line-height:1.8;color:#bdcccb}
     a{display:block;text-align:center;margin-top:24px;padding:13px;border-radius:8px;background:#efc486;color:#10272a;text-decoration:none;font-weight:700}
   </style>
+  <script src="/offline.js" defer></script>
 </head>
 <body>
   <div class="wrap"><div class="card">
     <div class="logo"><img src="/favicon.svg" width="36" height="36" alt=""> TDShogi</div>
     <h1>网络连接已断开</h1>
-    <p>对局中的棋钟可能仍在走。请检查网络，恢复连接后尽快返回对局。</p>
-    <a href="/">重新连接</a>
+    <p>对局中的棋钟可能仍在走。请检查网络，恢复连接后会自动返回刚才的页面。</p>
+    <!-- 空地址 = 重新打开当前网址：断网时地址栏仍是对局页，回首页会丢掉房间 -->
+    <a href="">重新连接</a>
   </div></div>
 </body>
 </html>

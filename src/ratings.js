@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const { readJson, writeJson } = require('./storage');
+const { readJson, asTable, writeJson } = require('./storage');
 const auth = require('./auth');
 const log = require('./logger');
 
@@ -55,9 +55,7 @@ function defaultRating() {
  * 加载全部评级表（内存缓存）。
  */
 function loadRatings() {
-  const data = readJson('ratings.json', {});
-  if (!data || typeof data !== 'object') return {};
-  return data;
+  return asTable(readJson('ratings.json', {}));
 }
 
 let cache = null;
@@ -172,10 +170,8 @@ function applyGameResult(playerA, playerB, winner, opts = {}) {
   const rA = a.rating;
   const rB = b.rating;
   const scoreA = winner === 'b' ? 1 : winner === '-' ? 0.5 : 0;
-  const scoreB = 1 - scoreA;
 
   const eA = expectedScore(rA, rB);
-  const eB = expectedScore(rB, rA);
 
   a.rating = Math.round(rA + K * (scoreA - eA));
   // 零和：B 的增量取 A 实际增量的相反数。两次独立 Math.round 会让 rA+rB 产生 ±1 漂移

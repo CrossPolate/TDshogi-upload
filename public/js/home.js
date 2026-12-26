@@ -23,14 +23,94 @@
     render() {
       return `
   <main class="container dojo-home">
-    <!-- Hero 区 -->
-    <section class="hero">
+    <!-- 二次元看板娘大厅（FEATURE_ANIME 开启且非传统模式时显示） -->
+    <section class="anime-lobby" id="animeLobby" hidden aria-label="看板娘大厅">
+      <div class="anime-lobby-petals" aria-hidden="true">
+        <span class="anime-petal" style="left:8%;--dur:11s;--delay:0s;"></span>
+        <span class="anime-petal" style="left:24%;--dur:14s;--delay:-3s;"></span>
+        <span class="anime-petal" style="left:41%;--dur:12.5s;--delay:-6s;"></span>
+        <span class="anime-petal" style="left:62%;--dur:15s;--delay:-2s;"></span>
+        <span class="anime-petal" style="left:82%;--dur:13s;--delay:-8s;"></span>
+      </div>
+
+      <div class="anime-stage" id="animeStage" role="button" tabindex="0" aria-label="点击与看板娘对话">
+        <img class="anime-stage-img" id="animeStageImg" src="/img/anime/koharu.jpg" alt="看板娘立绘">
+        <div class="anime-stage-vignette"></div>
+        <div class="anime-stage-top">
+          <div class="anime-char-tag">
+            <strong id="animeCharName">小春</strong>
+            <span class="anime-char-badge" id="animeCharBadge">見習</span>
+          </div>
+          <div class="anime-stage-actions">
+            <button type="button" class="anime-chip-btn" id="animeSwitchChar">切换角色</button>
+            <button type="button" class="anime-chip-btn" id="animeZenBtn" aria-pressed="false">纯享立绘</button>
+          </div>
+        </div>
+        <div class="anime-dialogue" id="animeDialogue">
+          <div class="anime-dialogue-head">
+            <span id="animeCharTitle">天锻道场见习生</span>
+            <span class="anime-dialogue-hint">点击立绘对话</span>
+          </div>
+          <p class="anime-dialogue-text" id="animeDialogueText">欢迎回到天锻道场！今天也一起下一盘好棋吧。</p>
+        </div>
+      </div>
+
+      <div class="anime-panel">
+        <div class="anime-panel-brand">
+          <div class="anime-panel-kicker" aria-hidden="true">TD SHOGI &nbsp; / &nbsp; DOJO</div>
+          <h1 class="anime-panel-title">天锻将棋道场</h1>
+          <p class="anime-panel-sub">日本将棋 · 在线实时对战 · 和风角色陪伴</p>
+        </div>
+
+        <div class="anime-cta-stack">
+          <a class="anime-cta-main" href="lobby.html">
+            <span>
+              <strong>开始对局</strong>
+              <small>快速匹配 · 好友房 · 11 种让子手合</small>
+            </span>
+            <span class="anime-cta-arrow" aria-hidden="true">→</span>
+          </a>
+          <div class="anime-cta-row">
+            <button type="button" class="anime-cta-sub" id="animeRandomWatch">随机观战</button>
+            <a class="anime-cta-sub" href="practice.html">练习棋盘</a>
+          </div>
+        </div>
+
+        <div class="anime-quick-grid">
+          <a class="anime-quick-card" href="characters.html">
+            <strong>角色寮</strong>
+            <small>持有角色、出战与商城</small>
+          </a>
+          <a class="anime-quick-card" href="tournaments.html">
+            <strong>棋手赛事</strong>
+            <small>赛程报名与对阵</small>
+          </a>
+          <a class="anime-quick-card" href="gallery.html">
+            <strong>棋谱广场</strong>
+            <small>公开名局与逐手复盘</small>
+          </a>
+          <a class="anime-quick-card" href="profile.html">
+            <strong>个人主页</strong>
+            <small>战绩、段位与装扮</small>
+          </a>
+        </div>
+
+        <div class="anime-mode-bar">
+          <span>当前演出：<strong id="animeModeLabel">完整演出</strong></span>
+          <button type="button" class="anime-mode-pill" id="animeModeBtn">切换模式</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 传统 Hero 区（FEATURE_ANIME 关闭或选择传统道场时显示） -->
+    <section class="hero" id="classicHero">
       <div class="dojo-kicker" aria-hidden="true">TD SHOGI  &nbsp; / &nbsp;  DOJO</div>
       <h1 class="hero-title">天锻将棋道场</h1>
       <p class="hero-sub">日本将棋 · 在线实时对战 · 免注册即刻对局</p>
       <div class="hero-actions">
         <a class="btn btn-primary btn-lg" href="lobby.html"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#play"/></svg>开始对局</a>
         <button class="btn btn-ghost btn-lg" id="btnRandomWatch"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#watch"/></svg>随机观战</button>
+        <button type="button" class="btn btn-ghost btn-lg" id="btnEnableAnime" hidden>切换看板娘大厅</button>
       </div>
     </section>
 
@@ -45,7 +125,7 @@
 
     <div class="home-status" id="homeStatus" role="status" aria-live="polite" hidden></div>
 
-    <div class="dojo-portals">
+    <div class="dojo-portals" id="classicPortals">
       <a class="card" href="practice.html">
         <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#play"/></svg>
         <span><strong>练习棋盘</strong><small>同屏对弈，随时悔棋</small></span>
@@ -139,8 +219,10 @@
 
       // 随机观战
       const btnWatch = $('btnRandomWatch');
+      const btnAnimeWatch = $('animeRandomWatch');
       const onWatch = () => api.send({ type: 'random_spectate' });
       if (btnWatch) btnWatch.addEventListener('click', onWatch);
+      if (btnAnimeWatch) btnAnimeWatch.addEventListener('click', onWatch);
 
       // WS 订阅（api.on 返回退订函数 → 记进 teardown）
       this._teardown.push(api.on('spectating', (data) => {
@@ -150,6 +232,119 @@
         if (data && data.message) toast(data.message);
       }));
       if (btnWatch) this._teardown.push(() => btnWatch.removeEventListener('click', onWatch));
+      if (btnAnimeWatch) this._teardown.push(() => btnAnimeWatch.removeEventListener('click', onWatch));
+
+      // ---- 二次元看板娘大厅（受 FEATURE_ANIME 与 Settings.animeMode 控制） ----
+      const animeLobby = $('animeLobby');
+      const classicHero = $('classicHero');
+      const classicPortals = $('classicPortals');
+      const btnEnableAnime = $('btnEnableAnime');
+      const animeStage = $('animeStage');
+      const animeSwitchChar = $('animeSwitchChar');
+      const animeZenBtn = $('animeZenBtn');
+      const animeModeBtn = $('animeModeBtn');
+      let lastGreetIdx = -1;
+      let lastCharId = '';
+
+      function syncAnimeLobby() {
+        const A = global.Anime;
+        const featureOn = !!(A && A.isFeatureOn());
+        const enabled = !!(A && A.isEnabled());
+        if (animeLobby) animeLobby.hidden = !enabled;
+        if (classicHero) classicHero.hidden = enabled;
+        if (classicPortals) classicPortals.hidden = enabled;
+        if (btnEnableAnime) btnEnableAnime.hidden = !(featureOn && !enabled);
+        if (!enabled || !A) return;
+        const ch = A.activeChar();
+        const img = $('animeStageImg');
+        if (img && img.getAttribute('src') !== ch.portrait) {
+          img.setAttribute('src', ch.portrait);
+          img.alt = ch.name + '立绘';
+        }
+        if ($('animeCharName')) $('animeCharName').textContent = ch.name;
+        if ($('animeCharBadge')) $('animeCharBadge').textContent = ch.badge;
+        if ($('animeCharTitle')) $('animeCharTitle').textContent = ch.title;
+        if ($('animeModeLabel')) $('animeModeLabel').textContent = A.MODE_LABELS[A.mode()] || '完整演出';
+        if (ch.id !== lastCharId) {
+          lastCharId = ch.id;
+          lastGreetIdx = 0;
+          if ($('animeDialogueText')) $('animeDialogueText').textContent = (ch.greets && ch.greets[0]) || '';
+        }
+      }
+
+      const onStageInteract = (ev) => {
+        if (ev && ev.target && ev.target.closest && ev.target.closest('.anime-stage-actions')) return;
+        const A = global.Anime;
+        if (!A || !A.isEnabled()) return;
+        const ch = A.activeChar();
+        const picked = A.pickGreet(ch.id, lastGreetIdx);
+        lastGreetIdx = picked.index;
+        if ($('animeDialogueText')) $('animeDialogueText').textContent = picked.text;
+      };
+      const onStageKey = (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          onStageInteract(ev);
+        }
+      };
+      const onSwitchChar = (ev) => {
+        ev.stopPropagation();
+        if (global.Anime) global.Anime.cycleChar();
+        syncAnimeLobby();
+      };
+      const onZenToggle = (ev) => {
+        ev.stopPropagation();
+        if (!animeLobby || !animeZenBtn) return;
+        const zen = animeLobby.classList.toggle('is-zen');
+        animeZenBtn.setAttribute('aria-pressed', zen ? 'true' : 'false');
+        animeZenBtn.textContent = zen ? '恢复面板' : '纯享立绘';
+      };
+      const onModeCycle = () => {
+        if (global.Anime) global.Anime.cycleMode();
+        syncAnimeLobby();
+      };
+      const onEnableAnime = () => {
+        if (global.Settings) global.Settings.set('animeMode', 'full');
+        syncAnimeLobby();
+      };
+
+      if (animeStage) {
+        animeStage.addEventListener('click', onStageInteract);
+        animeStage.addEventListener('keydown', onStageKey);
+        this._teardown.push(() => {
+          animeStage.removeEventListener('click', onStageInteract);
+          animeStage.removeEventListener('keydown', onStageKey);
+        });
+      }
+      if (animeSwitchChar) {
+        animeSwitchChar.addEventListener('click', onSwitchChar);
+        this._teardown.push(() => animeSwitchChar.removeEventListener('click', onSwitchChar));
+      }
+      if (animeZenBtn) {
+        animeZenBtn.addEventListener('click', onZenToggle);
+        this._teardown.push(() => animeZenBtn.removeEventListener('click', onZenToggle));
+      }
+      if (animeModeBtn) {
+        animeModeBtn.addEventListener('click', onModeCycle);
+        this._teardown.push(() => animeModeBtn.removeEventListener('click', onModeCycle));
+      }
+      if (btnEnableAnime) {
+        btnEnableAnime.addEventListener('click', onEnableAnime);
+        this._teardown.push(() => btnEnableAnime.removeEventListener('click', onEnableAnime));
+      }
+      const onFeatures = () => syncAnimeLobby();
+      global.addEventListener('tdshogi-features', onFeatures);
+      global.addEventListener('tdshogi-characters', onFeatures);
+      this._teardown.push(() => {
+        global.removeEventListener('tdshogi-features', onFeatures);
+        global.removeEventListener('tdshogi-characters', onFeatures);
+      });
+      if (global.Settings && typeof global.Settings.subscribe === 'function') {
+        this._teardown.push(global.Settings.subscribe((_s, key) => {
+          if (key === 'animeMode' || key === 'animeChar') syncAnimeLobby();
+        }));
+      }
+      syncAnimeLobby();
 
       // ---- 首页动态数据 / 时制榜状态 ----
       const doc = global.document || null;
@@ -358,7 +553,7 @@
         if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
         const current = LEADERBOARD_CATEGORIES.indexOf(activeCategory);
         if (current < 0) return;
-        let next = current;
+        let next;
         if (key === 'ArrowLeft') next = (current - 1 + LEADERBOARD_CATEGORIES.length) % LEADERBOARD_CATEGORIES.length;
         else if (key === 'ArrowRight') next = (current + 1) % LEADERBOARD_CATEGORIES.length;
         else if (key === 'Home') next = 0;

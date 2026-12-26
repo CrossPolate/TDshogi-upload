@@ -16,7 +16,7 @@ const auth = require('../../auth');
 const accounts = require('../../accounts');
 const audit = require('../../audit');
 const rateLimit = require('../../ratelimit');
-const { protocol, resolvePlayer, resolveOwner, resolveOwnerWrite, sanitize, checkAdmin } = require('../context');
+const { protocol, resolvePlayer, resolveOwner, resolveOwnerWrite, resolveReader, sanitize, checkAdmin } = require('../context');
 
 module.exports = function registerRecords(app) {
   /** 游客持有证明（B1）：优先请求体，其次请求头（避免把 secret 放进 URL/日志） */
@@ -35,7 +35,7 @@ module.exports = function registerRecords(app) {
     const fmt = req.query.fmt === 'csa' ? 'csa' : 'kif';
     const rec = records.getRecord(req.params.id);
     if (!rec) return res.status(404).json({ error: '棋谱不存在' });
-    const guest = resolveOwner(req.query.guest);
+    const guest = resolveReader(req);
     // §L2：管理员 / 谱主 / 已公开棋谱 均可导出（管理员判定统一走 checkAdmin）
     if (!records.canView(rec, { playerId: guest, isAdmin: !!checkAdmin(req) })) {
       return res.status(403).json({ error: '无权导出他人的棋谱' });
@@ -59,7 +59,7 @@ module.exports = function registerRecords(app) {
   app.get('/api/records/:id/playback', (req, res) => {
     const rec = records.getRecord(req.params.id);
     if (!rec) return res.status(404).json({ error: '棋谱不存在' });
-    const guest = resolveOwner(req.query.guest);
+    const guest = resolveReader(req);
     // §L2：公开棋谱任何人可回放（管理员判定统一走 checkAdmin）
     if (!records.canView(rec, { playerId: guest, isAdmin: !!checkAdmin(req) })) {
       return res.status(403).json({ error: '只能回放自己的棋谱' });
@@ -69,7 +69,7 @@ module.exports = function registerRecords(app) {
 
   // 复盘数据（完整：含书签/评论/变着）。权限：owner 或管理员。
   app.get('/api/records/:id/review', (req, res) => {
-    const guest = resolveOwner(req.query.guest);
+    const guest = resolveReader(req);
     const rec = records.getRecord(req.params.id);
     if (!rec) return res.status(404).json({ error: '棋谱不存在' });
     // §L2：公开棋谱任何人可复盘（管理员判定统一走 checkAdmin）
@@ -89,7 +89,7 @@ module.exports = function registerRecords(app) {
     const isAdmin = !!checkAdmin(req); // 管理员判定统一走 checkAdmin
     const raw = req.query.player || null;
 
-    let playerId = null;
+    let playerId;
     if (isAdmin) {
       playerId = raw ? resolvePlayer(raw) : null; // 管理员：可传 id，也可传账号令牌
     } else {

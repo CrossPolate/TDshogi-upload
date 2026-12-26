@@ -147,7 +147,23 @@ function maskIp(ip) {
   return `${p[0]}.${p[1]}.*.*`;
 }
 
+const hostnameOf = (url) => { try { return new URL(url).hostname; } catch (_) { return null; } };
+
+/**
+ * WebSocket 不受同源策略限制，别的网站也能让访客的浏览器连进来，占用其 IP 的连接名额与限流额度。
+ * 只比主机名：Nginx 的 `Host $host` 不带端口。没有 Origin 的不是浏览器，放行。
+ */
+function originAllowed(req) {
+  const { origin, host } = req.headers;
+  if (!origin) return true;
+  const from = hostnameOf(origin);
+  if (!from) return false;
+  const extra = String(process.env.WS_ALLOWED_ORIGINS || '').split(',').map((s) => s.trim());
+  return [`http://${host}`, process.env.PUBLIC_BASE_URL, ...extra].some((u) => u && hostnameOf(u) === from);
+}
+
 module.exports = {
+  originAllowed,
   TRUST_PROXY,
   trustProxyHops,
   trustProxySetting,

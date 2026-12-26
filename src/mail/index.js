@@ -58,13 +58,16 @@ function makeToken(accountId, purpose, ttl) {
   });
   return token;
 }
-function consume(token) {
+function findToken(token) {
   if (!token) return null;
   const row = storage.getAccountToken(hashToken(token));
-  if (!row || row.usedAt || row.expiresAt <= Date.now()) return null;
-  if (!storage.useAccountToken(row.id)) return null;
-  return row;
+  return row && !row.usedAt && row.expiresAt > Date.now() ? row : null;
 }
+function consume(token) {
+  const row = findToken(token);
+  return row && storage.useAccountToken(row.id) ? row : null;
+}
+
 async function send(to, subject, text) {
   const t = transport();
   if (!t) throw Object.assign(new Error('邮件服务未配置'), { code: 'MAIL_UNAVAILABLE' });
@@ -106,20 +109,19 @@ async function requestPasswordReset(identifier) {
   if (!info || !info.email || !info.verified) return { ok: true };
   const token = makeToken(acct.id, 'reset-password', RESET_TTL_MS);
   const link = `${baseUrl()}/reset?token=${encodeURIComponent(token)}`;
-  try {
-    await send(info.email, 'TDShogi 密码重置', `请打开以下链接重置密码（30 分钟内有效，仅可使用一次）：\n${link}\n\n若不是你本人操作，请忽略本邮件。`);
-  } catch (e) {
-    log.warn('mail', '密码重置邮件发送失败', { err: e.message });
-    return { ok: false, code: e.code || 'MAIL_FAILED', error: '邮件发送失败，请稍后重试' };
-  }
+  // 不等发送结果：响应的快慢和成败都会暴露该账号是否存在
+  send(info.email, 'TDShogi 密码重置', `请打开以下链接重置密码（30 分钟内有效，仅可使用一次）：\n${link}\n\n若不是你本人操作，请忽略本邮件。`).catch((e) => log.warn('mail', '密码重置邮件发送失败', { err: e.message }));
   return { ok: true };
 }
 
 function resetPassword(token, newPassword) {
-  const row = consume(token);
+  const row = findToken(token);
   if (!row || row.purpose !== 'reset-password') return { ok: false, code: 'BAD_TOKEN', error: '重置链接无效或已过期' };
+  // 改成功了才作废链接，新密码不合格时还能用同一个链接重试
   const r = accounts.resetPassword(row.accountId, newPassword);
-  return r.ok ? { ok: true, accountId: row.accountId } : { ok: false, code: 'BAD_PASSWORD', error: r.error };
+  if (!r.ok) return { ok: false, code: 'BAD_PASSWORD', error: r.error };
+  storage.useAccountToken(row.id);
+  return { ok: true, accountId: row.accountId };
 }
 
 module.exports = {

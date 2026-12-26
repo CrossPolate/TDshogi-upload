@@ -184,6 +184,7 @@ node -e "const db=require('better-sqlite3')(':memory:');db.exec('create table t(
 | `FEATURE_*` | 全部关闭 | 1.6–1.9 升级功能开关（如 `FEATURE_ANALYSIS=1`）；详见 `docs/UPGRADE-PLAN.md`。关闭时旧流程完全不受影响 |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | 空 | 邮箱验证与找回的 SMTP 配置；未配置时相关接口返回 `MAIL_UNAVAILABLE`，管理员重置密码仍可兜底 |
 | `PUBLIC_BASE_URL` | `http://localhost:PORT` | 邮件内链接的站点根地址，生产必须填公网地址 |
+| `WS_ALLOWED_ORIGINS` | 不设 | 额外允许连接 WebSocket 的网站（逗号分隔的完整地址）；默认只允许与请求 `Host` 或 `PUBLIC_BASE_URL` 同主机名的页面 |
 | `HOST` | 不设（全部网卡） | 监听地址；配合 Nginx 可设 `127.0.0.1` |
 | `REQUIRE_STRONG_SECRETS` | 不设 | 设 `1` 时启动校验 `SESSION_SECRET`/`ADMIN_SECRET`（≥32 字符）、`ADMIN_PASSWORD`（≥12 字符）及 PORT/HOST，不达标拒绝启动 |
 | `SHUTDOWN_DRAIN_MS` | `1000` | 优雅停机排水等待（0–60000；非法回退 1000；收敛到 ≤ `SHUTDOWN_TIMEOUT_MS`-500，至少留 500ms 收尾） |
@@ -276,7 +277,7 @@ node -e "const db=require('better-sqlite3')(':memory:');db.exec('create table t(
 
 ## WebSocket 协议
 
-连接：`ws://<host>/ws?guest=<guestId|accountToken>`
+连接：`ws://<host>/ws`，子协议 `['tdshogi', 'guest.<guestId|accountToken>', 'key.<持有证明>']`（`key.` 可省略；旧的 `?guest=&key=` 查询参数仍兼容）
 
 客户端消息：`create_room {timeControl?,isPrivate?,password?,handicap?}` `join_room {code}` `quick_match`
 `cancel_match` `move {usi}` `resign`
@@ -382,4 +383,4 @@ node -e "const db=require('better-sqlite3')(':memory:');db.exec('create table t(
 
 ## License
 
-MIT
+MIT（见 `LICENSE`）。`public/engine/` 内的 Fairy-Stockfish 单独按 GPL-3.0 授权，见 `public/engine/README.md`。

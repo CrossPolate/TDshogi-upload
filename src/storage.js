@@ -579,9 +579,9 @@ function deleteGameSnapshot(roomId) {
 // ---------------- puzzles：题库 / 每日题（1.6） ----------------
 function mapPuzzle(row) {
   if (!row) return null;
-  let solution = [];
+  let solution;
   try { solution = JSON.parse(row.solution); } catch (_) { solution = []; }
-  let tags = [];
+  let tags;
   try { tags = row.tags ? JSON.parse(row.tags) : []; } catch (_) { tags = []; }
   return {
     id: row.id,
@@ -695,7 +695,7 @@ function deleteStudyItem(studyId, recordId, ply = 0) {
 // ---------------- seasons：赛季快照（1.8） ----------------
 function mapSeason(row) {
   if (!row) return null;
-  let data = null;
+  let data;
   try { data = row.data ? JSON.parse(row.data) : null; } catch (_) { data = null; }
   return {
     id: row.id, name: row.name, startsAt: row.startsAt || null, endsAt: row.endsAt || null,
@@ -720,7 +720,7 @@ function listSeasons(limit = 50) {
 // ---------------- notifications：站内通知中心（1.7） ----------------
 function mapNotification(row) {
   if (!row) return null;
-  let data = null;
+  let data;
   try { data = row.data ? JSON.parse(row.data) : null; } catch (_) { data = null; }
   return {
     id: row.id,
@@ -789,7 +789,7 @@ function countPublicRecords() {
 // ---------------- corr_games：异步长局（1.8） ----------------
 function mapCorrGame(row) {
   if (!row) return null;
-  let moves = [];
+  let moves;
   try { moves = JSON.parse(row.moves || '[]'); } catch (_) { moves = []; }
   return {
     id: row.id,
@@ -949,7 +949,16 @@ function listRecordFiles(exts = ['.json']) {
   return [];
 }
 
+/**
+ * 以外部传入的 id 为键的表用无原型对象承载：否则 `__proto__` / `constructor` 会查到内建对象，
+ * 被当成一条存在的记录，写入时还会污染全局原型。
+ */
+function asTable(data) {
+  return Object.assign(Object.create(null), data && typeof data === 'object' && !Array.isArray(data) ? data : {});
+}
+
 module.exports = {
+  asTable,
   DATA_DIR,
   DB_PATH, // src/backup.js 需要（避免在别处重复推导路径）
   RECORDS_DIR,

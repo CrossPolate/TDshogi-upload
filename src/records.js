@@ -434,7 +434,7 @@ function importKif(text) {
   }
   // 尝试从 KIF 头提取"開始日時：YYYY/MM/DD HH:MM"
   let createdAt = null;
-  const m = /開始日時[：:]\s*(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})[ 　](\d{1,2}):(\d{1,2})/.exec(text || '');
+  const m = /開始日時[：:]\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})[ 　](\d{1,2}):(\d{1,2})/.exec(text || '');
   if (m) {
     createdAt = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime();
   }

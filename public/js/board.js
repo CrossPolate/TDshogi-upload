@@ -152,8 +152,9 @@
     const byViewport = Math.floor((vw - chrome) / 9);
     // 高度约束只用于横屏手机（宽度够、高度不够，只看宽度会让棋盘超出屏幕）。
     // 非对局页（练习/复盘等）竖屏沿用原预留，避免短视口溢出。
+    // 横屏手机的对局页把玩家栏放到棋盘右侧（style.css 同条件），只需扣掉导航栏与边距。
     const reserved = playPage
-      ? (landscape ? 175 : 0)
+      ? (landscape ? (vh <= 520 ? 62 : 175) : 0)
       : (landscape ? 130 : 200);
     // 测试/无头环境可能没有 innerHeight：此时只用宽度约束，避免退化到最小格。
     const byHeight = (vh && (landscape || !playPage)) 
@@ -519,7 +520,10 @@
     const list = hands && hands[color] ? hands[color] : [];
     // 与 board.css 的断点保持一致：≤640px 时 .hand-piece 盒为 36px，
     // 此前仍按 44px 画内层棋子 → 溢出盒外 8px 并和相邻持驹重叠。
-    const handSize = (typeof window !== 'undefined' && Number(window.innerWidth) <= 640) ? 36 : 44;
+    const vw = typeof window !== 'undefined' ? Number(window.innerWidth) : 0;
+    const vh = typeof window !== 'undefined' ? Number(window.innerHeight) : 0;
+    const landscapePhone = vh > 0 && vh <= 520 && vw > vh;
+    const handSize = landscapePhone ? 34 : (vw > 0 && vw <= 640 ? 36 : 44);
     list.forEach((h) => {
       const wrap = document.createElement('div');
       wrap.className = 'hand-piece';

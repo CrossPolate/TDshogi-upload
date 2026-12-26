@@ -11,7 +11,6 @@
 'use strict';
 
 const assets = require('./assets');
-const mm = require('music-metadata');
 
 const BYOYOMI_MAX_BYTES = 2 * 1024 * 1024;
 const BGM_MAX_BYTES = 12 * 1024 * 1024;
@@ -19,6 +18,18 @@ const BGM_MAX_BYTES = 12 * 1024 * 1024;
 function baseInfo(buf) {
   const kind = assets.audioKind(buf);
   return { kind, size: buf.length };
+}
+
+/**
+ * Ogg Vorbis 标识头里的标称码率。新版 music-metadata 返回的是按时长折算的平均码率，
+ * 短促的读秒音会因此远低于编码档位，误触发"码率偏低"提示。
+ */
+function vorbisNominalBitrate(buf) {
+  const i = buf.indexOf('\x01vorbis', 0, 'latin1');
+  // 标识头：7 字节签名 + 版本4 + 声道1 + 采样率4 + 最大码率4 + 标称码率4
+  if (i < 0 || buf.length < i + 24) return null;
+  const n = buf.readInt32LE(i + 20);
+  return n > 0 ? n : null;
 }
 
 /**
@@ -31,6 +42,8 @@ async function probe(buf) {
   if (!b.kind) return { ok: false, error: '无法识别的音频容器（仅支持 mp3 / ogg / wav）', code: 'BAD_AUDIO' };
   let meta;
   try {
+    // music-metadata 只发布 ES 模块；用 import() 加载，Node 22.0 起都能用
+    const mm = await import('music-metadata');
     meta = await mm.parseBuffer(buf, { size: buf.length }, { duration: true, skipCovers: true });
   } catch (_) {
     return { ok: false, error: '音频文件损坏或无法解析', code: 'BAD_AUDIO' };
@@ -49,7 +62,7 @@ async function probe(buf) {
       codec: f.codec || null,
       sampleRate: Number(f.sampleRate) || null,
       channels: Number(f.numberOfChannels || f.channels) || null,
-      bitrate: Number(f.bitrate) || null,
+      bitrate: (b.kind === 'ogg' && vorbisNominalBitrate(buf)) || Number(f.bitrate) || null,
       durationMs: Math.round(duration * 1000),
     },
   };

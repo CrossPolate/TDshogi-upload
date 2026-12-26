@@ -378,7 +378,7 @@ async function validatePack(buf, opts) {
   }
 
   // 封面：manifest.cover 优先，否则根目录 cover.*
-  let coverPath = '';
+  let coverPath;
   if (pack.coverPath) {
     if (!entries.has(pack.coverPath)) return fail(`cover 指定的文件不存在：${pack.coverPath}`);
     coverPath = pack.coverPath;
@@ -687,7 +687,7 @@ function ensureTmp() {
 function sweepTmp() {
   ensureTmp();
   const now = Date.now();
-  let names = [];
+  let names;
   try { names = fs.readdirSync(TMP_ROOT); } catch (_) { return; }
   for (const n of names) {
     const p = path.join(TMP_ROOT, n);
@@ -901,7 +901,7 @@ function remove(packId) {
 
 /** 启动时清理未完成的临时目录（.tmp-* / .bak-* 仅在安装过程中存在） */
 function sweepPackRoot() {
-  let names = [];
+  let names;
   try { names = fs.readdirSync(PACK_ROOT); } catch (_) { return; }
   for (const n of names) {
     if (!/^\.(tmp|bak)-/.test(n)) continue;
