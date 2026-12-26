@@ -28,9 +28,9 @@ const { readJson, writeJson } = require('../storage');
 // ⚠️ 2026-10-03 新功能：道具系统骨架 —— 装备槽位（顺序即前端展示顺序）
 // ⚠️ 2026-10-08：BGM 拆成三槽（菜单/开局/终盘），对应三轨 BGM。
 // ⚠️ 2026-10-21：默认装备已清空；所有装扮由管理员上架、玩家自行装备。
-const SLOTS = ['avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
+const SLOTS = ['character', 'avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
 /** 商品 type（BGM 商品统一 type='bgm'，装备到三个 bgm-* 任一槽） */
-const ITEM_TYPES = ['avatar', 'bgm', 'sprite', 'pieces', 'board', 'byoyomi'];
+const ITEM_TYPES = ['character', 'avatar', 'bgm', 'sprite', 'pieces', 'board', 'byoyomi'];
 const BGM_SLOTS = ['bgm-menu', 'bgm-game', 'bgm-endgame'];
 const RARITIES = ['N', 'R', 'SR'];
 /** synth = 程序合成音（仅为兼容旧外置数据保留；新商品请上传真实音频） */
@@ -75,7 +75,157 @@ const DEFAULT_BGM_EQUIP = {};
  * 如需预置运营商品，请写 `data/items-catalog.json`（格式同 `normalizeItem`），
  * 不要改这里 —— 代码目录保持“零素材、零默认装扮”。
  */
-const DEFAULT_ITEMS = [];
+/**
+ * 默认内置免费角色（所有游客与正式用户默认持有，price: null）。
+ * 后续新角色由管理员在后台以 type='character'、price>0 上架售卖（写入 data/items-catalog.json）。
+ */
+const DEFAULT_CHARACTER_ID = 'char_koharu';
+const DEFAULT_ITEMS = [
+  {
+    id: 'char_koharu',
+    type: 'character',
+    name: '小春',
+    desc: '天锻道场的见习少女，性格温柔元气，常伴棋士左右。',
+    rarity: 'R',
+    price: null,
+    asset: { kind: 'image', value: '/img/anime/koharu.jpg' },
+    character: {
+      title: '天锻道场见习生',
+      subtitle: '温柔元气 · 道场向导',
+      badge: '見習',
+      accent: '#efc486',
+      greets: [
+        '欢迎回到天锻道场！今天也一起下一盘好棋吧。',
+        '小提示：点击右侧「开始对局」就能立刻匹配对手，或者先去练习棋盘热热身哦。',
+        '将棋的魅力就在于「打入」——哪怕陷入劣势，一枚持驹也可能逆转全局！',
+        '如果觉得步调太急，深呼吸一下再落子，好棋往往藏在冷静的思考里。',
+        '夕阳洒在榧木棋盘上的时候，道场里格外安静呢……随时准备开局吧！',
+        '可以在「角色寮」切换或解锁更多陪伴角色哦。',
+      ],
+      lines: {
+        check: '王手！请小心应对哦！',
+        promote: '成駒！气势如虹的一手！',
+        win: '太棒了，精彩绝伦的胜利！',
+        lose: '承让了……下一局一定会赢回来的！',
+        draw: '势均力敌的精彩对局呢。',
+      },
+    },
+  },
+  {
+    id: 'char_rin',
+    type: 'character',
+    name: '雾岛 凛',
+    desc: '擅长居飞车速攻的冷峻棋士，落子干脆凌厉。',
+    rarity: 'R',
+    price: null,
+    asset: { kind: 'image', value: '/img/anime/rin.jpg' },
+    character: {
+      title: '苍穹居飞车棋士',
+      subtitle: '冷峻凌厉 · 速攻派',
+      badge: '居飛車',
+      accent: '#e87461',
+      greets: [
+        '来了么。棋盘已经摆好，别让我等太久。',
+        '飞车先手，步步紧逼——犹豫的那一瞬间，胜负就已经倾斜了。',
+        '真正的高手不仅看眼前三手，更要算清对手持驹的每一条防线。',
+        '复盘比盲目连战更有价值。输掉的棋谱，才是最好的老师。',
+        '想要切磋的话，随时去「开始对局」。我会在这里看着你的表现。',
+        '不需要多余的寒暄，用棋盘上的落子说话吧。',
+      ],
+      lines: {
+        check: '王手。你已无路可退。',
+        promote: '成！就此决出胜负。',
+        win: '胜负已分，感谢指教。',
+        lose: '……是我技不如人，下一次不会再输。',
+        draw: '平局么。下次再分高下。',
+      },
+    },
+  },
+  {
+    id: 'char_shiratsuyu',
+    type: 'character',
+    name: '白露',
+    desc: '夕山神社的狐耳巫女，执子从容优雅，终盘读秒沉静如水。',
+    rarity: 'SR',
+    price: 800,
+    asset: { kind: 'image', value: '/img/anime/shiratsuyu.jpg' },
+    character: {
+      title: '夕山神社巫女',
+      subtitle: '典雅神秘 · 终盘沉稳',
+      badge: '巫女',
+      accent: '#e88b84',
+      greets: [
+        '棋如浮世，一子落定便见因果。今日可愿与我手谈一局？',
+        '灯火微明，正是凝神静气的好时辰呢。',
+        '看似微不足道的一步歩兵，有时恰是神明留下的伏笔哦。',
+        '胜负之外，能与知音对弈便已是难得的缘分。',
+      ],
+      lines: {
+        check: '王手。愿神明庇佑此局。',
+        promote: '成駒——金光已现，局势豁然开朗。',
+        win: '多谢款待，真是雅致的一局。',
+        lose: '呵呵，这一步算计得真巧妙呢。',
+        draw: '缘分未尽，改日再续前局吧。',
+      },
+    },
+  },
+  {
+    id: 'char_kaede',
+    type: 'character',
+    name: '橘 枫',
+    desc: '名门出身的振飞车天才大小姐，手执金扇，棋风华丽大胆。',
+    rarity: 'SR',
+    price: 800,
+    asset: { kind: 'image', value: '/img/anime/kaede.jpg' },
+    character: {
+      title: '红叶振飞车大小姐',
+      subtitle: '华丽张扬 · 振飞车派',
+      badge: '振飛車',
+      accent: '#e66c55',
+      greets: [
+        '哼哼，等本小姐很久了吧？今天也要用最华丽的振飞车碾压全场！',
+        '守在阵中可赢不了漂亮仗——要打就打出如红叶漫天的反击！',
+        '别小看我的美浓围玉，想攻破它可没那么容易哦。',
+        '赢了的话，记得请我喝一壶上好的抹茶！',
+      ],
+      lines: {
+        check: '王手！接得住本小姐这一招吗？',
+        promote: '成駒！看这如红叶般的绝妙一击！',
+        win: '当然是我的胜利！真是酣畅淋漓！',
+        lose: '唔……刚才那手不算，再来一局！',
+        draw: '竟然打成平手……你倒有两下子嘛。',
+      },
+    },
+  },
+  {
+    id: 'char_suisen',
+    type: 'character',
+    name: '浅葱 水仙',
+    desc: '以精准诘将棋闻名的终盘智将，温润儒雅却招招致命。',
+    rarity: 'SR',
+    price: 1200,
+    asset: { kind: 'image', value: '/img/anime/suisen.jpg' },
+    character: {
+      title: '月下终盘棋士',
+      subtitle: '冷静缜密 · 终盘智将',
+      badge: '終盤師',
+      accent: '#75d6ae',
+      greets: [
+        '晚安。月色正好，不妨在棋盘上推演几手变化？',
+        '开局决定方向，中盘考验构思，而真正的胜负，往往始于终盘的最后一秒。',
+        '不必急于进攻，先看清对手王将四周的三条退路。',
+        '每一局棋谱都是一篇未完的诗，复盘时总能读出新的伏笔。',
+      ],
+      lines: {
+        check: '王手。接下来的五手，我已经算清了。',
+        promote: '成駒。局面至此，尘埃落定。',
+        win: '承让了。这是一盘值得收录进棋谱的好局。',
+        lose: '精彩的反击，让我领教了。',
+        draw: '彼此毫无破绽，真是令人愉快的和局。',
+      },
+    },
+  },
+];
 
 /**
  * 2026-10-21：不再从 `auth.AVATARS` 派生免费头像。
@@ -193,6 +343,32 @@ function normalizeItem(raw) {
       if (Object.keys(ex).length) art.expressions = ex;
     }
     if (Object.keys(art).length) out.art = art;
+  }
+  // 角色扩展元数据（type='character'）：称号 / 徽章 / 主题色 / 大厅台词 / 对局台词
+  if (type === 'character' && it.character && typeof it.character === 'object' && !Array.isArray(it.character)) {
+    const c = it.character;
+    const ch = {};
+    if (typeof c.title === 'string' && c.title.trim()) ch.title = c.title.trim().slice(0, 40);
+    if (typeof c.subtitle === 'string' && c.subtitle.trim()) ch.subtitle = c.subtitle.trim().slice(0, 60);
+    if (typeof c.badge === 'string' && c.badge.trim()) ch.badge = c.badge.trim().slice(0, 12);
+    if (typeof c.accent === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c.accent.trim())) ch.accent = c.accent.trim();
+    if (Array.isArray(c.greets)) {
+      const greets = c.greets
+        .filter((g) => typeof g === 'string' && g.trim())
+        .slice(0, 12)
+        .map((g) => g.trim().slice(0, 140));
+      if (greets.length) ch.greets = greets;
+    }
+    if (c.lines && typeof c.lines === 'object' && !Array.isArray(c.lines)) {
+      const lines = {};
+      for (const k of ['check', 'promote', 'win', 'lose', 'draw']) {
+        if (typeof c.lines[k] === 'string' && c.lines[k].trim()) {
+          lines[k] = c.lines[k].trim().slice(0, 100);
+        }
+      }
+      if (Object.keys(lines).length) ch.lines = lines;
+    }
+    if (Object.keys(ch).length) out.character = ch;
   }
   return out;
 }
@@ -395,7 +571,7 @@ function removePackItems(packId) {
 }
 
 module.exports = {
-  SLOTS, RARITIES, KINDS, ITEM_TYPES, BGM_SLOTS, BGM_ROLES, DEFAULT_BGM_EQUIP, DEFAULT_EQUIP, isBgmType,
+  SLOTS, RARITIES, KINDS, ITEM_TYPES, BGM_SLOTS, BGM_ROLES, DEFAULT_BGM_EQUIP, DEFAULT_EQUIP, DEFAULT_CHARACTER_ID, isBgmType,
   getCatalog, reloadCatalog, CATALOG_FILE, normalizeItem,
   upsertItem, deleteItem, kindForType,
   STATUSES, isPublished, safeId,

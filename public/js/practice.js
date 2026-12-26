@@ -103,8 +103,29 @@
 
     render() {
       return `
-  <main class="container practice-page">
-    <section class="card practice-card" aria-labelledby="practiceTitle">
+  <main class="container practice-page" id="practicePage">
+    <section class="card practice-card" id="practiceCard" aria-labelledby="practiceTitle">
+      <aside class="practice-anime-rail" id="practiceAnimeRail" hidden aria-label="对局角色立绘">
+        <div class="practice-rail-card" id="practiceRailTop">
+          <img class="practice-rail-img" id="practiceRailTopImg" src="" alt="">
+          <div class="practice-rail-vignette"></div>
+          <div class="practice-rail-meta">
+            <span class="practice-rail-side" id="practiceRailTopSide">后手</span>
+            <strong class="practice-rail-name" id="practiceRailTopName">雾岛 凛</strong>
+            <span class="practice-rail-turn" id="practiceRailTopTurn" hidden>行棋中</span>
+          </div>
+        </div>
+        <div class="practice-rail-card" id="practiceRailBottom">
+          <img class="practice-rail-img" id="practiceRailBottomImg" src="" alt="">
+          <div class="practice-rail-vignette"></div>
+          <div class="practice-rail-meta">
+            <span class="practice-rail-side" id="practiceRailBottomSide">先手</span>
+            <strong class="practice-rail-name" id="practiceRailBottomName">小春</strong>
+            <span class="practice-rail-turn" id="practiceRailBottomTurn" hidden>行棋中</span>
+          </div>
+        </div>
+      </aside>
+
       <header class="practice-head">
         <div class="practice-head-text">
           <h1 class="practice-title" id="practiceTitle">练习棋盘</h1>
@@ -115,8 +136,10 @@
 
       <div class="practice-stage" id="practiceStage" data-viewpoint="b">
         <section class="practice-player practice-player--top" id="practiceTop" data-color="w" aria-label="上方玩家">
+          <div class="practice-anime-avatar" id="practiceTopAvatar" hidden><img src="" alt=""></div>
           <div class="practice-player-meta">
             <span class="practice-player-label" id="practiceTopLabel">后手</span>
+            <span class="practice-anime-name" id="practiceTopChar" hidden></span>
             <span class="practice-player-role" id="practiceTopRole" hidden>行棋中</span>
           </div>
           <div class="practice-hand" id="practiceTopHand" role="group" aria-label="持驹">
@@ -127,14 +150,24 @@
         <div class="board-wrap practice-board" id="practiceBoard"></div>
 
         <section class="practice-player practice-player--bottom" id="practiceBottom" data-color="b" aria-label="下方玩家">
+          <div class="practice-anime-avatar" id="practiceBottomAvatar" hidden><img src="" alt=""></div>
           <div class="practice-player-meta">
             <span class="practice-player-label" id="practiceBottomLabel">先手</span>
+            <span class="practice-anime-name" id="practiceBottomChar" hidden></span>
             <span class="practice-player-role" id="practiceBottomRole" hidden>行棋中</span>
           </div>
           <div class="practice-hand" id="practiceBottomHand" role="group" aria-label="持驹">
             <span class="practice-hand-label">持驹</span>
           </div>
         </section>
+      </div>
+
+      <div class="practice-anime-banner" id="practiceAnimeBanner" hidden>
+        <div class="practice-anime-banner-pic"><img id="practiceAnimeBannerImg" src="" alt=""></div>
+        <div class="practice-anime-banner-body">
+          <div class="practice-anime-banner-name" id="practiceAnimeBannerName"></div>
+          <div class="practice-anime-banner-line" id="practiceAnimeBannerLine"></div>
+        </div>
       </div>
 
       <div class="practice-controls" role="group" aria-label="练习操作">
@@ -319,6 +352,88 @@
         if (bottomEl) bottomEl.classList.toggle('practice-player--active', activeColor === bottomColor);
         if ($('practiceTopRole')) $('practiceTopRole').hidden = activeColor !== topColor;
         if ($('practiceBottomRole')) $('practiceBottomRole').hidden = activeColor !== bottomColor;
+
+        // 二次元角色立绘与状态台词（受 FEATURE_ANIME 与 Settings.animeMode 控制）
+        const A = global.Anime;
+        const animeOn = !!(A && A.isEnabled());
+        const charForColor = (c) => (c === 'b' ? A.activeChar() : A.opponentChar());
+        const pageEl = $('practicePage');
+        const cardEl = $('practiceCard');
+        const railEl = $('practiceAnimeRail');
+        if (pageEl) pageEl.classList.toggle('has-anime', animeOn);
+        if (cardEl) cardEl.classList.toggle('has-anime', animeOn);
+        if (railEl) railEl.hidden = !animeOn;
+        if (topEl) topEl.classList.toggle('practice-player--has-anime', animeOn);
+        if (bottomEl) bottomEl.classList.toggle('practice-player--has-anime', animeOn);
+        const topAv = $('practiceTopAvatar');
+        const botAv = $('practiceBottomAvatar');
+        const topCh = $('practiceTopChar');
+        const botCh = $('practiceBottomChar');
+        const banner = $('practiceAnimeBanner');
+        if (animeOn) {
+          const tc = charForColor(topColor);
+          const bc = charForColor(bottomColor);
+          // 左侧大立绘卡（桌面端主展示）
+          const syncRail = (prefix, ch, color) => {
+            const card = $(prefix);
+            const img = $(prefix + 'Img');
+            const side = $(prefix + 'Side');
+            const name = $(prefix + 'Name');
+            const turn = $(prefix + 'Turn');
+            const isAct = activeColor === color;
+            const isWin = !!(state && state.result && state.result === color);
+            const isLose = !!(state && state.result && state.result !== '-' && state.result !== color);
+            if (card) {
+              card.classList.toggle('is-active', isAct);
+              card.classList.toggle('is-win', isWin);
+              card.classList.toggle('is-lose', isLose);
+            }
+            if (img && img.getAttribute('src') !== ch.portrait) { img.src = ch.portrait; img.alt = ch.name; }
+            if (side) side.textContent = tr(SIDE_LABEL[color]);
+            if (name) name.textContent = ch.name;
+            if (turn) turn.hidden = !isAct;
+          };
+          syncRail('practiceRailTop', tc, topColor);
+          syncRail('practiceRailBottom', bc, bottomColor);
+
+          if (topAv) {
+            topAv.hidden = false;
+            const img = topAv.querySelector('img');
+            if (img && img.getAttribute('src') !== tc.portrait) { img.src = tc.portrait; img.alt = tc.name; }
+          }
+          if (botAv) {
+            botAv.hidden = false;
+            const img = botAv.querySelector('img');
+            if (img && img.getAttribute('src') !== bc.portrait) { img.src = bc.portrait; img.alt = bc.name; }
+          }
+          if (topCh) { topCh.hidden = false; topCh.textContent = tc.name; }
+          if (botCh) { botCh.hidden = false; botCh.textContent = bc.name; }
+          if (banner) {
+            banner.hidden = false;
+            const focusColor = state && state.result
+              ? (state.result === 'w' ? 'w' : 'b')
+              : (activeColor || 'b');
+            const fc = charForColor(focusColor);
+            const bImg = $('practiceAnimeBannerImg');
+            if (bImg && bImg.getAttribute('src') !== fc.portrait) { bImg.src = fc.portrait; bImg.alt = fc.name; }
+            if ($('practiceAnimeBannerName')) $('practiceAnimeBannerName').textContent = fc.name + ' · ' + fc.title;
+            let line = (fc.greets && fc.greets[0]) || '';
+            if (state && state.result) {
+              line = state.result === '-' ? fc.lines.draw : fc.lines.win;
+            } else if (state && state.check) {
+              line = fc.lines.check;
+            } else if (state && state.moveCount > 0) {
+              line = focusColor === 'b' ? '轮到先手行棋，思考下一步好棋吧。' : '轮到后手行棋，看清局势再落子。';
+            }
+            if ($('practiceAnimeBannerLine')) $('practiceAnimeBannerLine').textContent = line;
+          }
+        } else {
+          if (topAv) topAv.hidden = true;
+          if (botAv) botAv.hidden = true;
+          if (topCh) topCh.hidden = true;
+          if (botCh) botCh.hidden = true;
+          if (banner) banner.hidden = true;
+        }
         const flipBtn = $('practiceFlip');
         if (flipBtn) flipBtn.setAttribute('aria-pressed', viewpoint === 'w' ? 'true' : 'false');
 
@@ -388,6 +503,7 @@
       // ---------- 状态应用 ----------
       function applyState(next, opts) {
         if (!next) return;
+        const prevCount = state ? state.moveCount : -1;
         state = next;
         snapshots.set(next.moveCount, next);
         for (const k of Array.from(snapshots.keys())) {
@@ -397,6 +513,22 @@
         hidePromotion();
         paintBoard();
         renderChrome(opts);
+
+        // 新落子高光 Cut-in：终局 > 王手 > 升变（悔棋/初始加载不触发）
+        const A = global.Anime;
+        if (A && A.allowCutin() && prevCount >= 0 && next.moveCount === prevCount + 1) {
+          const moverColor = next.moveCount % 2 === 1 ? 'b' : 'w';
+          const moverChar = moverColor === 'b' ? A.activeChar() : A.opponentChar();
+          const lastUsi = next.moves && next.moves[next.moves.length - 1];
+          if (next.result) {
+            const winChar = next.result === 'w' ? A.opponentChar() : A.activeChar();
+            A.showCutin({ type: next.result === '-' ? 'draw' : 'win', charId: winChar.id });
+          } else if (next.check) {
+            A.showCutin({ type: 'check', charId: moverChar.id });
+          } else if (A.isPromoteUsi(lastUsi)) {
+            A.showCutin({ type: 'promote', charId: moverChar.id });
+          }
+        }
       }
 
       /** 首次加载 / 兜底重新拉取：从初始局面取一份服务端快照 */
@@ -561,7 +693,21 @@
       renderChrome();
       loadInitial();
 
+      const onAnimeSync = () => renderChrome();
+      global.addEventListener('tdshogi-features', onAnimeSync);
+      global.addEventListener('tdshogi-characters', onAnimeSync);
       teardown.push(() => {
+        global.removeEventListener('tdshogi-features', onAnimeSync);
+        global.removeEventListener('tdshogi-characters', onAnimeSync);
+      });
+      if (global.Settings && typeof global.Settings.subscribe === 'function') {
+        teardown.push(global.Settings.subscribe((_s, key) => {
+          if (key === 'animeMode' || key === 'animeChar') renderChrome();
+        }));
+      }
+
+      teardown.push(() => {
+        if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
         pendingPromotion = null;
         snapshots.clear();
         state = null;
