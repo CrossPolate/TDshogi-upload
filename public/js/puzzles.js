@@ -65,7 +65,7 @@
       const $ = (id) => UI.$(id);
       const teardown = this._teardown;
       const guest = global.NAV.getGuest();
-      const baseQ = `guest=${encodeURIComponent(guest.id)}`;
+      const guestHeaders = { headers: { 'x-guest-id': guest.id, 'x-guest-key': guest.key || '' } };
 
       let puzzle = null;
       let state = null;
@@ -98,7 +98,7 @@
 
       async function loadStats() {
         try {
-          const r = await fetch(`/api/puzzles/me?${baseQ}`);
+          const r = await fetch('/api/puzzles/me', guestHeaders);
           const d = await r.json().catch(() => ({}));
           if (alive && r.ok) updateStats(d);
         } catch (_) { /* 统计失败不影响做题 */ }
@@ -161,7 +161,7 @@
         $('pzEmpty').style.display = 'none';
         $('pzGame').style.display = 'none';
         try {
-          const r = await fetch(`/api/puzzles/daily?${baseQ}`);
+          const r = await fetch('/api/puzzles/daily', guestHeaders);
           const d = await r.json().catch(() => ({}));
           if (!alive) return;
           if (!r.ok) { showEmpty(d.error || '每日题暂不可用'); return; }

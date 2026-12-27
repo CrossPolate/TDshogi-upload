@@ -39,12 +39,17 @@
     music: true,                // 全局 BGM 开关（菜单/开局/终盘三轨）
     musicVolume: 50,            // ⚠️ 2026-10-08：BGM 音量百分比，默认 50%
     playOpponentBgm: true,      // ⚠️ 2026-10-08：对局中是否与对手 BGM 交替循环（默认开）
+    animeMode: 'full',          // 二次元演出档位：full（完整演出）/ quiet（静谧立绘）/ classic（传统道场）
+    animeChar: 'char_koharu',   // 大厅看板娘与己方默认角色 id（动态角色由角色寮管理）
   };
 
   /** 设置项元数据（面板渲染的唯一来源） */
   const SCHEMA = [
     { group: '显示', key: 'theme', type: 'select', label: '主题',
       options: [['dark', '深色'], ['light', '浅色']] },
+    { group: '显示', key: 'animeMode', type: 'select', label: '视觉演出',
+      options: [['full', '完整二次元（立绘+特写）'], ['quiet', '静谧立绘（无特写）'], ['classic', '传统道场（纯棋盘）']],
+      hint: '开启二次元功能时生效；传统道场模式可随时切回经典无角色界面' },
     { group: '显示', key: 'showCoords', type: 'bool', label: '棋盘坐标',
       hint: '棋盘四周显示 1–9 筋、一–九 段' },
     { group: '显示', key: 'pieceScale', type: 'range', label: '棋子占格大小',

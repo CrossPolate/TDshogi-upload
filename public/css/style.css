@@ -659,7 +659,7 @@ input[type=file]::file-selector-button:hover {
 .room-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .room-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 /* 手机端自动滚动时，让房间栏停在 sticky 导航下方而不是被盖住 */
-#roomTop { scroll-margin-top: calc(var(--nav-h) + 6px); }
+#roomTop, #topPlayerBar, #spriteStage { scroll-margin-top: calc(var(--nav-h) + 6px); }
 
 .play-layout {
   display: grid;
@@ -1201,6 +1201,13 @@ body { -webkit-text-size-adjust: 100%; }
   /* 驹台棋子：视觉尺寸保持不变，用伪元素把**热区**外扩约 5px（≈44px 触控标准）。
      伪元素不产生独立事件目标，点击仍归 .hand-piece，故 freeboard 的
      `e.target.closest('.hand-piece')` 依然命中。 */
+  /* 小于 16px 的输入框聚焦时 iOS 会自动放大整页；!important 用于盖过行内字号 */
+  .input, .select { font-size: 16px !important; }
+  .nav-user, .brand, .section-link { min-height: 40px; }
+  .nav-user { min-width: 40px; justify-content: center; }
+  .section-link { display: inline-flex; align-items: center; }
+  .chat-quick-btn { min-height: 36px; }
+
   .hand-piece { position: relative; }
   .hand-piece::after {
     content: '';
@@ -1297,7 +1304,8 @@ body { -webkit-text-size-adjust: 100%; }
   .brand { order: 1; flex-shrink: 0; }
   .brand-logo { font-size: 20px; }
   .nav-bell { order: 2; margin-left: auto; width: 38px; height: 38px; }
-  .nav-user { order: 3; margin-left: 0; flex-shrink: 1; min-width: 0; }
+  .nav-user { order: 3; margin-left: 0; flex-shrink: 1; }
+  .nav .brand { margin-right: auto; } /* 铃铛隐藏时头像也要靠右 */
   .nav-toggle { order: 4; display: inline-flex; margin-left: 0; }
   .nav-user > span:first-child { max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -1547,7 +1555,7 @@ body { -webkit-text-size-adjust: 100%; }
 
 /* 横屏手机：宽度往往 >640，旧的“手机断点”完全不生效；按高度单独处理 */
 @media (max-height: 520px) and (orientation: landscape) {
-  :root { --cell-size: auto; }
+  :root { --cell-size: auto; --nav-h: 48px; }
   .play-page { padding-top: 4px; padding-bottom: 8px; }
   .nav {
     height: calc(48px + env(safe-area-inset-top, 0px));
@@ -1600,8 +1608,24 @@ body { -webkit-text-size-adjust: 100%; }
   }
   .board-area .hand-row .hand-pieces { flex-direction: column; flex-wrap: nowrap; }
   .board-area .hand-label { margin-bottom: 4px; font-size: 10px; }
-  .hand-piece { width: 30px; height: 30px; }
   .board-wrap, .board-area .board-wrap { margin: 3px 0; }
+
+  /* 对局页：棋盘占左侧并吃满高度，双方玩家栏（含棋钟）放右侧，一屏内都能看到。
+     高度预留与 board.js cellSize() 的横屏分支对应。 */
+  .play-page .play-main {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto 1fr auto;
+    column-gap: 12px;
+    align-items: start;
+  }
+  .play-page #demoBar { grid-column: 1 / -1; }
+  .play-page #spriteStage { grid-column: 1; grid-row: 2 / -1; width: auto !important; }
+  .play-page #topPlayerBar { grid-column: 2; grid-row: 2; }
+  .play-page #bottomPlayerBar { grid-column: 2; grid-row: 4; }
+  .play-page .player-bar.disconnected .rating { display: block; }
+  .play-page .board-area .hand-label { display: none; }
+  .play-page .board-area .hand-row .hand-pieces { gap: 2px; }
 }
 
 /* 短屏手机：隐藏 ELO 副行并压缩玩家栏，保证底部操作条不压住自己的棋钟 */
@@ -1609,6 +1633,8 @@ body { -webkit-text-size-adjust: 100%; }
   .play-page .player-bar .rating { display: none; }
   .play-page .player-bar { padding: 4px 8px; }
   .play-page .player-bar .name { font-size: 13px; }
+  .play-page .board-area .hand-row { min-height: 38px; padding: 0 8px; margin: 0; }
+  .play-page .board-area { gap: 2px; }
 }
 
 /* ============================================================

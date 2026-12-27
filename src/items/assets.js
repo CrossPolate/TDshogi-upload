@@ -25,8 +25,6 @@ const UPLOAD_DIR = process.env.ITEMS_UPLOAD_DIR
   : path.join(__dirname, '..', '..', 'public', 'uploads', 'items');
 const ASSETS_FILE = 'items-assets.json';
 
-const IMAGE_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
-const AUDIO_EXT = { 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/x-wav': 'wav' };
 
 const LIMITS = {
   avatar: { maxBytes: 2 * 1024 * 1024, width: 256, height: 256 },
@@ -117,7 +115,7 @@ function saveAsset(kind, filename, buf) {
     return { ok: false, error: `文件过大（上限 ${Math.round(lim.maxBytes / 1024 / 1024)} MB）`, code: 'TOO_LARGE' };
   }
 
-  let ext = null;
+  let ext;
   let width = null;
   let height = null;
   if (kind === 'bgm' || kind === 'byoyomi') {

@@ -56,6 +56,8 @@
     '/study.html': 'study',
     '/practice': 'practice',
     '/practice.html': 'practice',
+    '/characters': 'characters',
+    '/characters.html': 'characters',
     '/correspondence': 'correspondence',
     '/correspondence.html': 'correspondence',
     '/admin': 'admin',
@@ -83,6 +85,7 @@
     'puzzles.html': '/puzzles',
     'study.html': '/study',
     'practice.html': '/practice',
+    'characters.html': '/characters',
     'correspondence.html': '/correspondence',
     'admin.html': '/admin',
     'app.html': '/',
@@ -226,7 +229,7 @@
 
   /** 渲染目标 View */
   function render(target, { restoreScroll = false } = {}) {
-    const { viewName, params, hash, path } = target;
+    const { viewName, params, hash } = target;
     const view = views[viewName];
     const box = getOutlet();
     if (!box) return;

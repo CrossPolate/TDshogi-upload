@@ -41,7 +41,7 @@
       const box = auditListEl();
       if (box) box.innerHTML = ctx.AdminUI ? ctx.AdminUI.loading('正在加载审计记录…') : '';
       try {
-        const data = await global.ApiUtils.get(`/api/admin/audit?token=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get('/api/admin/audit', { adminToken: getToken() });
         if (!alive()) return;
         allAudit = data.events || [];
         initAuditFilters();

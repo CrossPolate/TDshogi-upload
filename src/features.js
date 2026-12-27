@@ -23,6 +23,7 @@ const FLAGS = {
   seasons: { env: 'FEATURE_SEASONS', version: '1.8', label: '分时制评级与赛季' },
   arenas: { env: 'FEATURE_ARENAS', version: '1.8', label: 'Arena 竞技场' },
   studies: { env: 'FEATURE_STUDIES', version: '1.9', label: '研究收藏与开局统计' },
+  anime: { env: 'FEATURE_ANIME', version: '2.3', label: '二次元角色与演出' },
 };
 
 function parse(value) {

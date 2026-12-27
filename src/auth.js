@@ -77,7 +77,7 @@ function verifyKey(id, key) {
   if (!/^[0-9a-f]{64}$/.test(provided) || provided.length !== session.secret.length) {
     return { ok: false, bound: true };
   }
-  let same = false;
+  let same;
   try {
     same = timingSafeEqual(Buffer.from(provided, 'hex'), Buffer.from(session.secret, 'hex'));
   } catch (_) {

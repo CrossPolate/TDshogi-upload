@@ -34,7 +34,7 @@
       const box = $('adminUserList');
       if (box) box.innerHTML = ctx.AdminUI ? ctx.AdminUI.loading('正在加载用户…') : '';
       try {
-        const data = await global.ApiUtils.get(`/api/admin/users?token=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get('/api/admin/users', { adminToken: getToken() });
         if (!alive()) return;
         allUsers = data.users || [];
         renderPaged('users', allUsers, 'userPager', renderUsers);
@@ -64,7 +64,7 @@
       el.innerHTML = users.map((u) => `
     <div class="record-item">
       <div style="font-size:13px;display:flex;justify-content:space-between;gap:10px;">
-        <span>${u.isAccount ? '<span title="正式账号">🔐</span>' : '<span title="游客">👤</span>'} ${esc(u.name)}${u.title ? `（${esc(u.title)}）` : ''} <span style="color:var(--text-dim);font-size:11px;">(${u.id})</span><button class=\"btn btn-ghost btn-sm\" style=\"padding:0 5px;font-size:10px;margin-left:3px;line-height:1.4;\" data-act=\"user-copy-id\" data-id=\"${esc(u.id)}\" title=\"复制 id（发放道具时用）\">📋 复制</button></span>
+        <span>${u.isAccount ? '<span title="正式账号">🔐</span>' : '<span title="游客">👤</span>'} ${esc(u.name)}${u.title ? `（${esc(u.title)}）` : ''} <span style="color:var(--text-dim);font-size:11px;">(${u.id})</span><button class="btn btn-ghost btn-sm" style="padding:0 5px;font-size:10px;margin-left:3px;line-height:1.4;" data-act="user-copy-id" data-id="${esc(u.id)}" title="复制 id（发放道具时用）">📋 复制</button></span>
         <span style="font-size:11px;">${u.banned ? '<span style="color:var(--red-light);">⛔ 封禁中</span>' : ''}</span>
       </div>
       <div class="r-result result-win">Lv.${u.level || 0} · ELO ${u.rating}</div>
@@ -108,7 +108,7 @@
 
     hub.viewUser = async (id) => {
       try {
-        const data = await global.ApiUtils.get(`/api/admin/users/${id}?token=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get(`/api/admin/users/${id}`, { adminToken: getToken() });
         if (!alive()) return;
         VIEWED_ID.v = id;
         const nameEl = $('detailUserName');
@@ -306,7 +306,7 @@
       const sel = $('userGrantItem');
       if (!sel) return;
       try {
-        const d = await global.ApiUtils.get(`/api/admin/items/catalog?token=${encodeURIComponent(getToken())}`);
+        const d = await global.ApiUtils.get('/api/admin/items/catalog', { adminToken: getToken() });
         const cat = (d && d.catalog) || [];
         const keep = sel.value;
         sel.innerHTML = '<option value="">（选择道具）</option>'

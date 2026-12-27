@@ -42,7 +42,7 @@
     let PACKS = [];
     let PACK_TOKEN = null;   // 已校验、待安装的 .tdpack（30 分钟内有效，一次性）
     const BY_ID = new Map();
-    const KIND_LABEL = { avatar: '头像', sprite: '立绘', pieces: '棋子', board: '棋盘', bgm: 'BGM', byoyomi: '读秒音', audiopack: '读秒语音包' };
+    const KIND_LABEL = { character: '角色', avatar: '头像', sprite: '立绘', pieces: '棋子', board: '棋盘', bgm: 'BGM', byoyomi: '读秒音', audiopack: '读秒语音包' };
     const KIND_TO_TYPE = { avatar: 'avatar', sprite: 'sprite', pieces: 'pieces', board: 'board', bgm: 'bgm', byoyomi: 'byoyomi', audiopack: 'byoyomi' };
 
     function authHeaders() {
@@ -50,7 +50,7 @@
     }
 
     async function apiGet(path) {
-      const res = await fetch(`${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(getToken() || '')}`);
+      const res = await fetch(path, { headers: { 'x-admin-token': getToken() || '' } });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.ok === false) throw new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
       return data;
@@ -628,7 +628,7 @@
       }
     }
 
-    const KIND_ICON = { avatar: '🧑', sprite: '🎭', pieces: '♟', board: '🪵', bgm: '🎵', byoyomi: '⏱', audiopack: '🎙' };
+    const KIND_ICON = { character: '✨', avatar: '🧑', sprite: '🎭', pieces: '♟', board: '🪵', bgm: '🎵', byoyomi: '⏱', audiopack: '🎙' };
 
     function renderAssets() {
       const box = $('shopAssetList');

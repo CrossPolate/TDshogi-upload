@@ -68,7 +68,7 @@
       const box = $('adminRecordList');
       if (box) box.innerHTML = ctx.AdminUI ? ctx.AdminUI.loading('正在加载棋谱…') : '';
       try {
-        const data = await global.ApiUtils.get(`/api/history?adminToken=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get('/api/history', { adminToken: getToken() });
         if (!alive()) return;
         allRecords = data.records || [];
         renderPaged('records', allRecords, 'recordPager', renderRecords);
@@ -249,14 +249,14 @@
     // 回放/导出必须携带管理员 token（否则 403）
     hub.adminPlayback = (id) => {
       // 站内整页跳转 → SPA 路由（铁律3）
-      global.Router.navigate(`review.html?id=${id}&adminToken=${encodeURIComponent(getToken() || '')}`);
+      global.Router.navigate(`review.html?id=${id}&admin=1`);
     };
     hub.adminExport = async (id, fmt) => {
       // 与 review 页同口径：先 fetch 再触发下载。
       // 此前用 location.href 直接打开接口，401/403/404 时浏览器会离开管理页、只剩一段 JSON。
       try {
-        const res = await fetch(`/api/records/${encodeURIComponent(id)}/export?fmt=${encodeURIComponent(fmt)}`
-          + `&token=${encodeURIComponent(getToken() || '')}`);
+        const res = await fetch(`/api/records/${encodeURIComponent(id)}/export?fmt=${encodeURIComponent(fmt)}`,
+          { headers: { 'x-admin-token': getToken() || '' } });
         if (!alive()) return;
         if (!res.ok) {
           if (res.status === 401 || res.status === 403) {

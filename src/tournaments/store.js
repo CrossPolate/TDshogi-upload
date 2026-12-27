@@ -7,11 +7,10 @@
  */
 'use strict';
 
-const { readJson, writeJson } = require('../storage');
+const { readJson, writeJson, asTable } = require('../storage');
 
 function loadTournaments() {
-  const data = readJson('tournaments.json', {});
-  return data && typeof data === 'object' ? data : {};
+  return asTable(readJson('tournaments.json', {}));
 }
 
 

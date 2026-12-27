@@ -37,7 +37,7 @@
 
     async function loadTournaments() {
       try {
-        const data = await global.ApiUtils.get(`/api/admin/tournaments?token=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get('/api/admin/tournaments', { adminToken: getToken() });
         if (!alive()) return;
         allTournaments = data.tournaments || [];
         // 赛事 tab **刻意不分页**：它内部已按「待审核 / 进行中 / 历史」分三块渲染，

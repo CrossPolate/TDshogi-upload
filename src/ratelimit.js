@@ -108,13 +108,15 @@ const auth = new RateLimiter({ name: 'auth', windowMs: 5 * 60 * 1000, max: 20 })
 /** 管理员登录：更严（WS admin_login 也用它） */
 const adminLogin = new RateLimiter({ name: 'admin-login', windowMs: 10 * 60 * 1000, max: 8 });
 /** 重查询（棋谱检索 / 全量列表）：防刷库 */
+/** 私人房间密码猜错次数（按 IP + 房间）：密码最短 4 位，不限次数几分钟就能试完 */
+const roomPassword = new RateLimiter({ name: 'room-password', windowMs: 10 * 60 * 1000, max: 10 });
 const heavy = new RateLimiter({ name: 'heavy', windowMs: 60 * 1000, max: 60 });
 /** WS 单连接消息速率：正常对局远低于此值，仅拦「脚本刷消息」 */
 const wsMsg = new RateLimiter({ name: 'ws-msg', windowMs: 1000, max: 40 });
 /** WS 限流提示节流：超限后最多每 5 秒提示一次——否则「错误响应本身」会形成新的洪泛 */
 const wsNotice = new RateLimiter({ name: 'ws-notice', windowMs: 5000, max: 1 });
 
-const ALL = [api, auth, adminLogin, heavy, wsMsg, wsNotice];
+const ALL = [api, auth, adminLogin, roomPassword, heavy, wsMsg, wsNotice];
 
 /** 定期清理过期桶（unref：不阻止进程退出） */
 const pruneTimer = setInterval(() => {
@@ -147,9 +149,10 @@ module.exports = {
   api,
   auth,
   adminLogin,
+  roomPassword,
   heavy,
   wsMsg,
   wsNotice,
-  limiters: { api, auth, adminLogin, heavy, wsMsg, wsNotice },
+  limiters: { api, auth, adminLogin, roomPassword, heavy, wsMsg, wsNotice },
   DISABLED,
 };

@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "commonjs",
+    "moduleResolution": "node10",
+    "checkJs": false,
+    "allowJs": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "ignoreDeprecations": "5.0",
+    "types": ["node"]
+  },
+  "include": ["server.js", "src/**/*.js"]
+}

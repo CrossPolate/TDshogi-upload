@@ -123,12 +123,17 @@
     music: true,                // 全局 BGM 开关（菜单/开局/终盘三轨）
     musicVolume: 50,            // ⚠️ 2026-10-08：BGM 音量百分比，默认 50%
     playOpponentBgm: true,      // ⚠️ 2026-10-08：对局中是否与对手 BGM 交替循环（默认开）
+    animeMode: 'full',          // 二次元演出档位：full（完整演出）/ quiet（静谧立绘）/ classic（传统道场）
+    animeChar: 'char_koharu',   // 大厅看板娘与己方默认角色 id（动态角色由角色寮管理）
   };
 
   /** 设置项元数据（面板渲染的唯一来源） */
   const SCHEMA = [
     { group: '显示', key: 'theme', type: 'select', label: '主题',
       options: [['dark', '深色'], ['light', '浅色']] },
+    { group: '显示', key: 'animeMode', type: 'select', label: '视觉演出',
+      options: [['full', '完整二次元（立绘+特写）'], ['quiet', '静谧立绘（无特写）'], ['classic', '传统道场（纯棋盘）']],
+      hint: '开启二次元功能时生效；传统道场模式可随时切回经典无角色界面' },
     { group: '显示', key: 'showCoords', type: 'bool', label: '棋盘坐标',
       hint: '棋盘四周显示 1–9 筋、一–九 段' },
     { group: '显示', key: 'pieceScale', type: 'range', label: '棋子占格大小',
@@ -548,7 +553,9 @@
   const DEFAULT_DEPTH = 12;
   const DEFAULT_MOVETIME = 250;
   const MAX_PLIES = 300;
-  const CACHE_PREFIX = 'tdshogi_analysis_v1_';
+  // v1 的缓存是用错协议算出来的（引擎忽略了全部着法），升版本号让它失效
+  const CACHE_PREFIX = 'tdshogi_analysis_v2_';
+  const STALE_CACHE_PREFIX = 'tdshogi_analysis_v1_';
   const DEFAULT_SFEN = 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1';
 
   function parseInfo(line) {
@@ -654,7 +661,10 @@
       const keys = [];
       for (let i = 0; i < localStorage.length; i += 1) {
         const k = localStorage.key(i);
-        if (k && k.startsWith(CACHE_PREFIX)) keys.push(k);
+        if (k && (k.startsWith(CACHE_PREFIX) || k.startsWith(STALE_CACHE_PREFIX))) keys.push(k);
+      }
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        if (keys[i].startsWith(STALE_CACHE_PREFIX)) localStorage.removeItem(keys.splice(i, 1)[0]);
       }
       // 只保留最近 20 局分析，避免 localStorage 被历史分析撑满
       while (keys.length >= 20) localStorage.removeItem(keys.shift());
@@ -809,9 +819,10 @@
     const session = new EngineSession();
     try {
       await session.start();
-      const uciok = session.waitLine((l) => l === 'uciok', 8000);
-      session.send('uci');
-      await uciok;
+      // 必须用 usi：走法和局面都是将棋记法，uci 模式下引擎会**静默忽略**它们，只分析开局
+      const usiok = session.waitLine((l) => l === 'usiok', 8000);
+      session.send('usi');
+      await usiok;
       session.send('setoption name UCI_Variant value shogi');
       const readyok = session.waitLine((l) => l === 'readyok', 8000);
       session.send('isready');
@@ -1404,7 +1415,6 @@
   // ⚠️ 2026-10-21 商城化：代码不再内置任何 BGM；默认三轨 null（静音）。
   // 素材缺失/自动播放被拦 → **静音**，不再合成 ambient pad。
   // ==================================================================
-  const BGM_GAIN = 0.35;   // BGM 基准音量（再乘用户百分比）
 
   let bgmEl = null;        // 当前 <audio>（素材路径）
   let bgmUrl = null;       // 当前素材 URL（切换/判等用）
@@ -1913,8 +1923,8 @@
     };
 
     try {
-      const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-      fetch('/api/items/bgm-roles' + qs)
+      const opts = token ? { headers: { 'x-account-token': token } } : {};
+      fetch('/api/items/bgm-roles', opts)
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
           if (!d || !d.ok) return;
@@ -4803,6 +4813,7 @@
     // 2026-10-04：顶部导航「棋谱」项移除 —— 棋谱检索台已并入个人页「棋谱」标签
     // （history.html 改为跳转）。棋谱广场入口仍在 gallery.html 与个人页棋谱标签。
     { id: 'tournaments', label: '赛事', href: 'tournaments.html' },
+    { id: 'characters', label: '角色', href: 'characters.html', feature: 'anime' },
     { id: 'arenas', label: '竞技场', href: 'arenas.html', feature: 'arenas' },
     { id: 'puzzles', label: '题库', href: 'puzzles.html', feature: 'puzzles' },
     { id: 'friends', label: '好友', href: 'friends.html', feature: 'social' },
@@ -4955,7 +4966,7 @@
   let renderedIdentityId = null; // 本标签当前"已渲染 / 已连接"的身份 id，用于判断身份是否变了
   function onStorageSync(e) {
     if (e && e.key && e.key !== GUEST_KEY) return; // 只关心身份键（主题 / 管理员键无关）
-    let next = null;
+    let next;
     try { next = JSON.parse(localStorage.getItem(GUEST_KEY)); } catch (_) { return; }
     if (!next || !next.id) return;
     if (renderedIdentityId === null) { renderedIdentityId = next.id; return; } // 还没渲染：交给 renderNav
@@ -5236,7 +5247,7 @@
  *  - 事件订阅（on(type, handler)）
  *  - REST 请求工具（get/post）
  *
- * WS 路径：ws(s)://host/ws?guest=<guestId>
+ * WS 路径：ws(s)://host/ws（身份由连接后的首条 `auth` 消息提供）
  */
 (function (global) {
   // 离线消息队列上限：避免长时间断线时消息无限增长（旧实现无上限）。
@@ -5328,6 +5339,19 @@
       this.scheduleReconnect(this.guestId);
     }
 
+    /** 身份放在消息里而不是网址或请求头，避免写进代理访问日志 */
+    _sendAuth(ws) {
+      let key = null;
+      // B1：游客持有证明（非口令，仅作会话归属校验）。账号身份时服务端会忽略它。
+      try {
+        const g = global.NAV && global.NAV.getGuest && global.NAV.getGuest();
+        key = (g && g.key) || null;
+      } catch (_) { /* 取不到就不带（老数据首次也会由 getGuest 惰性补发） */ }
+      try {
+        ws.send(JSON.stringify({ type: 'auth', data: { guestId: this.guestId || null, key } }));
+      } catch (_) { /* 发送失败时服务端会因认证超时关闭，走正常重连 */ }
+    }
+
     _flushQueue() {
       if (!this.isConnected() || !this.messageQueue.length) return;
       const q = this.messageQueue;
@@ -5355,13 +5379,7 @@
       this._manualClose = false;
       this._bindNetwork();
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      let url = `${proto}://${location.host}/ws?guest=${encodeURIComponent(this.guestId)}`;
-      // B1：带上游客持有证明（非口令，仅作会话归属校验）。
-      // 账号身份（token）时服务端会忽略它；游客身份则用于首次绑定 secret / 后续改名换头像校验。
-      try {
-        const g = global.NAV && global.NAV.getGuest && global.NAV.getGuest();
-        if (g && g.key) url += `&key=${encodeURIComponent(g.key)}`;
-      } catch (_) { /* 取不到就不带（老数据首次也会由 getGuest 惰性补发） */ }
+      const url = `${proto}://${location.host}/ws`;
       let ws;
       try {
         ws = new WebSocket(url);
@@ -5384,6 +5402,8 @@
       ws.onopen = () => {
         if (this.ws !== ws) return;
         this._clearConnectTimer();
+        // 必须是本连接的第一条消息，早于 emit('open') 与离线队列
+        this._sendAuth(ws);
         this.connected = true;
         this.lastMessageAt = Date.now();
         const reconnected = this._everOpened || this.reconnectAttempts > 0;
@@ -6560,8 +6580,9 @@
     const byViewport = Math.floor((vw - chrome) / 9);
     // 高度约束只用于横屏手机（宽度够、高度不够，只看宽度会让棋盘超出屏幕）。
     // 非对局页（练习/复盘等）竖屏沿用原预留，避免短视口溢出。
+    // 横屏手机的对局页把玩家栏放到棋盘右侧（style.css 同条件），只需扣掉导航栏与边距。
     const reserved = playPage
-      ? (landscape ? 175 : 0)
+      ? (landscape ? (vh <= 520 ? 62 : 175) : 0)
       : (landscape ? 130 : 200);
     // 测试/无头环境可能没有 innerHeight：此时只用宽度约束，避免退化到最小格。
     const byHeight = (vh && (landscape || !playPage)) 
@@ -6927,7 +6948,10 @@
     const list = hands && hands[color] ? hands[color] : [];
     // 与 board.css 的断点保持一致：≤640px 时 .hand-piece 盒为 36px，
     // 此前仍按 44px 画内层棋子 → 溢出盒外 8px 并和相邻持驹重叠。
-    const handSize = (typeof window !== 'undefined' && Number(window.innerWidth) <= 640) ? 36 : 44;
+    const vw = typeof window !== 'undefined' ? Number(window.innerWidth) : 0;
+    const vh = typeof window !== 'undefined' ? Number(window.innerHeight) : 0;
+    const landscapePhone = vh > 0 && vh <= 520 && vw > vh;
+    const handSize = landscapePhone ? 34 : (vw > 0 && vw <= 640 ? 36 : 44);
     list.forEach((h) => {
       const wrap = document.createElement('div');
       wrap.className = 'hand-piece';
@@ -8157,6 +8181,491 @@
 
   global.Portrait = { STATES, render, setState, talk, dispose, fitColumns, SILHOUETTE };
 })(window);
+/* ==== js/anime.js ==== */
+/**
+ * anime.js — 二次元角色系统（持有/装备/商城同步）、看板娘台词与对局高光 Cut-in 演出
+ *
+ * 定位：
+ *  - 受服务端 `FEATURE_ANIME` 开关控制；关闭时全部回退为传统道场（零侵入）。
+ *  - 角色来源：由服务端 `GET /api/characters` 下发（含所有已上架角色、免费/已购持有态、钱包与装备态）；
+ *    本地保留小春 / 雾岛 凛作为首屏即时兜底，避免未加载完成前闪烁。
+ *  - 游客与所有用户默认持有免费角色（小春、雾岛 凛）；登录用户装备角色会同步落盘到服务端
+ *    `POST /api/items/equip`（slot='character'），购买新角色走 `POST /api/items/buy`。
+ */
+(function (global) {
+  'use strict';
+
+  const FALLBACK_LIST = [
+    {
+      id: 'char_koharu',
+      name: '小春',
+      desc: '天锻道场的见习少女，性格温柔元气，常伴棋士左右。',
+      rarity: 'R',
+      price: null,
+      limited: false,
+      owned: true,
+      locked: false,
+      equipped: true,
+      asset: { kind: 'image', value: '/img/anime/koharu.jpg' },
+      character: {
+        title: '天锻道场见习生',
+        subtitle: '温柔元气 · 道场向导',
+        badge: '見習',
+        accent: '#efc486',
+        greets: [
+          '欢迎回到天锻道场！今天也一起下一盘好棋吧。',
+          '小提示：点击右侧「开始对局」就能立刻匹配对手，或者先去练习棋盘热热身哦。',
+          '将棋的魅力就在于「打入」——哪怕陷入劣势，一枚持驹也可能逆转全局！',
+          '如果觉得步调太急，深呼吸一下再落子，好棋往往藏在冷静的思考里。',
+          '夕阳洒在榧木棋盘上的时候，道场里格外安静呢……随时准备开局吧！',
+          '可以在「角色寮」切换或解锁更多陪伴角色哦。',
+        ],
+        lines: {
+          check: '王手！请小心应对哦！',
+          promote: '成駒！气势如虹的一手！',
+          win: '太棒了，精彩绝伦的胜利！',
+          lose: '承让了……下一局一定会赢回来的！',
+          draw: '势均力敌的精彩对局呢。',
+        },
+      },
+    },
+    {
+      id: 'char_rin',
+      name: '雾岛 凛',
+      desc: '擅长居飞车速攻的冷峻棋士，落子干脆凌厉。',
+      rarity: 'R',
+      price: null,
+      limited: false,
+      owned: true,
+      locked: false,
+      equipped: false,
+      asset: { kind: 'image', value: '/img/anime/rin.jpg' },
+      character: {
+        title: '苍穹居飞车棋士',
+        subtitle: '冷峻凌厉 · 速攻派',
+        badge: '居飛車',
+        accent: '#e87461',
+        greets: [
+          '来了么。棋盘已经摆好，别让我等太久。',
+          '飞车先手，步步紧逼——犹豫的那一瞬间，胜负就已经倾斜了。',
+          '真正的高手不仅看眼前三手，更要算清对手持驹的每一条防线。',
+          '复盘比盲目连战更有价值。输掉的棋谱，才是最好的老师。',
+          '想要切磋的话，随时去「开始对局」。我会在这里看着你的表现。',
+          '不需要多余的寒暄，用棋盘上的落子说话吧。',
+        ],
+        lines: {
+          check: '王手。你已无路可退。',
+          promote: '成！就此决出胜负。',
+          win: '胜负已分，感谢指教。',
+          lose: '……是我技不如人，下一次不会再输。',
+          draw: '平局么。下次再分高下。',
+        },
+      },
+    },
+  ];
+
+  const LEGACY_ID_MAP = { koharu: 'char_koharu', rin: 'char_rin' };
+  const MODE_ORDER = ['full', 'quiet', 'classic'];
+  const MODE_LABELS = {
+    full: '完整演出',
+    quiet: '静谧立绘',
+    classic: '传统道场',
+  };
+
+  function normalizeChar(raw) {
+    const ch = (raw && raw.character && typeof raw.character === 'object') ? raw.character : {};
+    const portrait = (raw && raw.asset && raw.asset.value) || raw.portrait || '/img/anime/koharu.jpg';
+    const lines = Object.assign({
+      check: '王手！',
+      promote: '成駒！',
+      win: '胜负已分，感谢指教！',
+      lose: '承让了，下一局继续努力。',
+      draw: '势均力敌的一局。',
+    }, ch.lines || {});
+    const greets = Array.isArray(ch.greets) && ch.greets.length
+      ? ch.greets.slice()
+      : [raw.desc || ('你好，我是' + (raw.name || '道场棋士') + '，请多指教！')];
+    return {
+      id: raw.id,
+      name: raw.name || raw.id,
+      desc: raw.desc || '',
+      rarity: raw.rarity || 'R',
+      price: raw.price === undefined ? null : raw.price,
+      limited: !!raw.limited,
+      unlock: raw.unlock || null,
+      owned: !!raw.owned,
+      locked: !!raw.locked,
+      equipped: !!raw.equipped,
+      portrait,
+      title: ch.title || '天锻道场棋士',
+      subtitle: ch.subtitle || raw.desc || '',
+      badge: ch.badge || (raw.rarity || 'R'),
+      accent: ch.accent || '#efc486',
+      greets,
+      lines,
+    };
+  }
+
+  const rosterState = {
+    loaded: false,
+    loggedIn: false,
+    wallet: { coin: 0 },
+    equippedId: 'char_koharu',
+    list: FALLBACK_LIST.map(normalizeChar),
+  };
+
+  let cutinTimer = 0;
+
+  function normalizeId(id) {
+    if (!id) return '';
+    return LEGACY_ID_MAP[id] || String(id);
+  }
+
+  function accountToken() {
+    try {
+      const g = global.NAV && typeof global.NAV.getGuest === 'function' ? global.NAV.getGuest() : null;
+      if (g && g.id && String(g.id).includes('.')) return String(g.id);
+    } catch (_) { /* 忽略 */ }
+    return null;
+  }
+
+  function authHeaders(extra) {
+    const h = Object.assign({ Accept: 'application/json' }, extra || {});
+    const tok = accountToken();
+    if (tok) h['x-account-token'] = tok;
+    return h;
+  }
+
+  function emitRoster() {
+    try {
+      global.dispatchEvent(new global.CustomEvent('tdshogi-characters', { detail: getRoster() }));
+    } catch (_) { /* 老浏览器忽略 */ }
+  }
+
+  function isFeatureOn() {
+    return !!(global.FEATURES && typeof global.FEATURES.isOn === 'function' && global.FEATURES.isOn('anime'));
+  }
+
+  function reducedMotion() {
+    try {
+      return !!(global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function mode() {
+    if (!isFeatureOn()) return 'classic';
+    const m = global.Settings && typeof global.Settings.get === 'function'
+      ? global.Settings.get('animeMode')
+      : 'full';
+    return MODE_ORDER.includes(m) ? m : 'full';
+  }
+
+  function isEnabled() {
+    return mode() !== 'classic';
+  }
+
+  function allowCutin() {
+    if (mode() !== 'full') return false;
+    if (reducedMotion()) return false;
+    if (global.Settings && global.Settings.get('animateMoves') === false) return false;
+    return true;
+  }
+
+  function allList() {
+    return rosterState.list.slice();
+  }
+
+  function ownedList() {
+    return rosterState.list.filter((c) => c.owned);
+  }
+
+  function getRoster() {
+    return {
+      loaded: rosterState.loaded,
+      loggedIn: rosterState.loggedIn,
+      wallet: { coin: (rosterState.wallet && rosterState.wallet.coin) || 0 },
+      equippedId: activeChar().id,
+      characters: allList(),
+    };
+  }
+
+  function getChar(id) {
+    const nid = normalizeId(id);
+    return rosterState.list.find((c) => c.id === nid) || rosterState.list[0];
+  }
+
+  function activeChar() {
+    const owned = ownedList();
+    // 已登录优先以服务端装备为准；游客/未同步前读取本地 Settings.animeChar
+    const localPref = normalizeId(
+      global.Settings && typeof global.Settings.get === 'function' ? global.Settings.get('animeChar') : '',
+    );
+    const preferred = rosterState.loggedIn && rosterState.equippedId
+      ? normalizeId(rosterState.equippedId)
+      : (localPref || normalizeId(rosterState.equippedId));
+    const found = owned.find((c) => c.id === preferred);
+    return found || owned[0] || rosterState.list[0];
+  }
+
+  function opponentChar(myId) {
+    const base = normalizeId(myId) || activeChar().id;
+    const owned = ownedList();
+    const other = owned.find((c) => c.id !== base) || rosterState.list.find((c) => c.id !== base);
+    return other || activeChar();
+  }
+
+  /** 从服务端拉取最新角色图鉴、持有态与钱包 */
+  async function syncRoster() {
+    try {
+      const res = await fetch('/api/characters', { headers: authHeaders() });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.ok && Array.isArray(data.characters) && data.characters.length) {
+        rosterState.loggedIn = !!data.loggedIn;
+        rosterState.wallet = data.wallet || { coin: 0 };
+        rosterState.equippedId = normalizeId(data.equippedId) || data.characters[0].id;
+        rosterState.list = data.characters.map(normalizeChar);
+        rosterState.loaded = true;
+        if (rosterState.loggedIn && rosterState.equippedId && global.Settings) {
+          global.Settings.set('animeChar', rosterState.equippedId);
+        }
+        emitRoster();
+        return getRoster();
+      }
+    } catch (_) {
+      // 离线/降级：保留本地默认小春/凛
+    }
+    rosterState.loaded = true;
+    return getRoster();
+  }
+
+  /** 装备已持有角色（游客写本地，登录用户同步写服务端） */
+  async function equipChar(charId) {
+    const nid = normalizeId(charId);
+    const target = rosterState.list.find((c) => c.id === nid);
+    if (!target) return { ok: false, error: '角色不存在' };
+    if (!target.owned) return { ok: false, error: '尚未持有该角色，请先购买解锁' };
+
+    rosterState.equippedId = target.id;
+    rosterState.list = rosterState.list.map((c) => Object.assign({}, c, { equipped: c.id === target.id }));
+    if (global.Settings && typeof global.Settings.set === 'function') {
+      global.Settings.set('animeChar', target.id);
+    }
+    emitRoster();
+
+    const tok = accountToken();
+    if (tok) {
+      try {
+        const res = await fetch('/api/items/equip', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ slot: 'character', itemId: target.id }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          await syncRoster();
+          return { ok: false, error: (data && data.error) || '装备角色失败' };
+        }
+      } catch (_) {
+        return { ok: false, error: '网络异常，未能同步到服务器' };
+      }
+    }
+    return { ok: true, character: target };
+  }
+
+  /** 购买未持有的付费角色（需登录账号） */
+  async function buyChar(charId) {
+    const tok = accountToken();
+    if (!tok) return { ok: false, code: 'AUTH_REQUIRED', error: '请先登录账号后再购买角色' };
+    const nid = normalizeId(charId);
+    try {
+      const res = await fetch('/api/items/buy', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ itemId: nid }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        return { ok: false, code: data && data.code, error: (data && data.error) || '购买失败' };
+      }
+      await syncRoster();
+      return { ok: true, wallet: data.wallet };
+    } catch (_) {
+      return { ok: false, error: '网络异常，购买失败' };
+    }
+  }
+
+  /** 使用兑换码解锁限定角色或领取铜币 */
+  async function redeemCode(code) {
+    const tok = accountToken();
+    if (!tok) return { ok: false, code: 'AUTH_REQUIRED', error: '请先登录账号后再使用兑换码' };
+    try {
+      const res = await fetch('/api/items/redeem', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ code: String(code || '').trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: (data && data.error) || '兑换失败' };
+      }
+      await syncRoster();
+      return { ok: true, wallet: data.wallet };
+    } catch (_) {
+      return { ok: false, error: '网络异常，兑换失败' };
+    }
+  }
+
+  /** 在当前已持有角色之间轮换（大厅快捷切换按钮用） */
+  function cycleChar() {
+    const owned = ownedList();
+    if (!owned.length) return activeChar();
+    const cur = activeChar().id;
+    const idx = owned.findIndex((c) => c.id === cur);
+    const next = owned[(idx + 1) % owned.length];
+    equipChar(next.id);
+    return next;
+  }
+
+  function cycleMode() {
+    const cur = mode();
+    const next = MODE_ORDER[(MODE_ORDER.indexOf(cur) + 1) % MODE_ORDER.length];
+    if (global.Settings && typeof global.Settings.set === 'function') {
+      global.Settings.set('animeMode', next);
+    }
+    return next;
+  }
+
+  function pickGreet(charId, prevIndex) {
+    const c = getChar(charId);
+    const list = c.greets || [];
+    if (!list.length) return { index: 0, text: '' };
+    if (list.length === 1) return { index: 0, text: list[0] };
+    let idx = Math.floor(Math.random() * list.length);
+    if (idx === prevIndex) idx = (idx + 1) % list.length;
+    return { index: idx, text: list[idx] };
+  }
+
+  /** 为对局座位返回默认角色立绘 spec（若玩家未在商城装备自定义立绘时兜底） */
+  function defaultSpriteFor(seat, mySeat) {
+    if (!isEnabled()) return null;
+    const mine = activeChar();
+    const opp = opponentChar(mine.id);
+    const ch = (mySeat === 'w')
+      ? (seat === 'w' ? mine : opp)
+      : (seat === 'b' ? mine : opp);
+    return { kind: 'image', value: ch.portrait };
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+
+  function ensureCutinEl() {
+    let el = document.getElementById('animeCutin');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'animeCutin';
+      el.className = 'anime-cutin';
+      el.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  /**
+   * 播放高光 Cut-in 横幅演出（不阻塞点击与键盘输入）。
+   * @param {{ type:'check'|'promote'|'win'|'lose'|'draw', charId?:string, title?:string, sub?:string }} opts
+   */
+  function showCutin(opts) {
+    if (!allowCutin()) return false;
+    const o = opts || {};
+    const type = o.type || 'check';
+    const ch = getChar(o.charId || activeChar().id);
+    const defaultTitle = {
+      check: '王手！',
+      promote: '成駒！',
+      win: '勝利',
+      lose: '敗北',
+      draw: '和棋',
+    }[type] || '王手！';
+    const title = o.title || defaultTitle;
+    const sub = o.sub || (ch.lines && ch.lines[type]) || '';
+
+    const el = ensureCutinEl();
+    if (cutinTimer) {
+      clearTimeout(cutinTimer);
+      cutinTimer = 0;
+    }
+    el.className = 'anime-cutin';
+    el.innerHTML = ''
+      + '<div class="anime-cutin-band">'
+      + '  <div class="anime-cutin-glow"></div>'
+      + '  <div class="anime-cutin-portrait"><img src="' + escapeHtml(ch.portrait) + '" alt=""></div>'
+      + '  <div class="anime-cutin-copy">'
+      + '    <span class="anime-cutin-char">' + escapeHtml(ch.name) + ' · ' + escapeHtml(ch.badge) + '</span>'
+      + '    <strong class="anime-cutin-title">' + escapeHtml(title) + '</strong>'
+      + (sub ? '<span class="anime-cutin-sub">' + escapeHtml(sub) + '</span>' : '')
+      + '  </div>'
+      + '</div>';
+    void el.offsetWidth;
+    el.classList.add('is-active', 'anime-cutin--' + type);
+    el.style.setProperty('--cutin-accent', ch.accent);
+
+    const dur = (type === 'win' || type === 'lose' || type === 'draw') ? 1450 : 920;
+    cutinTimer = setTimeout(() => {
+      el.classList.remove('is-active');
+      cutinTimer = 0;
+    }, dur);
+    return true;
+  }
+
+  function hideCutin() {
+    if (cutinTimer) {
+      clearTimeout(cutinTimer);
+      cutinTimer = 0;
+    }
+    const el = document.getElementById('animeCutin');
+    if (el) el.classList.remove('is-active');
+  }
+
+  function isPromoteUsi(usi) {
+    return typeof usi === 'string' && usi.endsWith('+');
+  }
+
+  // 启动时异步拉取一次角色目录与持有态
+  if (typeof fetch === 'function') syncRoster();
+
+  global.Anime = {
+    MODE_ORDER,
+    MODE_LABELS,
+    isFeatureOn,
+    mode,
+    isEnabled,
+    allowCutin,
+    allList,
+    ownedList,
+    getRoster,
+    getChar,
+    activeChar,
+    opponentChar,
+    syncRoster,
+    equipChar,
+    buyChar,
+    redeemCode,
+    cycleChar,
+    cycleMode,
+    pickGreet,
+    defaultSpriteFor,
+    showCutin,
+    hideCutin,
+    isPromoteUsi,
+  };
+})(window);
+
 /* ==== js/router.js ==== */
 /**
  * router.js — SPA 路由（History API）与 View 注册表
@@ -8216,6 +8725,8 @@
     '/study.html': 'study',
     '/practice': 'practice',
     '/practice.html': 'practice',
+    '/characters': 'characters',
+    '/characters.html': 'characters',
     '/correspondence': 'correspondence',
     '/correspondence.html': 'correspondence',
     '/admin': 'admin',
@@ -8243,6 +8754,7 @@
     'puzzles.html': '/puzzles',
     'study.html': '/study',
     'practice.html': '/practice',
+    'characters.html': '/characters',
     'correspondence.html': '/correspondence',
     'admin.html': '/admin',
     'app.html': '/',
@@ -8386,7 +8898,7 @@
 
   /** 渲染目标 View */
   function render(target, { restoreScroll = false } = {}) {
-    const { viewName, params, hash, path } = target;
+    const { viewName, params, hash } = target;
     const view = views[viewName];
     const box = getOutlet();
     if (!box) return;
@@ -8597,14 +9109,94 @@
     render() {
       return `
   <main class="container dojo-home">
-    <!-- Hero 区 -->
-    <section class="hero">
+    <!-- 二次元看板娘大厅（FEATURE_ANIME 开启且非传统模式时显示） -->
+    <section class="anime-lobby" id="animeLobby" hidden aria-label="看板娘大厅">
+      <div class="anime-lobby-petals" aria-hidden="true">
+        <span class="anime-petal" style="left:8%;--dur:11s;--delay:0s;"></span>
+        <span class="anime-petal" style="left:24%;--dur:14s;--delay:-3s;"></span>
+        <span class="anime-petal" style="left:41%;--dur:12.5s;--delay:-6s;"></span>
+        <span class="anime-petal" style="left:62%;--dur:15s;--delay:-2s;"></span>
+        <span class="anime-petal" style="left:82%;--dur:13s;--delay:-8s;"></span>
+      </div>
+
+      <div class="anime-stage" id="animeStage" role="button" tabindex="0" aria-label="点击与看板娘对话">
+        <img class="anime-stage-img" id="animeStageImg" src="/img/anime/koharu.jpg" alt="看板娘立绘">
+        <div class="anime-stage-vignette"></div>
+        <div class="anime-stage-top">
+          <div class="anime-char-tag">
+            <strong id="animeCharName">小春</strong>
+            <span class="anime-char-badge" id="animeCharBadge">見習</span>
+          </div>
+          <div class="anime-stage-actions">
+            <button type="button" class="anime-chip-btn" id="animeSwitchChar">切换角色</button>
+            <button type="button" class="anime-chip-btn" id="animeZenBtn" aria-pressed="false">纯享立绘</button>
+          </div>
+        </div>
+        <div class="anime-dialogue" id="animeDialogue">
+          <div class="anime-dialogue-head">
+            <span id="animeCharTitle">天锻道场见习生</span>
+            <span class="anime-dialogue-hint">点击立绘对话</span>
+          </div>
+          <p class="anime-dialogue-text" id="animeDialogueText">欢迎回到天锻道场！今天也一起下一盘好棋吧。</p>
+        </div>
+      </div>
+
+      <div class="anime-panel">
+        <div class="anime-panel-brand">
+          <div class="anime-panel-kicker" aria-hidden="true">TD SHOGI &nbsp; / &nbsp; DOJO</div>
+          <h1 class="anime-panel-title">天锻将棋道场</h1>
+          <p class="anime-panel-sub">日本将棋 · 在线实时对战 · 和风角色陪伴</p>
+        </div>
+
+        <div class="anime-cta-stack">
+          <a class="anime-cta-main" href="lobby.html">
+            <span>
+              <strong>开始对局</strong>
+              <small>快速匹配 · 好友房 · 11 种让子手合</small>
+            </span>
+            <span class="anime-cta-arrow" aria-hidden="true">→</span>
+          </a>
+          <div class="anime-cta-row">
+            <button type="button" class="anime-cta-sub" id="animeRandomWatch">随机观战</button>
+            <a class="anime-cta-sub" href="practice.html">练习棋盘</a>
+          </div>
+        </div>
+
+        <div class="anime-quick-grid">
+          <a class="anime-quick-card" href="characters.html">
+            <strong>角色寮</strong>
+            <small>持有角色、出战与商城</small>
+          </a>
+          <a class="anime-quick-card" href="tournaments.html">
+            <strong>棋手赛事</strong>
+            <small>赛程报名与对阵</small>
+          </a>
+          <a class="anime-quick-card" href="gallery.html">
+            <strong>棋谱广场</strong>
+            <small>公开名局与逐手复盘</small>
+          </a>
+          <a class="anime-quick-card" href="profile.html">
+            <strong>个人主页</strong>
+            <small>战绩、段位与装扮</small>
+          </a>
+        </div>
+
+        <div class="anime-mode-bar">
+          <span>当前演出：<strong id="animeModeLabel">完整演出</strong></span>
+          <button type="button" class="anime-mode-pill" id="animeModeBtn">切换模式</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 传统 Hero 区（FEATURE_ANIME 关闭或选择传统道场时显示） -->
+    <section class="hero" id="classicHero">
       <div class="dojo-kicker" aria-hidden="true">TD SHOGI  &nbsp; / &nbsp;  DOJO</div>
       <h1 class="hero-title">天锻将棋道场</h1>
       <p class="hero-sub">日本将棋 · 在线实时对战 · 免注册即刻对局</p>
       <div class="hero-actions">
         <a class="btn btn-primary btn-lg" href="lobby.html"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#play"/></svg>开始对局</a>
         <button class="btn btn-ghost btn-lg" id="btnRandomWatch"><svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#watch"/></svg>随机观战</button>
+        <button type="button" class="btn btn-ghost btn-lg" id="btnEnableAnime" hidden>切换看板娘大厅</button>
       </div>
     </section>
 
@@ -8619,7 +9211,7 @@
 
     <div class="home-status" id="homeStatus" role="status" aria-live="polite" hidden></div>
 
-    <div class="dojo-portals">
+    <div class="dojo-portals" id="classicPortals">
       <a class="card" href="practice.html">
         <svg class="dojo-icon" aria-hidden="true"><use href="/img/dojo.svg#play"/></svg>
         <span><strong>练习棋盘</strong><small>同屏对弈，随时悔棋</small></span>
@@ -8713,8 +9305,10 @@
 
       // 随机观战
       const btnWatch = $('btnRandomWatch');
+      const btnAnimeWatch = $('animeRandomWatch');
       const onWatch = () => api.send({ type: 'random_spectate' });
       if (btnWatch) btnWatch.addEventListener('click', onWatch);
+      if (btnAnimeWatch) btnAnimeWatch.addEventListener('click', onWatch);
 
       // WS 订阅（api.on 返回退订函数 → 记进 teardown）
       this._teardown.push(api.on('spectating', (data) => {
@@ -8724,6 +9318,119 @@
         if (data && data.message) toast(data.message);
       }));
       if (btnWatch) this._teardown.push(() => btnWatch.removeEventListener('click', onWatch));
+      if (btnAnimeWatch) this._teardown.push(() => btnAnimeWatch.removeEventListener('click', onWatch));
+
+      // ---- 二次元看板娘大厅（受 FEATURE_ANIME 与 Settings.animeMode 控制） ----
+      const animeLobby = $('animeLobby');
+      const classicHero = $('classicHero');
+      const classicPortals = $('classicPortals');
+      const btnEnableAnime = $('btnEnableAnime');
+      const animeStage = $('animeStage');
+      const animeSwitchChar = $('animeSwitchChar');
+      const animeZenBtn = $('animeZenBtn');
+      const animeModeBtn = $('animeModeBtn');
+      let lastGreetIdx = -1;
+      let lastCharId = '';
+
+      function syncAnimeLobby() {
+        const A = global.Anime;
+        const featureOn = !!(A && A.isFeatureOn());
+        const enabled = !!(A && A.isEnabled());
+        if (animeLobby) animeLobby.hidden = !enabled;
+        if (classicHero) classicHero.hidden = enabled;
+        if (classicPortals) classicPortals.hidden = enabled;
+        if (btnEnableAnime) btnEnableAnime.hidden = !(featureOn && !enabled);
+        if (!enabled || !A) return;
+        const ch = A.activeChar();
+        const img = $('animeStageImg');
+        if (img && img.getAttribute('src') !== ch.portrait) {
+          img.setAttribute('src', ch.portrait);
+          img.alt = ch.name + '立绘';
+        }
+        if ($('animeCharName')) $('animeCharName').textContent = ch.name;
+        if ($('animeCharBadge')) $('animeCharBadge').textContent = ch.badge;
+        if ($('animeCharTitle')) $('animeCharTitle').textContent = ch.title;
+        if ($('animeModeLabel')) $('animeModeLabel').textContent = A.MODE_LABELS[A.mode()] || '完整演出';
+        if (ch.id !== lastCharId) {
+          lastCharId = ch.id;
+          lastGreetIdx = 0;
+          if ($('animeDialogueText')) $('animeDialogueText').textContent = (ch.greets && ch.greets[0]) || '';
+        }
+      }
+
+      const onStageInteract = (ev) => {
+        if (ev && ev.target && ev.target.closest && ev.target.closest('.anime-stage-actions')) return;
+        const A = global.Anime;
+        if (!A || !A.isEnabled()) return;
+        const ch = A.activeChar();
+        const picked = A.pickGreet(ch.id, lastGreetIdx);
+        lastGreetIdx = picked.index;
+        if ($('animeDialogueText')) $('animeDialogueText').textContent = picked.text;
+      };
+      const onStageKey = (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          onStageInteract(ev);
+        }
+      };
+      const onSwitchChar = (ev) => {
+        ev.stopPropagation();
+        if (global.Anime) global.Anime.cycleChar();
+        syncAnimeLobby();
+      };
+      const onZenToggle = (ev) => {
+        ev.stopPropagation();
+        if (!animeLobby || !animeZenBtn) return;
+        const zen = animeLobby.classList.toggle('is-zen');
+        animeZenBtn.setAttribute('aria-pressed', zen ? 'true' : 'false');
+        animeZenBtn.textContent = zen ? '恢复面板' : '纯享立绘';
+      };
+      const onModeCycle = () => {
+        if (global.Anime) global.Anime.cycleMode();
+        syncAnimeLobby();
+      };
+      const onEnableAnime = () => {
+        if (global.Settings) global.Settings.set('animeMode', 'full');
+        syncAnimeLobby();
+      };
+
+      if (animeStage) {
+        animeStage.addEventListener('click', onStageInteract);
+        animeStage.addEventListener('keydown', onStageKey);
+        this._teardown.push(() => {
+          animeStage.removeEventListener('click', onStageInteract);
+          animeStage.removeEventListener('keydown', onStageKey);
+        });
+      }
+      if (animeSwitchChar) {
+        animeSwitchChar.addEventListener('click', onSwitchChar);
+        this._teardown.push(() => animeSwitchChar.removeEventListener('click', onSwitchChar));
+      }
+      if (animeZenBtn) {
+        animeZenBtn.addEventListener('click', onZenToggle);
+        this._teardown.push(() => animeZenBtn.removeEventListener('click', onZenToggle));
+      }
+      if (animeModeBtn) {
+        animeModeBtn.addEventListener('click', onModeCycle);
+        this._teardown.push(() => animeModeBtn.removeEventListener('click', onModeCycle));
+      }
+      if (btnEnableAnime) {
+        btnEnableAnime.addEventListener('click', onEnableAnime);
+        this._teardown.push(() => btnEnableAnime.removeEventListener('click', onEnableAnime));
+      }
+      const onFeatures = () => syncAnimeLobby();
+      global.addEventListener('tdshogi-features', onFeatures);
+      global.addEventListener('tdshogi-characters', onFeatures);
+      this._teardown.push(() => {
+        global.removeEventListener('tdshogi-features', onFeatures);
+        global.removeEventListener('tdshogi-characters', onFeatures);
+      });
+      if (global.Settings && typeof global.Settings.subscribe === 'function') {
+        this._teardown.push(global.Settings.subscribe((_s, key) => {
+          if (key === 'animeMode' || key === 'animeChar') syncAnimeLobby();
+        }));
+      }
+      syncAnimeLobby();
 
       // ---- 首页动态数据 / 时制榜状态 ----
       const doc = global.document || null;
@@ -8932,7 +9639,7 @@
         if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
         const current = LEADERBOARD_CATEGORIES.indexOf(activeCategory);
         if (current < 0) return;
-        let next = current;
+        let next;
         if (key === 'ArrowLeft') next = (current - 1 + LEADERBOARD_CATEGORIES.length) % LEADERBOARD_CATEGORIES.length;
         else if (key === 'ArrowRight') next = (current + 1) % LEADERBOARD_CATEGORIES.length;
         else if (key === 'Home') next = 0;
@@ -9225,7 +9932,7 @@
           <span>🔒 私人房间 <span style="color:var(--text-dim);font-size:12px;">（不计 ELO · 设了密码才需密码加入）</span></span>
         </label>
         <div id="roomPasswordWrap" style="display:none;margin:0 0 14px;">
-          <input class="input" id="roomPassword" type="password" placeholder="房间密码（4-8 位，可留空表示不设密码）" maxlength="8" style="width:100%;">
+          <input class="input" id="roomPassword" type="password" autocomplete="new-password" placeholder="房间密码（4-8 位，可留空表示不设密码）" maxlength="8" style="width:100%;">
         </div>
 
         <button class="btn btn-ghost btn-lg" id="btnCreateRoom" style="width:100%;">创建房间</button>
@@ -9244,7 +9951,7 @@
         <input class="input" id="joinCode" placeholder="AB3X7Q" maxlength="6" autocomplete="off" spellcheck="false" autocapitalize="characters">
         <!-- 私人房间密码：仅在服务端回「需要密码」后出现（PLAN §T2），平时不占版面 -->
         <div id="joinPasswordWrap" style="display:none;margin-bottom:12px;">
-          <input class="input" id="joinPassword" type="password" placeholder="该房间需要密码" maxlength="8" style="width:100%;">
+          <input class="input" id="joinPassword" type="password" autocomplete="off" placeholder="该房间需要密码" maxlength="8" style="width:100%;">
         </div>
         <div class="dojo-line">
         <button class="btn btn-primary btn-lg" id="btnJoinRoom">加入房间</button>
@@ -10058,8 +10765,6 @@
     mount(container, params) {
       this._teardown = [];
       let opening = (params && params.opening) || '';
-      const guest = global.NAV.getGuest(); // 替代原 NAV.renderNav('gallery')
-      const api = global.API;
       const $ = (id) => UI.$(id);
       const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
@@ -12461,6 +13166,417 @@
   global.Views.arenas = View;
 })(window);
 
+/* ==== js/profile-items.js ==== */
+/**
+ * profile-items.js — 个人页「我的装扮」卡片
+ *
+ * 依赖由宿主页面在 init(ctx) 时注入；会变化的值（guest / isSelf）通过 ctx 的 getter 读取。
+ * ⚠️ 加载顺序：必须在 `profile.js` 之前。
+ */
+(function (global) {
+  'use strict';
+
+  function init(ctx) {
+    const { $, esc, sessionToken, toast, container, td, on, isLoggedIn } = ctx;
+
+      // ⚠️ 2026-10-03 新功能：道具系统骨架 —— 个人页「🎒 我的装扮」区块
+      //
+      // 见 design/tdshogi-items/DESIGN.md §9 前端落点；REST 契约见 §6。
+      // - 仅登录账号可用：游客（guest.id 不含 '.'）只显示引导、**不发任何请求**。
+      // - 渲染遵循「服务端下发为准」：目录/拥有/装备/钱包全部来自 `GET /api/items`，
+      //   前端不另抄一份规则（槽位顺序与 src/items/catalog.js 的 SLOTS 对齐）。
+      // - 所有写操作（装备/购买/兑换）成功后用**返回数据局部刷新**并 toast；
+      //   失败（含 401）在卡片内的 `#itemsMsg` 显示可见提示，绝不静默。
+      // 说明：本段自包含，不改动本页既有逻辑；放在 `setupViewMode()` 之前，
+      // 并在只读视图（看别人的个人页）自行隐藏整卡。
+      // SPA：由 mount 调用（不再在模块加载时自启）；元素监听经 on() 记进 teardown，
+      // 试听音频在 unmount 时停掉（td.push(stopPreview)）。
+      // ==================================================================
+      function initItemsCard() {
+        const card = $('itemsCard');
+        if (!card) return;
+        // 只读视图：我的装扮与「被查看者」无关 → 整卡隐藏
+        if (!ctx.isSelf) { card.style.display = 'none'; return; }
+
+        const SLOT_LABELS = {
+          character: '角色',
+          avatar: '头像',
+          'bgm-menu': '菜单BGM',
+          'bgm-game': '开局BGM',
+          'bgm-endgame': '终盘BGM',
+          sprite: '立绘',
+          pieces: '棋子',
+          board: '棋盘',
+          byoyomi: '读秒音',
+        };
+        // 与 src/items/catalog.js 的 SLOTS 顺序一致
+        const SLOTS = ['character', 'avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
+        // BGM 可自由装配到任意一栏（菜单/开局/终盘），顺序与 SLOTS 中 BGM 槽一致
+        const BGM_SLOTS = [['bgm-menu', '菜单'], ['bgm-game', '开局'], ['bgm-endgame', '终盘']];
+        const el = (id) => $(id);
+
+        // 本地快照：接口返回值合并后整体重渲染（局部刷新，不再整页拉取）
+        let snap = { wallet: { coin: 0 }, owned: [], equipped: {}, catalog: [] };
+        let catFilter = 'all';
+        let searchQ = '';
+
+        const isOwned = (id) => (snap.owned || []).indexOf(id) >= 0;
+        const catById = (id) => (snap.catalog || []).find((c) => c.id === id) || null;
+
+        function artOf(it, thumb) {
+          if (!it || !it.asset) return '<span class="glyph">❔</span>';
+          const a = it.asset;
+          // ⚠️ 2026-11-18：槽位缩略图必须限尺寸（thumb），否则大头像/立绘按原图尺寸
+          // 渲染会把装备栏撑大；商城卡片不传 thumb，仍由 .shop-card-art CSS 约束。
+          // ⚠️ 2026-10-08：棋子图集商品只显示**一枚**棋子（玉将 cell），不铺整张图集
+          if (it.type === 'pieces' && a.kind === 'image' && a.value) {
+            const size = thumb || 64;
+            return `<div class="piece-img shop-piece-cell" style="width:${size}px;height:${size}px;`
+              + `background-image:url('${esc(a.value)}');background-position:0 0;`
+              + `background-size:${8 * size}px auto;vertical-align:middle;"></div>`;
+          }
+          if (a.kind === 'image' && a.value) {
+            const dim = thumb
+              ? ` style="width:${thumb}px;height:${thumb}px;object-fit:cover;border-radius:6px;vertical-align:middle;"`
+              : '';
+            return `<img src="${esc(a.value)}" alt="" loading="lazy"${dim}>`;
+          }
+          if (a.kind === 'audio') return '<span class="glyph">🎵</span>';
+          if (a.kind === 'audiopack') return '<span class="glyph">🎙</span>';
+          return `<span class="glyph">${esc(a.value)}</span>`;
+        }
+        function unlockHint(it) {
+          const u = it && it.unlock;
+          if (!u) return '';
+          return u.type === 'level' ? `需 Lv.${u.value}` : u.type === 'games' ? `需 ${u.value} 局` : '';
+        }
+        // 卡片内可见提示（成功金色 / 失败红色）；空字符串 → 收起
+        function note(msg, isErr) {
+          const box = el('itemsMsg');
+          if (!box) return;
+          if (!msg) {
+            box.style.display = 'none';
+            box.className = 'shop-msg';
+            box.textContent = '';
+            return;
+          }
+          box.className = 'shop-msg ' + (isErr ? 'err' : 'ok');
+          box.textContent = msg;
+        }
+
+        // ---- 渲染 ----
+        function renderSlots() {
+          el('itemsSlots').innerHTML = SLOTS.map((slot) => {
+            const eqId = snap.equipped ? snap.equipped[slot] : null;
+            const it = eqId ? catById(eqId) : null;
+            const name = it ? esc(it.name) : '未装备';
+            return `<div class="shop-slot${it ? '' : ' empty'}"${it ? ` data-unequip="${slot}"` : ''} title="${it ? '点击卸下' + esc(it.name) : SLOT_LABELS[slot]}">`
+              + `<div class="shop-slot-label">${SLOT_LABELS[slot]}</div>`
+              + `<div class="shop-slot-name">${it ? artOf(it, 22) + ' ' : ''}${name}</div>`
+              + (it ? `<button class="btn btn-ghost btn-sm shop-slot-unequip" data-unequip="${slot}" type="button">卸下</button>` : '')
+              + `</div>`;
+          }).join('');
+        }
+
+        function filteredCatalog() {
+          const q = searchQ.trim().toLowerCase();
+          return (snap.catalog || []).filter((it) => {
+            // ⚠️ 2026-10-11（问题3）：**限定装扮**不进商城陈列（无法购买）。
+            // 例外：已拥有的限定项仍显示，作为装备入口（否则拿到也无处装备）。
+            if (it.limited && !isOwned(it.id)) return false;
+            if (catFilter !== 'all' && it.type !== catFilter) return false;
+            if (q) {
+              const hay = ((it.name || '') + (it.desc || '') + (it.id || '')).toLowerCase();
+              if (hay.indexOf(q) < 0) return false;
+            }
+            return true;
+          });
+        }
+
+        function itemCard(it) {
+          const owned = isOwned(it.id);
+          const free = it.price === null;
+          const isBgm = it.type === 'bgm';
+          const eq = snap.equipped || {};
+          // BGM 可装配到任意 BGM 栏：以 equipped 里实际占用情况判断（同一首可装多栏）
+          const bgmEquippedSlots = isBgm ? BGM_SLOTS.filter(([slot]) => eq[slot] === it.id).map(([slot]) => slot) : [];
+          // ⚠️ 2026-10-12（P1-④）：槽位用服务端下发的 `it.equipSlot`（唯一真相源），不再自算——
+          // 自算遇到"缺 role 的 BGM"会退化成 'bgm'（非法槽 → 装备必报「槽位不合法」）。
+          const equipSlot = it.equipSlot || (isBgm && it.role ? 'bgm-' + it.role : it.type);
+          const equippedSlot = isBgm ? (bgmEquippedSlots[0] || null) : (eq[equipSlot] === it.id ? equipSlot : null);
+          const rarity = it.rarity || 'N';
+          const unlocked = unlockHint(it);
+          const audioSrc = it.asset && it.asset.kind === 'audio' && it.asset.value ? it.asset.value : null;
+          const previewBtn = audioSrc
+            ? `<button class="btn btn-ghost btn-sm shop-preview" data-preview="${esc(audioSrc)}" type="button" title="试听" aria-label="试听">▶</button>`
+            : '';
+          let action;
+          if (isBgm) {
+            if (owned || free) {
+              // 装配栏选择放在卡片正文里（每个 BGM 栏一个按钮，点已装配的栏可卸下）
+              action = '';
+            } else {
+              action = `<button class="btn btn-primary btn-sm" data-buy="${esc(it.id)}" type="button">购买</button>`;
+            }
+          } else if (equippedSlot) {
+            action = `<button class="btn btn-ghost btn-sm" disabled type="button">已装备</button>`;
+          } else if (owned || free) {
+            action = `<button class="btn btn-primary btn-sm" data-equip="${esc(it.id)}" data-slot="${esc(equipSlot)}" type="button">装备</button>`;
+          } else {
+            action = `<button class="btn btn-primary btn-sm" data-buy="${esc(it.id)}" type="button">购买</button>`;
+          }
+          const bgmSlotRow = (isBgm && (owned || free))
+            ? `<div class="shop-bgm-slots"><span class="shop-bgm-label">装配到</span>`
+              + BGM_SLOTS.map(([slot, label]) => {
+                const on = eq[slot] === it.id;
+                return on
+                  ? `<button class="btn btn-primary btn-sm shop-bgm-slot active" data-unequip="${slot}" type="button" title="点击从${label}栏卸下">${label}✓</button>`
+                  : `<button class="btn btn-ghost btn-sm shop-bgm-slot" data-equip="${esc(it.id)}" data-slot="${slot}" type="button">${label}</button>`;
+              }).join('')
+              + `</div>`
+            : '';
+          const priceHtml = free
+            ? `<span class="shop-price free">自带</span>`
+            : owned
+              ? `<span class="shop-price owned">已拥有</span>`
+              : `<span class="shop-price">💰 ${esc(String(it.price))}</span>`;
+          const fullDesc = (it.desc || SLOT_LABELS[it.type] || it.type) + (unlocked ? ' · ' + unlocked : '');
+          return `<div class="shop-card rarity-${esc(rarity)}${equippedSlot ? ' equipped' : ''}">`
+            + `<div class="shop-card-badge rarity-${esc(rarity)}">${esc(rarity)}</div>`
+            + (equippedSlot
+              ? `<div class="shop-card-badge equipped-tag">装备中</div>`
+              : owned ? `<div class="shop-card-badge owned">已拥有</div>` : '')
+            + `<div class="shop-card-art">${artOf(it)}</div>`
+            + `<div class="shop-card-body">`
+            + `<div class="shop-card-name" title="${esc(it.name)}">${esc(it.name)}</div>`
+            + `<div class="shop-card-desc" title="${esc(fullDesc)}">${esc(fullDesc)}</div>`
+            + bgmSlotRow
+            + `<div class="shop-card-foot">${priceHtml}<span class="shop-actions">${previewBtn}${action}</span></div>`
+            + `</div></div>`;
+        }
+
+        function renderShop() {
+          const list = filteredCatalog();
+          el('itemsShopGrid').innerHTML = list.map(itemCard).join('')
+            || '<div class="shop-empty">没有符合条件的商品</div>';
+        }
+
+        function render() {
+          el('itemsCoin').textContent = (snap.wallet && snap.wallet.coin) || 0;
+          renderSlots();
+          renderShop();
+        }
+
+        // ---- 接口操作（成功后局部刷新 + toast；失败可见提示） ----
+        const token = () => sessionToken();
+
+        async function loadSnapshot() {
+          try {
+            const data = await global.ApiUtils.get('/api/items', { accountToken: token() });
+            if (!data || !data.ok) { note((data && data.error) || '道具数据加载失败', true); return; }
+            if (!$('itemsCoin')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
+            snap = {
+              wallet: data.wallet || { coin: 0 },
+              owned: data.owned || [],
+              equipped: data.equipped || {},
+              catalog: data.catalog || [],
+            };
+            note(''); // 成功后收起提示
+            applyAppearanceFromEquipped();
+            render();
+          } catch (e) {
+            // ⚠️ `ApiUtils.get` 失败只抛 `HTTP <status>`（不像 post 会带服务端 {error}）→
+            // 401 补一句可读文案；其它失败同样可见，不静默。
+            const msg = (e && e.message) || '';
+            note('道具加载失败：' + (/401/.test(msg) ? '登录状态已失效，请重新登录' : (msg || '请稍后重试')), true);
+          }
+        }
+
+        async function doEquip(slot, itemId) {
+          try {
+            const res = await global.ApiUtils.post('/api/items/equip', { token: token(), slot, itemId });
+            if (res && res.ok) {
+              // ⚠️ 2026-10-08 修复：res.equipped 是原始 store 数据（不含 DEFAULT_EQUIP 回落），
+              // 直接覆盖会丢掉默认装备 → 改用 loadSnapshot 重刷完整快照。
+              await loadSnapshot();
+              if (slot.indexOf('bgm-') === 0 && window.Sound && window.Sound.initFromServer) {
+                window.Sound.initFromServer();
+              }
+              toast(itemId === null ? '已卸下装扮' : '已更新装备');
+            } else {
+              note((res && res.error) || '装备失败', true);
+            }
+          } catch (e) { note('装备失败：' + ((e && e.message) || '请稍后重试'), true); }
+        }
+
+        /**
+         * 按当前 equipped 写入棋子图集 / 读秒音（board.js / Sound 读全局）。
+         * ⚠️ `window.PIECE_ATLAS_DEFAULT` 是**棋盘栈共享的装扮配置**（board.js / pieces.js /
+         * sound.js 都读写它），不是本页句柄——保留跨页生效，**不在 unmount 清理**
+         * （清了会导致离开个人页后棋子皮肤丢失）。
+         */
+        function applyAppearanceFromEquipped() {
+          const eq = snap.equipped || {};
+          const cat = (id) => (id ? catById(id) : null);
+          const pieces = cat(eq.pieces);
+          // 未装备 → 回到游戏基础图集（不是商品默认装扮）
+          window.PIECE_ATLAS_DEFAULT = (pieces && pieces.asset && pieces.asset.value) || 'pieces/kinki.png';
+          // 棋盘纹理：与 Sound 启动时同一入口（CSS 变量），棋盘已渲染也会即时换肤
+          const board = cat(eq.board);
+          if (window.Sound && window.Sound.setBoardSkin) {
+            window.Sound.setBoardSkin((board && board.asset && board.asset.value) || null);
+          }
+          try { document.dispatchEvent(new CustomEvent('tdshogi-appearance')); } catch (_) {}
+          const byo = cat(eq.byoyomi);
+          if (window.Sound && window.Sound.setByoyomiVariant) {
+            // 未装备 / 旧 synth 项 → null（静音），不再默认合成
+            const val = byo && byo.asset && byo.asset.kind !== 'synth' ? byo.asset.value : null;
+            window.Sound.setByoyomiVariant(val);
+          }
+        }
+
+        // ---- 试听（BGM 小按钮） ----
+        // 播放/互斥/恢复主 BGM 统一由 Sound.playBgmPreview 接管（BGM 单通道独占）：
+        // 试听期间主页 BGM 暂时静音，停止/播完后自动恢复；音效不受影响。
+        let previewSrc = null;
+        function resetPreviewButtons() {
+          container.querySelectorAll('.shop-preview.playing').forEach((b) => {
+            b.classList.remove('playing');
+            b.textContent = '▶';
+            b.title = '试听';
+            b.setAttribute('aria-label', '试听');
+          });
+        }
+        function stopPreview() {
+          if (previewSrc === null) return;
+          previewSrc = null;
+          if (window.Sound && window.Sound.stopBgmPreview) window.Sound.stopBgmPreview();
+          resetPreviewButtons();
+        }
+        function togglePreview(btn, src) {
+          if (previewSrc === src) { stopPreview(); return; }
+          previewSrc = src;
+          resetPreviewButtons();
+          const onError = (reason) => {
+            if (previewSrc !== src) return;
+            previewSrc = null;
+            resetPreviewButtons();
+            note(reason === 'blocked' ? '试听被浏览器拦截，请再点一次' : '试听失败：音频不可用', true);
+          };
+          const ok = (window.Sound && window.Sound.playBgmPreview)
+            ? window.Sound.playBgmPreview(src, {
+                onEnded: () => {
+                  if (previewSrc !== src) return;
+                  previewSrc = null;
+                  resetPreviewButtons();
+                },
+                onError,
+              })
+            : false;
+          if (!ok) { previewSrc = null; resetPreviewButtons(); note('试听失败：音频不可用', true); return; }
+          btn.classList.add('playing');
+          btn.textContent = '■';
+          btn.title = '停止试听';
+          btn.setAttribute('aria-label', '停止试听');
+        }
+        // SPA：切页时停掉试听、恢复 BGM（否则音频会跟到别的页面继续响）
+        td.push(stopPreview);
+
+        async function doBuy(itemId) {
+          const it = catById(itemId);
+          try {
+            const res = await global.ApiUtils.post('/api/items/buy', { token: token(), itemId });
+            if (res && res.ok) {
+              if (res.wallet) snap.wallet = res.wallet; // 局部刷新：钱包
+              if (res.owned) snap.owned = res.owned;    // 局部刷新：拥有清单
+              render();
+              toast(`已购买「${it ? it.name : itemId}」`);
+            } else {
+              note((res && res.error) || '购买失败', true);
+            }
+          } catch (e) { note('购买失败：' + ((e && e.message) || '请稍后重试'), true); }
+        }
+
+        async function doRedeem() {
+          const input = el('itemsCode');
+          const code = (input.value || '').trim();
+          if (!code) { note('请输入兑换码', true); return; }
+          try {
+            const res = await global.ApiUtils.post('/api/items/redeem', { token: token(), code });
+            if (res && res.ok) {
+              if (res.wallet) snap.wallet = res.wallet;
+              if (res.owned) snap.owned = res.owned;
+              input.value = '';
+              render();
+              toast('兑换成功');
+              note('兑换成功', false);
+            } else {
+              note((res && res.error) || '兑换失败', true);
+            }
+          } catch (e) { note('兑换失败：' + ((e && e.message) || '请稍后重试'), true); }
+        }
+
+        // ---- 事件委托（列表可整体重渲染也不丢监听） ----
+        function onGridClick(e) {
+          const pv = e.target.closest('[data-preview]');
+          if (pv) return togglePreview(pv, pv.getAttribute('data-preview'));
+          const un = e.target.closest('[data-unequip]');
+          if (un) return doEquip(un.getAttribute('data-unequip'), null);
+          const eq = e.target.closest('[data-equip]');
+          if (eq) return doEquip(eq.getAttribute('data-slot'), eq.getAttribute('data-equip'));
+          const buy = e.target.closest('[data-buy]');
+          if (buy) return doBuy(buy.getAttribute('data-buy'));
+          return undefined;
+        }
+        on(el('itemsSlots'), 'click', (e) => {
+          const b = e.target.closest('[data-unequip]');
+          if (b) doEquip(b.getAttribute('data-unequip'), null);
+        });
+        on(el('itemsShopGrid'), 'click', onGridClick);
+        on(el('btnRedeem'), 'click', doRedeem);
+        on(el('itemsCode'), 'keydown', (e) => { if (e.key === 'Enter') doRedeem(); });
+        // 分类页签
+        const tabsBox = el('itemsCatTabs');
+        if (tabsBox) {
+          on(tabsBox, 'click', (e) => {
+            const b = e.target.closest('[data-cat]');
+            if (!b) return;
+            catFilter = b.getAttribute('data-cat') || 'all';
+            tabsBox.querySelectorAll('.shop-tab').forEach((t) => {
+              t.classList.toggle('active', t.getAttribute('data-cat') === catFilter);
+            });
+            renderShop();
+          });
+        }
+        // 搜索
+        const searchInput = el('itemsSearch');
+        if (searchInput) {
+          on(searchInput, 'input', () => {
+            searchQ = searchInput.value || '';
+            renderShop();
+          });
+        }
+
+        // ---- 初始化：按登录态分流 ----
+        if (!isLoggedIn(ctx.guest.id)) {
+          el('itemsGuest').style.display = 'block';
+          el('itemsBody').style.display = 'none';
+          return; // 游客：不发请求
+        }
+        el('itemsGuest').style.display = 'none';
+        el('itemsBody').style.display = 'block';
+        render();        // 先用空快照画骨架（目录显示"加载中"占位）
+        loadSnapshot();  // 拉取真实数据后重渲染
+      }
+
+    return {
+      initItemsCard,
+    };
+  }
+
+  global.ProfileItems = { init };
+})(window);
+
 /* ==== js/profile.js ==== */
 /**
  * profile.js — 个人页 View：账号注册/登录、改名、评级与战绩统计、ELO 走势、最近对局
@@ -12518,20 +13634,20 @@
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;" class="account-grid">
             <!-- 注册 -->
-            <div>
+            <form id="registerForm">
               <div style="font-size:14px;font-weight:700;margin-bottom:10px;color:var(--gold-light);">注册新账号</div>
-              <input class="input" id="regUsername" placeholder="用户名（2-16 字符）" style="margin-bottom:8px;">
-              <input type="password" class="input" id="regPassword" placeholder="密码（至少 8 位）" style="margin-bottom:8px;">
-              <input type="password" class="input" id="regPassword2" placeholder="确认密码" style="margin-bottom:8px;">
-              <button class="btn btn-primary" id="btnRegister" style="width:100%;">注册并保留游客数据</button>
-            </div>
+              <input class="input" id="regUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="用户名（2-16 字符）" style="margin-bottom:8px;">
+              <input type="password" class="input" id="regPassword" name="new-password" autocomplete="new-password" placeholder="密码（至少 8 位）" style="margin-bottom:8px;">
+              <input type="password" class="input" id="regPassword2" name="confirm-password" autocomplete="new-password" placeholder="确认密码" style="margin-bottom:8px;">
+              <button class="btn btn-primary" id="btnRegister" type="submit" style="width:100%;">注册并保留游客数据</button>
+            </form>
             <!-- 登录 -->
-            <div>
+            <form id="loginForm">
               <div style="font-size:14px;font-weight:700;margin-bottom:10px;color:var(--gold-light);">已有账号登录</div>
-              <input class="input" id="loginUsername" placeholder="用户名" style="margin-bottom:8px;">
-              <input type="password" class="input" id="loginPassword" placeholder="密码" style="margin-bottom:8px;">
-              <button class="btn btn-ghost" id="btnLogin" style="width:100%;">登录</button>
-            </div>
+              <input class="input" id="loginUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="用户名" style="margin-bottom:8px;">
+              <input type="password" class="input" id="loginPassword" name="current-password" autocomplete="current-password" placeholder="密码" style="margin-bottom:8px;">
+              <button class="btn btn-ghost" id="btnLogin" type="submit" style="width:100%;">登录</button>
+            </form>
           </div>
         </div>
 
@@ -12555,13 +13671,13 @@
           </div>
           <div id="accountSecurityRow" style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px;">
             <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px;">修改密码</div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <input class="input" id="pwCurrent" type="password" placeholder="当前密码" style="max-width:160px;">
-              <input class="input" id="pwNew" type="password" placeholder="新密码（至少 8 位）" style="max-width:190px;">
-              <input class="input" id="pwConfirm" type="password" placeholder="确认新密码" style="max-width:160px;">
-              <button class="btn btn-ghost btn-sm" id="btnChangePassword" type="button">更新密码</button>
+            <form id="passwordForm" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <input class="input" id="pwCurrent" type="password" name="current-password" autocomplete="current-password" placeholder="当前密码" style="max-width:160px;">
+              <input class="input" id="pwNew" type="password" name="new-password" autocomplete="new-password" placeholder="新密码（至少 8 位）" style="max-width:190px;">
+              <input class="input" id="pwConfirm" type="password" name="confirm-password" autocomplete="new-password" placeholder="确认新密码" style="max-width:160px;">
+              <button class="btn btn-ghost btn-sm" id="btnChangePassword" type="submit">更新密码</button>
               <button class="btn btn-ghost btn-sm" id="btnLogoutAll" type="button" style="color:var(--red-light);">退出所有设备</button>
-            </div>
+            </form>
           </div>
         </div>
       </div>
@@ -12747,6 +13863,7 @@
             <div class="shop-toolbar">
               <div class="shop-tabs" id="itemsCatTabs">
                 <button class="shop-tab active" data-cat="all" type="button">全部</button>
+                <button class="shop-tab" data-cat="character" type="button">角色</button>
                 <button class="shop-tab" data-cat="avatar" type="button">头像</button>
                 <button class="shop-tab" data-cat="bgm" type="button">BGM</button>
                 <button class="shop-tab" data-cat="sprite" type="button">立绘</button>
@@ -12861,7 +13978,7 @@
       // ---- 我的资料（PLAN §F：手机号私密/棋风/注册日期） ----
       async function loadMyProfile() {
         try {
-          const data = await global.ApiUtils.get(`/api/account/profile?token=${encodeURIComponent(sessionToken())}`);
+          const data = await global.ApiUtils.get('/api/account/profile', { accountToken: sessionToken() });
           const a = data.account;
           if (!a) return;
           if (!$('editPhone')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
@@ -12954,7 +14071,8 @@
 
       // ---- 注册 ----
       // 失败原因用 `UI.alert` 弹窗展示（toast 2.5s 就没，用户读不到「密码至少 8 位」这类文案）
-      on($('btnRegister'), 'click', async () => {
+      on($('registerForm'), 'submit', async (e) => {
+        e.preventDefault();
         const username = $('regUsername').value.trim();
         const password = $('regPassword').value;
         const password2 = $('regPassword2').value;
@@ -12987,7 +14105,8 @@
       });
 
       // ---- 登录 ----
-      on($('btnLogin'), 'click', async () => {
+      on($('loginForm'), 'submit', async (e) => {
+        e.preventDefault();
         const username = $('loginUsername').value.trim();
         const password = $('loginPassword').value;
         if (!username || !password) return UI.alert('登录失败', '请填写用户名和密码');
@@ -13025,7 +14144,8 @@
       });
 
       // ---- 修改密码 / 退出所有设备 ----
-      on($('btnChangePassword'), 'click', async () => {
+      on($('passwordForm'), 'submit', async (e) => {
+        e.preventDefault();
         const currentPassword = $('pwCurrent').value;
         const newPassword = $('pwNew').value;
         if (!currentPassword || !newPassword) return UI.alert('修改密码', '请填写当前密码和新密码');
@@ -13413,396 +14533,20 @@
       }
 
       // ==================================================================
-      // ⚠️ 2026-10-03 新功能：道具系统骨架 —— 个人页「🎒 我的装扮」区块
-      //
-      // 见 design/tdshogi-items/DESIGN.md §9 前端落点；REST 契约见 §6。
-      // - 仅登录账号可用：游客（guest.id 不含 '.'）只显示引导、**不发任何请求**。
-      // - 渲染遵循「服务端下发为准」：目录/拥有/装备/钱包全部来自 `GET /api/items`，
-      //   前端不另抄一份规则（槽位顺序与 src/items/catalog.js 的 SLOTS 对齐）。
-      // - 所有写操作（装备/购买/兑换）成功后用**返回数据局部刷新**并 toast；
-      //   失败（含 401）在卡片内的 `#itemsMsg` 显示可见提示，绝不静默。
-      // 说明：本段自包含，不改动本页既有逻辑；放在 `setupViewMode()` 之前，
-      // 并在只读视图（看别人的个人页）自行隐藏整卡。
-      // SPA：由 mount 调用（不再在模块加载时自启）；元素监听经 on() 记进 teardown，
-      // 试听音频在 unmount 时停掉（td.push(stopPreview)）。
-      // ==================================================================
-      function initItemsCard() {
-        const card = $('itemsCard');
-        if (!card) return;
-        // 只读视图：我的装扮与「被查看者」无关 → 整卡隐藏
-        if (!isSelf) { card.style.display = 'none'; return; }
+      const profileItems = global.ProfileItems.init({
+        $,
+        esc,
+        sessionToken,
+        toast,
+        container,
+        td,
+        on,
+        isLoggedIn,
+        get guest() { return guest; },
+        get isSelf() { return isSelf; },
+      });
 
-        const SLOT_LABELS = {
-          avatar: '头像',
-          'bgm-menu': '菜单BGM',
-          'bgm-game': '开局BGM',
-          'bgm-endgame': '终盘BGM',
-          sprite: '立绘',
-          pieces: '棋子',
-          board: '棋盘',
-          byoyomi: '读秒音',
-        };
-        // 与 src/items/catalog.js 的 SLOTS 顺序一致
-        const SLOTS = ['avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
-        // BGM 可自由装配到任意一栏（菜单/开局/终盘），顺序与 SLOTS 中 BGM 槽一致
-        const BGM_SLOTS = [['bgm-menu', '菜单'], ['bgm-game', '开局'], ['bgm-endgame', '终盘']];
-        const el = (id) => $(id);
-
-        // 本地快照：接口返回值合并后整体重渲染（局部刷新，不再整页拉取）
-        let snap = { wallet: { coin: 0 }, owned: [], equipped: {}, catalog: [] };
-        let catFilter = 'all';
-        let searchQ = '';
-
-        const isOwned = (id) => (snap.owned || []).indexOf(id) >= 0;
-        const catById = (id) => (snap.catalog || []).find((c) => c.id === id) || null;
-
-        function artOf(it, thumb) {
-          if (!it || !it.asset) return '<span class="glyph">❔</span>';
-          const a = it.asset;
-          // ⚠️ 2026-11-18：槽位缩略图必须限尺寸（thumb），否则大头像/立绘按原图尺寸
-          // 渲染会把装备栏撑大；商城卡片不传 thumb，仍由 .shop-card-art CSS 约束。
-          // ⚠️ 2026-10-08：棋子图集商品只显示**一枚**棋子（玉将 cell），不铺整张图集
-          if (it.type === 'pieces' && a.kind === 'image' && a.value) {
-            const size = thumb || 64;
-            return `<div class="piece-img shop-piece-cell" style="width:${size}px;height:${size}px;`
-              + `background-image:url('${esc(a.value)}');background-position:0 0;`
-              + `background-size:${8 * size}px auto;vertical-align:middle;"></div>`;
-          }
-          if (a.kind === 'image' && a.value) {
-            const dim = thumb
-              ? ` style="width:${thumb}px;height:${thumb}px;object-fit:cover;border-radius:6px;vertical-align:middle;"`
-              : '';
-            return `<img src="${esc(a.value)}" alt="" loading="lazy"${dim}>`;
-          }
-          if (a.kind === 'audio') return '<span class="glyph">🎵</span>';
-          if (a.kind === 'audiopack') return '<span class="glyph">🎙</span>';
-          return `<span class="glyph">${esc(a.value)}</span>`;
-        }
-        function unlockHint(it) {
-          const u = it && it.unlock;
-          if (!u) return '';
-          return u.type === 'level' ? `需 Lv.${u.value}` : u.type === 'games' ? `需 ${u.value} 局` : '';
-        }
-        // 卡片内可见提示（成功金色 / 失败红色）；空字符串 → 收起
-        function note(msg, isErr) {
-          const box = el('itemsMsg');
-          if (!box) return;
-          if (!msg) {
-            box.style.display = 'none';
-            box.className = 'shop-msg';
-            box.textContent = '';
-            return;
-          }
-          box.className = 'shop-msg ' + (isErr ? 'err' : 'ok');
-          box.textContent = msg;
-        }
-
-        // ---- 渲染 ----
-        function renderSlots() {
-          el('itemsSlots').innerHTML = SLOTS.map((slot) => {
-            const eqId = snap.equipped ? snap.equipped[slot] : null;
-            const it = eqId ? catById(eqId) : null;
-            const name = it ? esc(it.name) : '未装备';
-            return `<div class="shop-slot${it ? '' : ' empty'}"${it ? ` data-unequip="${slot}"` : ''} title="${it ? '点击卸下' + esc(it.name) : SLOT_LABELS[slot]}">`
-              + `<div class="shop-slot-label">${SLOT_LABELS[slot]}</div>`
-              + `<div class="shop-slot-name">${it ? artOf(it, 22) + ' ' : ''}${name}</div>`
-              + (it ? `<button class="btn btn-ghost btn-sm shop-slot-unequip" data-unequip="${slot}" type="button">卸下</button>` : '')
-              + `</div>`;
-          }).join('');
-        }
-
-        function filteredCatalog() {
-          const q = searchQ.trim().toLowerCase();
-          return (snap.catalog || []).filter((it) => {
-            // ⚠️ 2026-10-11（问题3）：**限定装扮**不进商城陈列（无法购买）。
-            // 例外：已拥有的限定项仍显示，作为装备入口（否则拿到也无处装备）。
-            if (it.limited && !isOwned(it.id)) return false;
-            if (catFilter !== 'all' && it.type !== catFilter) return false;
-            if (q) {
-              const hay = ((it.name || '') + (it.desc || '') + (it.id || '')).toLowerCase();
-              if (hay.indexOf(q) < 0) return false;
-            }
-            return true;
-          });
-        }
-
-        function itemCard(it) {
-          const owned = isOwned(it.id);
-          const free = it.price === null;
-          const isBgm = it.type === 'bgm';
-          const eq = snap.equipped || {};
-          // BGM 可装配到任意 BGM 栏：以 equipped 里实际占用情况判断（同一首可装多栏）
-          const bgmEquippedSlots = isBgm ? BGM_SLOTS.filter(([slot]) => eq[slot] === it.id).map(([slot]) => slot) : [];
-          // ⚠️ 2026-10-12（P1-④）：槽位用服务端下发的 `it.equipSlot`（唯一真相源），不再自算——
-          // 自算遇到"缺 role 的 BGM"会退化成 'bgm'（非法槽 → 装备必报「槽位不合法」）。
-          const equipSlot = it.equipSlot || (isBgm && it.role ? 'bgm-' + it.role : it.type);
-          const equippedSlot = isBgm ? (bgmEquippedSlots[0] || null) : (eq[equipSlot] === it.id ? equipSlot : null);
-          const rarity = it.rarity || 'N';
-          const unlocked = unlockHint(it);
-          const audioSrc = it.asset && it.asset.kind === 'audio' && it.asset.value ? it.asset.value : null;
-          const previewBtn = audioSrc
-            ? `<button class="btn btn-ghost btn-sm shop-preview" data-preview="${esc(audioSrc)}" type="button" title="试听" aria-label="试听">▶</button>`
-            : '';
-          let action = '';
-          if (isBgm) {
-            if (owned || free) {
-              // 装配栏选择放在卡片正文里（每个 BGM 栏一个按钮，点已装配的栏可卸下）
-              action = '';
-            } else {
-              action = `<button class="btn btn-primary btn-sm" data-buy="${esc(it.id)}" type="button">购买</button>`;
-            }
-          } else if (equippedSlot) {
-            action = `<button class="btn btn-ghost btn-sm" disabled type="button">已装备</button>`;
-          } else if (owned || free) {
-            action = `<button class="btn btn-primary btn-sm" data-equip="${esc(it.id)}" data-slot="${esc(equipSlot)}" type="button">装备</button>`;
-          } else {
-            action = `<button class="btn btn-primary btn-sm" data-buy="${esc(it.id)}" type="button">购买</button>`;
-          }
-          const bgmSlotRow = (isBgm && (owned || free))
-            ? `<div class="shop-bgm-slots"><span class="shop-bgm-label">装配到</span>`
-              + BGM_SLOTS.map(([slot, label]) => {
-                const on = eq[slot] === it.id;
-                return on
-                  ? `<button class="btn btn-primary btn-sm shop-bgm-slot active" data-unequip="${slot}" type="button" title="点击从${label}栏卸下">${label}✓</button>`
-                  : `<button class="btn btn-ghost btn-sm shop-bgm-slot" data-equip="${esc(it.id)}" data-slot="${slot}" type="button">${label}</button>`;
-              }).join('')
-              + `</div>`
-            : '';
-          const priceHtml = free
-            ? `<span class="shop-price free">自带</span>`
-            : owned
-              ? `<span class="shop-price owned">已拥有</span>`
-              : `<span class="shop-price">💰 ${esc(String(it.price))}</span>`;
-          const fullDesc = (it.desc || SLOT_LABELS[it.type] || it.type) + (unlocked ? ' · ' + unlocked : '');
-          return `<div class="shop-card rarity-${esc(rarity)}${equippedSlot ? ' equipped' : ''}">`
-            + `<div class="shop-card-badge rarity-${esc(rarity)}">${esc(rarity)}</div>`
-            + (equippedSlot
-              ? `<div class="shop-card-badge equipped-tag">装备中</div>`
-              : owned ? `<div class="shop-card-badge owned">已拥有</div>` : '')
-            + `<div class="shop-card-art">${artOf(it)}</div>`
-            + `<div class="shop-card-body">`
-            + `<div class="shop-card-name" title="${esc(it.name)}">${esc(it.name)}</div>`
-            + `<div class="shop-card-desc" title="${esc(fullDesc)}">${esc(fullDesc)}</div>`
-            + bgmSlotRow
-            + `<div class="shop-card-foot">${priceHtml}<span class="shop-actions">${previewBtn}${action}</span></div>`
-            + `</div></div>`;
-        }
-
-        function renderShop() {
-          const list = filteredCatalog();
-          el('itemsShopGrid').innerHTML = list.map(itemCard).join('')
-            || '<div class="shop-empty">没有符合条件的商品</div>';
-        }
-
-        function render() {
-          el('itemsCoin').textContent = (snap.wallet && snap.wallet.coin) || 0;
-          renderSlots();
-          renderShop();
-        }
-
-        // ---- 接口操作（成功后局部刷新 + toast；失败可见提示） ----
-        const token = () => sessionToken();
-
-        async function loadSnapshot() {
-          try {
-            const data = await global.ApiUtils.get(`/api/items?token=${encodeURIComponent(token())}`);
-            if (!data || !data.ok) { note((data && data.error) || '道具数据加载失败', true); return; }
-            if (!$('itemsCoin')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
-            snap = {
-              wallet: data.wallet || { coin: 0 },
-              owned: data.owned || [],
-              equipped: data.equipped || {},
-              catalog: data.catalog || [],
-            };
-            note(''); // 成功后收起提示
-            applyAppearanceFromEquipped();
-            render();
-          } catch (e) {
-            // ⚠️ `ApiUtils.get` 失败只抛 `HTTP <status>`（不像 post 会带服务端 {error}）→
-            // 401 补一句可读文案；其它失败同样可见，不静默。
-            const msg = (e && e.message) || '';
-            note('道具加载失败：' + (/401/.test(msg) ? '登录状态已失效，请重新登录' : (msg || '请稍后重试')), true);
-          }
-        }
-
-        async function doEquip(slot, itemId) {
-          try {
-            const res = await global.ApiUtils.post('/api/items/equip', { token: token(), slot, itemId });
-            if (res && res.ok) {
-              // ⚠️ 2026-10-08 修复：res.equipped 是原始 store 数据（不含 DEFAULT_EQUIP 回落），
-              // 直接覆盖会丢掉默认装备 → 改用 loadSnapshot 重刷完整快照。
-              await loadSnapshot();
-              if (slot.indexOf('bgm-') === 0 && window.Sound && window.Sound.initFromServer) {
-                window.Sound.initFromServer();
-              }
-              toast(itemId === null ? '已卸下装扮' : '已更新装备');
-            } else {
-              note((res && res.error) || '装备失败', true);
-            }
-          } catch (e) { note('装备失败：' + ((e && e.message) || '请稍后重试'), true); }
-        }
-
-        /**
-         * 按当前 equipped 写入棋子图集 / 读秒音（board.js / Sound 读全局）。
-         * ⚠️ `window.PIECE_ATLAS_DEFAULT` 是**棋盘栈共享的装扮配置**（board.js / pieces.js /
-         * sound.js 都读写它），不是本页句柄——保留跨页生效，**不在 unmount 清理**
-         * （清了会导致离开个人页后棋子皮肤丢失）。
-         */
-        function applyAppearanceFromEquipped() {
-          const eq = snap.equipped || {};
-          const cat = (id) => (id ? catById(id) : null);
-          const pieces = cat(eq.pieces);
-          // 未装备 → 回到游戏基础图集（不是商品默认装扮）
-          window.PIECE_ATLAS_DEFAULT = (pieces && pieces.asset && pieces.asset.value) || 'pieces/kinki.png';
-          // 棋盘纹理：与 Sound 启动时同一入口（CSS 变量），棋盘已渲染也会即时换肤
-          const board = cat(eq.board);
-          if (window.Sound && window.Sound.setBoardSkin) {
-            window.Sound.setBoardSkin((board && board.asset && board.asset.value) || null);
-          }
-          try { document.dispatchEvent(new CustomEvent('tdshogi-appearance')); } catch (_) {}
-          const byo = cat(eq.byoyomi);
-          if (window.Sound && window.Sound.setByoyomiVariant) {
-            // 未装备 / 旧 synth 项 → null（静音），不再默认合成
-            const val = byo && byo.asset && byo.asset.kind !== 'synth' ? byo.asset.value : null;
-            window.Sound.setByoyomiVariant(val);
-          }
-        }
-
-        // ---- 试听（BGM 小按钮） ----
-        // 播放/互斥/恢复主 BGM 统一由 Sound.playBgmPreview 接管（BGM 单通道独占）：
-        // 试听期间主页 BGM 暂时静音，停止/播完后自动恢复；音效不受影响。
-        let previewSrc = null;
-        function resetPreviewButtons() {
-          container.querySelectorAll('.shop-preview.playing').forEach((b) => {
-            b.classList.remove('playing');
-            b.textContent = '▶';
-            b.title = '试听';
-            b.setAttribute('aria-label', '试听');
-          });
-        }
-        function stopPreview() {
-          if (previewSrc === null) return;
-          previewSrc = null;
-          if (window.Sound && window.Sound.stopBgmPreview) window.Sound.stopBgmPreview();
-          resetPreviewButtons();
-        }
-        function togglePreview(btn, src) {
-          if (previewSrc === src) { stopPreview(); return; }
-          previewSrc = src;
-          resetPreviewButtons();
-          const onError = (reason) => {
-            if (previewSrc !== src) return;
-            previewSrc = null;
-            resetPreviewButtons();
-            note(reason === 'blocked' ? '试听被浏览器拦截，请再点一次' : '试听失败：音频不可用', true);
-          };
-          const ok = (window.Sound && window.Sound.playBgmPreview)
-            ? window.Sound.playBgmPreview(src, {
-                onEnded: () => {
-                  if (previewSrc !== src) return;
-                  previewSrc = null;
-                  resetPreviewButtons();
-                },
-                onError,
-              })
-            : false;
-          if (!ok) { previewSrc = null; resetPreviewButtons(); note('试听失败：音频不可用', true); return; }
-          btn.classList.add('playing');
-          btn.textContent = '■';
-          btn.title = '停止试听';
-          btn.setAttribute('aria-label', '停止试听');
-        }
-        // SPA：切页时停掉试听、恢复 BGM（否则音频会跟到别的页面继续响）
-        td.push(stopPreview);
-
-        async function doBuy(itemId) {
-          const it = catById(itemId);
-          try {
-            const res = await global.ApiUtils.post('/api/items/buy', { token: token(), itemId });
-            if (res && res.ok) {
-              if (res.wallet) snap.wallet = res.wallet; // 局部刷新：钱包
-              if (res.owned) snap.owned = res.owned;    // 局部刷新：拥有清单
-              render();
-              toast(`已购买「${it ? it.name : itemId}」`);
-            } else {
-              note((res && res.error) || '购买失败', true);
-            }
-          } catch (e) { note('购买失败：' + ((e && e.message) || '请稍后重试'), true); }
-        }
-
-        async function doRedeem() {
-          const input = el('itemsCode');
-          const code = (input.value || '').trim();
-          if (!code) { note('请输入兑换码', true); return; }
-          try {
-            const res = await global.ApiUtils.post('/api/items/redeem', { token: token(), code });
-            if (res && res.ok) {
-              if (res.wallet) snap.wallet = res.wallet;
-              if (res.owned) snap.owned = res.owned;
-              input.value = '';
-              render();
-              toast('兑换成功');
-              note('兑换成功', false);
-            } else {
-              note((res && res.error) || '兑换失败', true);
-            }
-          } catch (e) { note('兑换失败：' + ((e && e.message) || '请稍后重试'), true); }
-        }
-
-        // ---- 事件委托（列表可整体重渲染也不丢监听） ----
-        function onGridClick(e) {
-          const pv = e.target.closest('[data-preview]');
-          if (pv) return togglePreview(pv, pv.getAttribute('data-preview'));
-          const un = e.target.closest('[data-unequip]');
-          if (un) return doEquip(un.getAttribute('data-unequip'), null);
-          const eq = e.target.closest('[data-equip]');
-          if (eq) return doEquip(eq.getAttribute('data-slot'), eq.getAttribute('data-equip'));
-          const buy = e.target.closest('[data-buy]');
-          if (buy) return doBuy(buy.getAttribute('data-buy'));
-          return undefined;
-        }
-        on(el('itemsSlots'), 'click', (e) => {
-          const b = e.target.closest('[data-unequip]');
-          if (b) doEquip(b.getAttribute('data-unequip'), null);
-        });
-        on(el('itemsShopGrid'), 'click', onGridClick);
-        on(el('btnRedeem'), 'click', doRedeem);
-        on(el('itemsCode'), 'keydown', (e) => { if (e.key === 'Enter') doRedeem(); });
-        // 分类页签
-        const tabsBox = el('itemsCatTabs');
-        if (tabsBox) {
-          on(tabsBox, 'click', (e) => {
-            const b = e.target.closest('[data-cat]');
-            if (!b) return;
-            catFilter = b.getAttribute('data-cat') || 'all';
-            tabsBox.querySelectorAll('.shop-tab').forEach((t) => {
-              t.classList.toggle('active', t.getAttribute('data-cat') === catFilter);
-            });
-            renderShop();
-          });
-        }
-        // 搜索
-        const searchInput = el('itemsSearch');
-        if (searchInput) {
-          on(searchInput, 'input', () => {
-            searchQ = searchInput.value || '';
-            renderShop();
-          });
-        }
-
-        // ---- 初始化：按登录态分流 ----
-        if (!isLoggedIn(guest.id)) {
-          el('itemsGuest').style.display = 'block';
-          el('itemsBody').style.display = 'none';
-          return; // 游客：不发请求
-        }
-        el('itemsGuest').style.display = 'none';
-        el('itemsBody').style.display = 'block';
-        render();        // 先用空快照画骨架（目录显示"加载中"占位）
-        loadSnapshot();  // 拉取真实数据后重渲染
-      }
-
-      initItemsCard();
+      profileItems.initItemsCard();
       setupViewMode();
       loadProfile();
 
@@ -13930,7 +14674,6 @@
       const guest = global.NAV.getGuest();
       const isAccount = typeof guest.id === 'string' && guest.id.includes('.');
       const token = guest.id;
-      const q = `token=${encodeURIComponent(token)}`;
 
       if (!isAccount) {
         $('frGuest').style.display = '';
@@ -13942,7 +14685,7 @@
       $('frBody').style.display = '';
 
       async function apiGet(path) {
-        const r = await fetch(`${path}${path.includes('?') ? '&' : '?'}${q}`);
+        const r = await fetch(path, { headers: token ? { 'x-account-token': token } : {} });
         const d = await r.json().catch(() => ({}));
         if (!r.ok || d.ok === false) throw new Error((d && d.error) || `请求失败（HTTP ${r.status}）`);
         return d;
@@ -14371,14 +15114,14 @@
         <input class="input" id="resetIdentifier" placeholder="用户名或邮箱" style="margin-bottom:10px;">
         <button class="btn btn-primary" id="btnForgot" style="width:100%;">发送重置邮件</button>
       </div>
-      <div id="resetWithToken" style="display:${token ? 'block' : 'none'};">
+      <form id="resetWithToken" style="display:${token ? 'block' : 'none'};">
         <div style="font-size:12px;color:var(--text-dim);line-height:1.8;margin-bottom:12px;">
           设置新密码。提交后该账号所有旧会话会立即失效。
         </div>
-        <input type="password" class="input" id="resetPassword" placeholder="新密码（至少 8 位）" style="margin-bottom:10px;">
-        <input type="password" class="input" id="resetPassword2" placeholder="确认新密码" style="margin-bottom:10px;">
-        <button class="btn btn-primary" id="btnReset" style="width:100%;">设置新密码</button>
-      </div>
+        <input type="password" class="input" id="resetPassword" name="new-password" autocomplete="new-password" placeholder="新密码（至少 8 位）" style="margin-bottom:10px;">
+        <input type="password" class="input" id="resetPassword2" name="confirm-password" autocomplete="new-password" placeholder="确认新密码" style="margin-bottom:10px;">
+        <button class="btn btn-primary" id="btnReset" type="submit" style="width:100%;">设置新密码</button>
+      </form>
       <div id="resetMsg" role="status" aria-live="polite" style="margin-top:12px;font-size:12px;color:var(--gold-light);line-height:1.7;"></div>
       <div style="margin-top:16px;"><a class="btn btn-ghost btn-sm" href="index.html">返回首页</a></div>
     </div>
@@ -14396,11 +15139,11 @@
         el.textContent = text;
         el.style.color = err ? 'var(--red-light)' : 'var(--gold-light)';
       };
-      const on = (id, fn) => {
+      const on = (id, fn, type = 'click') => {
         const el = $(id);
         if (!el) return;
-        el.addEventListener('click', fn);
-        teardown.push(() => el.removeEventListener('click', fn));
+        el.addEventListener(type, fn);
+        teardown.push(() => el.removeEventListener(type, fn));
       };
 
       on('btnForgot', async () => {
@@ -14418,7 +15161,8 @@
         } catch (_) { msg('发送失败，请稍后重试', true); }
       });
 
-      on('btnReset', async () => {
+      on('resetWithToken', async (e) => {
+        e.preventDefault();
         const p1 = (($('resetPassword') && $('resetPassword').value) || '');
         const p2 = (($('resetPassword2') && $('resetPassword2').value) || '');
         if (!p1 || p1 !== p2) return msg('两次密码不一致', true);
@@ -14449,7 +15193,7 @@
           const t = setTimeout(() => global.Router.navigate('profile.html'), 800);
           teardown.push(() => clearTimeout(t));
         } catch (_) { msg('重置失败，请稍后重试', true); }
-      });
+      }, 'submit');
     },
     unmount() {
       (this._teardown || []).forEach((fn) => { try { fn(); } catch (_) {} });
@@ -14539,7 +15283,6 @@
       const guest = global.NAV.getGuest();
       const isAccount = typeof guest.id === 'string' && guest.id.includes('.');
       const token = guest.id;
-      const q = `token=${encodeURIComponent(token)}`;
       const id = (params && params.id) || new URLSearchParams(location.search).get('id') || '';
       let fb = null;
       let board = null;
@@ -14550,7 +15293,7 @@
       $('corrList').style.display = '';
 
       async function apiGet(path) {
-        const r = await fetch(`${path}${path.includes('?') ? '&' : '?'}${q}`);
+        const r = await fetch(path, { headers: token ? { 'x-account-token': token } : {} });
         const d = await r.json().catch(() => ({}));
         if (!r.ok || d.ok === false) throw new Error(d.error || `请求失败（HTTP ${r.status}）`);
         return d;
@@ -14783,11 +15526,10 @@
       const guest = global.NAV.getGuest();
       const isAccount = typeof guest.id === 'string' && guest.id.includes('.');
       const token = isAccount ? guest.id : '';
-      const q = token ? `token=${encodeURIComponent(token)}` : '';
       let openId = null;
 
       async function apiGet(path) {
-        const r = await fetch(`${path}${path.includes('?') ? '&' : '?'}${q}`);
+        const r = await fetch(path, { headers: token ? { 'x-account-token': token } : {} });
         const d = await r.json().catch(() => ({}));
         if (!r.ok || d.ok === false) throw new Error(d.error || `请求失败（HTTP ${r.status}）`);
         return d;
@@ -15020,7 +15762,7 @@
       const $ = (id) => UI.$(id);
       const teardown = this._teardown;
       const guest = global.NAV.getGuest();
-      const baseQ = `guest=${encodeURIComponent(guest.id)}`;
+      const guestHeaders = { headers: { 'x-guest-id': guest.id, 'x-guest-key': guest.key || '' } };
 
       let puzzle = null;
       let state = null;
@@ -15053,7 +15795,7 @@
 
       async function loadStats() {
         try {
-          const r = await fetch(`/api/puzzles/me?${baseQ}`);
+          const r = await fetch('/api/puzzles/me', guestHeaders);
           const d = await r.json().catch(() => ({}));
           if (alive && r.ok) updateStats(d);
         } catch (_) { /* 统计失败不影响做题 */ }
@@ -15116,7 +15858,7 @@
         $('pzEmpty').style.display = 'none';
         $('pzGame').style.display = 'none';
         try {
-          const r = await fetch(`/api/puzzles/daily?${baseQ}`);
+          const r = await fetch('/api/puzzles/daily', guestHeaders);
           const d = await r.json().catch(() => ({}));
           if (!alive) return;
           if (!r.ok) { showEmpty(d.error || '每日题暂不可用'); return; }
@@ -15317,8 +16059,29 @@
 
     render() {
       return `
-  <main class="container practice-page">
-    <section class="card practice-card" aria-labelledby="practiceTitle">
+  <main class="container practice-page" id="practicePage">
+    <section class="card practice-card" id="practiceCard" aria-labelledby="practiceTitle">
+      <aside class="practice-anime-rail" id="practiceAnimeRail" hidden aria-label="对局角色立绘">
+        <div class="practice-rail-card" id="practiceRailTop">
+          <img class="practice-rail-img" id="practiceRailTopImg" src="" alt="">
+          <div class="practice-rail-vignette"></div>
+          <div class="practice-rail-meta">
+            <span class="practice-rail-side" id="practiceRailTopSide">后手</span>
+            <strong class="practice-rail-name" id="practiceRailTopName">雾岛 凛</strong>
+            <span class="practice-rail-turn" id="practiceRailTopTurn" hidden>行棋中</span>
+          </div>
+        </div>
+        <div class="practice-rail-card" id="practiceRailBottom">
+          <img class="practice-rail-img" id="practiceRailBottomImg" src="" alt="">
+          <div class="practice-rail-vignette"></div>
+          <div class="practice-rail-meta">
+            <span class="practice-rail-side" id="practiceRailBottomSide">先手</span>
+            <strong class="practice-rail-name" id="practiceRailBottomName">小春</strong>
+            <span class="practice-rail-turn" id="practiceRailBottomTurn" hidden>行棋中</span>
+          </div>
+        </div>
+      </aside>
+
       <header class="practice-head">
         <div class="practice-head-text">
           <h1 class="practice-title" id="practiceTitle">练习棋盘</h1>
@@ -15329,8 +16092,10 @@
 
       <div class="practice-stage" id="practiceStage" data-viewpoint="b">
         <section class="practice-player practice-player--top" id="practiceTop" data-color="w" aria-label="上方玩家">
+          <div class="practice-anime-avatar" id="practiceTopAvatar" hidden><img src="" alt=""></div>
           <div class="practice-player-meta">
             <span class="practice-player-label" id="practiceTopLabel">后手</span>
+            <span class="practice-anime-name" id="practiceTopChar" hidden></span>
             <span class="practice-player-role" id="practiceTopRole" hidden>行棋中</span>
           </div>
           <div class="practice-hand" id="practiceTopHand" role="group" aria-label="持驹">
@@ -15341,14 +16106,24 @@
         <div class="board-wrap practice-board" id="practiceBoard"></div>
 
         <section class="practice-player practice-player--bottom" id="practiceBottom" data-color="b" aria-label="下方玩家">
+          <div class="practice-anime-avatar" id="practiceBottomAvatar" hidden><img src="" alt=""></div>
           <div class="practice-player-meta">
             <span class="practice-player-label" id="practiceBottomLabel">先手</span>
+            <span class="practice-anime-name" id="practiceBottomChar" hidden></span>
             <span class="practice-player-role" id="practiceBottomRole" hidden>行棋中</span>
           </div>
           <div class="practice-hand" id="practiceBottomHand" role="group" aria-label="持驹">
             <span class="practice-hand-label">持驹</span>
           </div>
         </section>
+      </div>
+
+      <div class="practice-anime-banner" id="practiceAnimeBanner" hidden>
+        <div class="practice-anime-banner-pic"><img id="practiceAnimeBannerImg" src="" alt=""></div>
+        <div class="practice-anime-banner-body">
+          <div class="practice-anime-banner-name" id="practiceAnimeBannerName"></div>
+          <div class="practice-anime-banner-line" id="practiceAnimeBannerLine"></div>
+        </div>
       </div>
 
       <div class="practice-controls" role="group" aria-label="练习操作">
@@ -15447,7 +16222,7 @@
         } finally {
           if (timer) clearTimeout(timer);
         }
-        let data = null;
+        let data;
         try { data = await res.json(); } catch (_) { data = null; }
         if (!res.ok || !data || data.ok === false || !data.state) {
           const err = new Error((data && data.error) || tr('请求失败，请稍后重试。'));
@@ -15533,6 +16308,88 @@
         if (bottomEl) bottomEl.classList.toggle('practice-player--active', activeColor === bottomColor);
         if ($('practiceTopRole')) $('practiceTopRole').hidden = activeColor !== topColor;
         if ($('practiceBottomRole')) $('practiceBottomRole').hidden = activeColor !== bottomColor;
+
+        // 二次元角色立绘与状态台词（受 FEATURE_ANIME 与 Settings.animeMode 控制）
+        const A = global.Anime;
+        const animeOn = !!(A && A.isEnabled());
+        const charForColor = (c) => (c === 'b' ? A.activeChar() : A.opponentChar());
+        const pageEl = $('practicePage');
+        const cardEl = $('practiceCard');
+        const railEl = $('practiceAnimeRail');
+        if (pageEl) pageEl.classList.toggle('has-anime', animeOn);
+        if (cardEl) cardEl.classList.toggle('has-anime', animeOn);
+        if (railEl) railEl.hidden = !animeOn;
+        if (topEl) topEl.classList.toggle('practice-player--has-anime', animeOn);
+        if (bottomEl) bottomEl.classList.toggle('practice-player--has-anime', animeOn);
+        const topAv = $('practiceTopAvatar');
+        const botAv = $('practiceBottomAvatar');
+        const topCh = $('practiceTopChar');
+        const botCh = $('practiceBottomChar');
+        const banner = $('practiceAnimeBanner');
+        if (animeOn) {
+          const tc = charForColor(topColor);
+          const bc = charForColor(bottomColor);
+          // 左侧大立绘卡（桌面端主展示）
+          const syncRail = (prefix, ch, color) => {
+            const card = $(prefix);
+            const img = $(prefix + 'Img');
+            const side = $(prefix + 'Side');
+            const name = $(prefix + 'Name');
+            const turn = $(prefix + 'Turn');
+            const isAct = activeColor === color;
+            const isWin = !!(state && state.result && state.result === color);
+            const isLose = !!(state && state.result && state.result !== '-' && state.result !== color);
+            if (card) {
+              card.classList.toggle('is-active', isAct);
+              card.classList.toggle('is-win', isWin);
+              card.classList.toggle('is-lose', isLose);
+            }
+            if (img && img.getAttribute('src') !== ch.portrait) { img.src = ch.portrait; img.alt = ch.name; }
+            if (side) side.textContent = tr(SIDE_LABEL[color]);
+            if (name) name.textContent = ch.name;
+            if (turn) turn.hidden = !isAct;
+          };
+          syncRail('practiceRailTop', tc, topColor);
+          syncRail('practiceRailBottom', bc, bottomColor);
+
+          if (topAv) {
+            topAv.hidden = false;
+            const img = topAv.querySelector('img');
+            if (img && img.getAttribute('src') !== tc.portrait) { img.src = tc.portrait; img.alt = tc.name; }
+          }
+          if (botAv) {
+            botAv.hidden = false;
+            const img = botAv.querySelector('img');
+            if (img && img.getAttribute('src') !== bc.portrait) { img.src = bc.portrait; img.alt = bc.name; }
+          }
+          if (topCh) { topCh.hidden = false; topCh.textContent = tc.name; }
+          if (botCh) { botCh.hidden = false; botCh.textContent = bc.name; }
+          if (banner) {
+            banner.hidden = false;
+            const focusColor = state && state.result
+              ? (state.result === 'w' ? 'w' : 'b')
+              : (activeColor || 'b');
+            const fc = charForColor(focusColor);
+            const bImg = $('practiceAnimeBannerImg');
+            if (bImg && bImg.getAttribute('src') !== fc.portrait) { bImg.src = fc.portrait; bImg.alt = fc.name; }
+            if ($('practiceAnimeBannerName')) $('practiceAnimeBannerName').textContent = fc.name + ' · ' + fc.title;
+            let line = (fc.greets && fc.greets[0]) || '';
+            if (state && state.result) {
+              line = state.result === '-' ? fc.lines.draw : fc.lines.win;
+            } else if (state && state.check) {
+              line = fc.lines.check;
+            } else if (state && state.moveCount > 0) {
+              line = focusColor === 'b' ? '轮到先手行棋，思考下一步好棋吧。' : '轮到后手行棋，看清局势再落子。';
+            }
+            if ($('practiceAnimeBannerLine')) $('practiceAnimeBannerLine').textContent = line;
+          }
+        } else {
+          if (topAv) topAv.hidden = true;
+          if (botAv) botAv.hidden = true;
+          if (topCh) topCh.hidden = true;
+          if (botCh) botCh.hidden = true;
+          if (banner) banner.hidden = true;
+        }
         const flipBtn = $('practiceFlip');
         if (flipBtn) flipBtn.setAttribute('aria-pressed', viewpoint === 'w' ? 'true' : 'false');
 
@@ -15602,6 +16459,7 @@
       // ---------- 状态应用 ----------
       function applyState(next, opts) {
         if (!next) return;
+        const prevCount = state ? state.moveCount : -1;
         state = next;
         snapshots.set(next.moveCount, next);
         for (const k of Array.from(snapshots.keys())) {
@@ -15611,6 +16469,22 @@
         hidePromotion();
         paintBoard();
         renderChrome(opts);
+
+        // 新落子高光 Cut-in：终局 > 王手 > 升变（悔棋/初始加载不触发）
+        const A = global.Anime;
+        if (A && A.allowCutin() && prevCount >= 0 && next.moveCount === prevCount + 1) {
+          const moverColor = next.moveCount % 2 === 1 ? 'b' : 'w';
+          const moverChar = moverColor === 'b' ? A.activeChar() : A.opponentChar();
+          const lastUsi = next.moves && next.moves[next.moves.length - 1];
+          if (next.result) {
+            const winChar = next.result === 'w' ? A.opponentChar() : A.activeChar();
+            A.showCutin({ type: next.result === '-' ? 'draw' : 'win', charId: winChar.id });
+          } else if (next.check) {
+            A.showCutin({ type: 'check', charId: moverChar.id });
+          } else if (A.isPromoteUsi(lastUsi)) {
+            A.showCutin({ type: 'promote', charId: moverChar.id });
+          }
+        }
       }
 
       /** 首次加载 / 兜底重新拉取：从初始局面取一份服务端快照 */
@@ -15775,7 +16649,21 @@
       renderChrome();
       loadInitial();
 
+      const onAnimeSync = () => renderChrome();
+      global.addEventListener('tdshogi-features', onAnimeSync);
+      global.addEventListener('tdshogi-characters', onAnimeSync);
       teardown.push(() => {
+        global.removeEventListener('tdshogi-features', onAnimeSync);
+        global.removeEventListener('tdshogi-characters', onAnimeSync);
+      });
+      if (global.Settings && typeof global.Settings.subscribe === 'function') {
+        teardown.push(global.Settings.subscribe((_s, key) => {
+          if (key === 'animeMode' || key === 'animeChar') renderChrome();
+        }));
+      }
+
+      teardown.push(() => {
+        if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
         pendingPromotion = null;
         snapshots.clear();
         state = null;
@@ -15807,6 +16695,346 @@
     moveRows,
     movesHtml,
   };
+})(window);
+
+/* ==== js/characters.js ==== */
+/**
+ * characters.js — 角色寮（角色图鉴、出战装备与角色商城，View: `characters`，路由 `/characters`）
+ *
+ * 定位（对标雀魂「寮舍」）：
+ *  - 所有游客与注册用户默认持有初始免费角色（小春、雾岛 凛）；
+ *  - 未来管理员在后台上架的付费新角色（type='character', price>0）会自动出现在本页；
+ *  - 游客可预览全部角色立绘与台词、切换已持有的初始角色，点击购买付费角色时引导登录/注册；
+ *  - 已登录账号可直接用铜币购买解锁，并一键设为大厅看板娘与对局出战角色（同步服务端）。
+ */
+(function (global) {
+  'use strict';
+
+  const UI = global.UI;
+
+  const View = {
+    title: '角色寮 · TDShogi',
+
+    render() {
+      return `
+  <main class="container char-dorm">
+    <header class="char-dorm-head card">
+      <div>
+        <div class="anime-panel-kicker" aria-hidden="true">CHARACTER DORM &nbsp; / &nbsp; 寮舎</div>
+        <h1 class="char-dorm-title">角色寮</h1>
+        <p class="char-dorm-sub">切换大厅看板娘与对局出战角色；新上架角色可在此预览并解锁。</p>
+      </div>
+      <div class="char-dorm-wallet" id="charDormWallet">
+        <span class="char-wallet-pill" id="charWalletPill">加载中…</span>
+        <a class="btn btn-ghost btn-sm" href="profile.html" id="charLoginBtn" hidden>登录 / 注册</a>
+      </div>
+    </header>
+
+    <div class="char-dorm-body">
+      <section class="char-dorm-list card">
+        <div class="char-dorm-toolbar">
+          <div class="char-filter-tabs" id="charFilterTabs" role="tablist">
+            <button type="button" class="char-filter-tab active" data-filter="all" role="tab" aria-selected="true">全部角色</button>
+            <button type="button" class="char-filter-tab" data-filter="owned" role="tab" aria-selected="false">已持有</button>
+            <button type="button" class="char-filter-tab" data-filter="shop" role="tab" aria-selected="false">商城待解锁</button>
+          </div>
+          <span class="char-dorm-count" id="charDormCount">0 位角色</span>
+        </div>
+        <div class="char-grid" id="charGrid"></div>
+      </section>
+
+      <aside class="char-detail card" id="charDetail">
+        <div class="char-detail-art">
+          <img id="charDetailImg" src="/img/anime/koharu.jpg" alt="角色立绘">
+          <div class="char-detail-vignette"></div>
+          <div class="char-detail-badges">
+            <span class="char-rarity-tag" id="charDetailRarity">R</span>
+            <span class="char-badge-tag" id="charDetailBadge">見習</span>
+          </div>
+        </div>
+        <div class="char-detail-info">
+          <div class="char-detail-head">
+            <h2 id="charDetailName">小春</h2>
+            <span class="char-detail-title" id="charDetailTitle">天锻道场见习生</span>
+          </div>
+          <p class="char-detail-desc" id="charDetailDesc"></p>
+
+          <div class="char-detail-quote" id="charDetailQuoteBox" role="button" tabindex="0" title="点击切换台词">
+            <div class="char-detail-quote-head">
+              <span>角色台词</span>
+              <span class="char-detail-quote-hint">点击切换下一句</span>
+            </div>
+            <p id="charDetailQuote"></p>
+          </div>
+
+          <div class="char-detail-actions" id="charDetailActions"></div>
+          <div class="char-detail-msg" id="charDetailMsg" role="status" aria-live="polite" hidden></div>
+        </div>
+
+        <form class="char-redeem" id="charRedeemForm" hidden>
+          <input class="input" id="charRedeemInput" placeholder="输入角色 / 铜币兑换码" maxlength="32" autocomplete="off">
+          <button class="btn btn-ghost btn-sm" type="submit">兑换</button>
+        </form>
+      </aside>
+    </div>
+  </main>`;
+    },
+
+    mount() {
+      this._teardown = [];
+      const td = this._teardown;
+      const $ = (id) => UI.$(id);
+      const esc = (s) => UI.esc(s);
+      const toast = (m) => UI.toast(m);
+      const A = global.Anime;
+
+      let alive = true;
+      td.push(() => { alive = false; });
+
+      let filter = 'all';
+      let selectedId = A ? A.activeChar().id : 'char_koharu';
+      let quoteIdx = 0;
+      let busy = false;
+
+      function setMsg(text, isErr) {
+        const el = $('charDetailMsg');
+        if (!el) return;
+        if (!text) {
+          el.hidden = true;
+          el.textContent = '';
+          el.className = 'char-detail-msg';
+          return;
+        }
+        el.hidden = false;
+        el.textContent = text;
+        el.className = 'char-detail-msg ' + (isErr ? 'is-err' : 'is-ok');
+      }
+
+      function renderAll() {
+        if (!alive || !A) return;
+        const roster = A.getRoster();
+        const all = roster.characters || [];
+        const ownedCount = all.filter((c) => c.owned).length;
+
+        // 顶部钱包 / 游客提示
+        const walletPill = $('charWalletPill');
+        const loginBtn = $('charLoginBtn');
+        const redeemForm = $('charRedeemForm');
+        if (walletPill) {
+          walletPill.textContent = roster.loggedIn
+            ? `💰 ${roster.wallet.coin} 铜币 · 已持有 ${ownedCount}/${all.length}`
+            : `游客默认持有 ${ownedCount} 位角色 · 登录可购买更多`;
+        }
+        if (loginBtn) loginBtn.hidden = roster.loggedIn;
+        if (redeemForm) redeemForm.hidden = !roster.loggedIn;
+
+        // 筛选列表
+        const filtered = all.filter((c) => {
+          if (filter === 'owned') return c.owned;
+          if (filter === 'shop') return !c.owned;
+          return true;
+        });
+        if ($('charDormCount')) $('charDormCount').textContent = `${filtered.length} 位角色`;
+
+        // 保证选中项有效
+        if (!all.some((c) => c.id === selectedId) && all.length) {
+          selectedId = roster.equippedId || all[0].id;
+        }
+
+        const grid = $('charGrid');
+        if (grid) {
+          if (!filtered.length) {
+            grid.innerHTML = `<div class="char-grid-empty">${filter === 'shop' ? '暂无待解锁的新角色，敬请期待后续上新！' : '暂无角色'}</div>`;
+          } else {
+            grid.innerHTML = filtered.map((c) => {
+              const isSel = c.id === selectedId;
+              const isEq = c.id === roster.equippedId;
+              let statusHtml;
+              if (isEq) statusHtml = '<span class="char-card-status is-equipped">出战中</span>';
+              else if (c.owned) statusHtml = '<span class="char-card-status is-owned">已持有</span>';
+              else if (c.limited) statusHtml = '<span class="char-card-status is-locked">限定</span>';
+              else statusHtml = `<span class="char-card-status is-price">💰 ${c.price}</span>`;
+              return `
+                <button type="button" class="char-card${isSel ? ' is-selected' : ''}${c.owned ? '' : ' is-locked'}" data-char-id="${esc(c.id)}">
+                  <img class="char-card-img" src="${esc(c.portrait)}" alt="${esc(c.name)}" loading="lazy">
+                  <div class="char-card-vignette"></div>
+                  <span class="char-card-rarity rarity-${esc(c.rarity)}">${esc(c.rarity)}</span>
+                  ${statusHtml}
+                  <div class="char-card-foot">
+                    <strong>${esc(c.name)}</strong>
+                    <small>${esc(c.title)}</small>
+                  </div>
+                </button>`;
+            }).join('');
+          }
+        }
+
+        // 右侧详情
+        const cur = all.find((c) => c.id === selectedId) || all[0];
+        if (!cur) return;
+        const img = $('charDetailImg');
+        if (img && img.getAttribute('src') !== cur.portrait) {
+          img.src = cur.portrait;
+          img.alt = cur.name;
+        }
+        if ($('charDetailRarity')) {
+          $('charDetailRarity').textContent = cur.rarity;
+          $('charDetailRarity').className = 'char-rarity-tag rarity-' + cur.rarity;
+        }
+        if ($('charDetailBadge')) $('charDetailBadge').textContent = cur.badge;
+        if ($('charDetailName')) $('charDetailName').textContent = cur.name;
+        if ($('charDetailTitle')) $('charDetailTitle').textContent = cur.title;
+        if ($('charDetailDesc')) $('charDetailDesc').textContent = cur.desc || cur.subtitle || '';
+        const greets = cur.greets || [];
+        if ($('charDetailQuote')) {
+          $('charDetailQuote').textContent = greets[quoteIdx % Math.max(1, greets.length)] || '';
+        }
+
+        const actions = $('charDetailActions');
+        if (actions) {
+          const isEq = cur.id === roster.equippedId;
+          if (isEq) {
+            actions.innerHTML = '<button type="button" class="btn btn-ghost btn-lg char-act-btn" disabled>✓ 当前看板娘 / 出战中</button>';
+          } else if (cur.owned) {
+            actions.innerHTML = `<button type="button" class="btn btn-primary btn-lg char-act-btn" data-act="equip" ${busy ? 'disabled' : ''}>设为看板娘并出战</button>`;
+          } else if (cur.limited) {
+            actions.innerHTML = '<button type="button" class="btn btn-ghost btn-lg char-act-btn" disabled>限定角色 · 活动或兑换码获取</button>';
+          } else if (!roster.loggedIn) {
+            actions.innerHTML = `<a class="btn btn-primary btn-lg char-act-btn" href="profile.html">登录账号购买（💰 ${cur.price} 铜币）</a>`;
+          } else {
+            const enough = roster.wallet.coin >= cur.price;
+            actions.innerHTML = `<button type="button" class="btn btn-primary btn-lg char-act-btn" data-act="buy" ${busy || !enough ? 'disabled' : ''}>${enough ? `购买解锁（💰 ${cur.price} 铜币）` : `铜币不足（需 ${cur.price}，当前 ${roster.wallet.coin}）`}</button>`;
+          }
+        }
+      }
+
+      // 事件监听
+      const tabsEl = $('charFilterTabs');
+      const onTabClick = (ev) => {
+        const btn = ev.target && ev.target.closest && ev.target.closest('[data-filter]');
+        if (!btn) return;
+        filter = btn.getAttribute('data-filter') || 'all';
+        tabsEl.querySelectorAll('[data-filter]').forEach((b) => {
+          const act = b === btn;
+          b.classList.toggle('active', act);
+          b.setAttribute('aria-selected', act ? 'true' : 'false');
+        });
+        renderAll();
+      };
+      if (tabsEl) {
+        tabsEl.addEventListener('click', onTabClick);
+        td.push(() => tabsEl.removeEventListener('click', onTabClick));
+      }
+
+      const gridEl = $('charGrid');
+      const onGridClick = (ev) => {
+        const card = ev.target && ev.target.closest && ev.target.closest('[data-char-id]');
+        if (!card) return;
+        selectedId = card.getAttribute('data-char-id');
+        quoteIdx = 0;
+        setMsg('');
+        renderAll();
+      };
+      if (gridEl) {
+        gridEl.addEventListener('click', onGridClick);
+        td.push(() => gridEl.removeEventListener('click', onGridClick));
+      }
+
+      const quoteBox = $('charDetailQuoteBox');
+      const onQuoteClick = () => {
+        quoteIdx += 1;
+        renderAll();
+      };
+      if (quoteBox) {
+        quoteBox.addEventListener('click', onQuoteClick);
+        td.push(() => quoteBox.removeEventListener('click', onQuoteClick));
+      }
+
+      const actionsEl = $('charDetailActions');
+      const onActClick = async (ev) => {
+        const btn = ev.target && ev.target.closest && ev.target.closest('[data-act]');
+        if (!btn || busy || !A) return;
+        const act = btn.getAttribute('data-act');
+        busy = true;
+        setMsg('');
+        renderAll();
+        try {
+          if (act === 'equip') {
+            const r = await A.equipChar(selectedId);
+            if (!alive) return;
+            if (r.ok) {
+              toast(`已切换出战角色：${r.character.name}`);
+              setMsg(`已将「${r.character.name}」设为看板娘与对局出战角色。`, false);
+            } else {
+              setMsg(r.error || '切换失败', true);
+            }
+          } else if (act === 'buy') {
+            const r = await A.buyChar(selectedId);
+            if (!alive) return;
+            if (r.ok) {
+              await A.equipChar(selectedId);
+              toast('购买成功！已自动设为出战角色');
+              setMsg('解锁成功，已为你设为看板娘与出战角色！', false);
+            } else {
+              setMsg(r.error || '购买失败', true);
+            }
+          }
+        } finally {
+          busy = false;
+          if (alive) renderAll();
+        }
+      };
+      if (actionsEl) {
+        actionsEl.addEventListener('click', onActClick);
+        td.push(() => actionsEl.removeEventListener('click', onActClick));
+      }
+
+      const redeemForm = $('charRedeemForm');
+      const onRedeem = async (ev) => {
+        ev.preventDefault();
+        if (busy || !A) return;
+        const input = $('charRedeemInput');
+        const code = input ? input.value.trim() : '';
+        if (!code) return setMsg('请输入兑换码', true);
+        busy = true;
+        setMsg('');
+        renderAll();
+        try {
+          const r = await A.redeemCode(code);
+          if (!alive) return;
+          if (r.ok) {
+            if (input) input.value = '';
+            toast('兑换成功！');
+            setMsg('兑换成功，角色/铜币已到账。', false);
+          } else {
+            setMsg(r.error || '兑换失败', true);
+          }
+        } finally {
+          busy = false;
+          if (alive) renderAll();
+        }
+      };
+      if (redeemForm) {
+        redeemForm.addEventListener('submit', onRedeem);
+        td.push(() => redeemForm.removeEventListener('submit', onRedeem));
+      }
+
+      const onRoster = () => renderAll();
+      global.addEventListener('tdshogi-characters', onRoster);
+      td.push(() => global.removeEventListener('tdshogi-characters', onRoster));
+
+      renderAll();
+      if (A) A.syncRoster();
+    },
+
+    unmount() {
+      (this._teardown || []).forEach((fn) => { try { fn(); } catch (_) {} });
+      this._teardown = [];
+    },
+  };
+
+  global.Views = global.Views || {};
+  global.Views.characters = View;
 })(window);
 
 /* ==== js/records-console.js ==== */
@@ -16212,6 +17440,563 @@
   global.ProfileParts.Tabs = { mount, activate, destroy };
 })(window);
 
+/* ==== js/review-analysis.js ==== */
+/**
+ * review-analysis.js — 复盘页的浏览器本地引擎分析
+ *
+ * 依赖由宿主页面在 init(ctx) 时注入；会变化的值（cursor / review / alive）通过 ctx 的 getter 读取。
+ * ⚠️ 加载顺序：必须在 `review.js` 之前。
+ */
+(function (global) {
+  'use strict';
+
+  function init(ctx) {
+    const { $, tr, renderMoveList, esc, recordId, on } = ctx;
+
+      // ---- 1.6 引擎分析（FEATURE_ANALYSIS + 浏览器本地 WASM）----
+      let analysisData = null;
+      let analysisInit = false;
+
+      function setAnalysisState(text, isErr) {
+        const el = $('rvAnalysisState');
+        if (!el) return;
+        el.textContent = text;
+        el.classList.toggle('err', !!isErr);
+      }
+
+      function evalRate(cp) {
+        if (!Number.isFinite(cp)) return 0.5;
+        return 1 / (1 + Math.pow(10, -cp / 400));
+      }
+
+      function applyAnalysis(data) {
+        analysisData = data;
+        const body = $('rvAnalysisBody');
+        if (body) body.style.display = '';
+        const btn = $('btnAnalyze');
+        if (btn) { btn.disabled = true; btn.textContent = tr('已完成'); }
+        setAnalysisState(tr('已完成'));
+        renderAnalysisSummary();
+        drawAnalysisChart();
+        renderMoveList();
+      }
+
+      function renderAnalysisSummary() {
+        const box = $('rvAnalysisSummary');
+        if (!box) return;
+        if (!analysisData) { box.textContent = ''; return; }
+        const s = analysisData.summary || {};
+        const total = Math.max(0, (analysisData.positions || []).length - 1);
+        box.innerHTML = `<span>${tr('共 {n} 手', { n: total })}</span>`
+          + `<span>${tr('不精确')} <b>${s.inaccuracies || 0}</b></span>`
+          + `<span>${tr('失误')} <b>${s.mistakes || 0}</b></span>`
+          + `<span>${tr('恶手')} <b>${s.blunders || 0}</b></span>`
+          + `<span style="margin-left:auto;">${tr('深度 {n}', { n: esc(String(analysisData.depth || '—')) })}</span>`;
+      }
+
+      function drawAnalysisChart() {
+        const canvas = $('rvEvalChart');
+        const positions = analysisData && analysisData.positions;
+        if (!canvas || !positions || positions.length < 2) return;
+        const cssW = canvas.clientWidth || 640;
+        const cssH = canvas.clientHeight || 120;
+        const dpr = global.devicePixelRatio || 1;
+        canvas.width = Math.max(1, Math.round(cssW * dpr));
+        canvas.height = Math.max(1, Math.round(cssH * dpr));
+        const g = canvas.getContext && canvas.getContext('2d');
+        if (!g) return;
+        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        g.clearRect(0, 0, cssW, cssH);
+        g.fillStyle = 'rgba(128,128,128,0.10)';
+        g.fillRect(0, 0, cssW, cssH);
+        g.strokeStyle = 'rgba(128,128,128,0.35)';
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(0, cssH / 2);
+        g.lineTo(cssW, cssH / 2);
+        g.stroke();
+        const pts = [];
+        positions.forEach((p, i) => {
+          const v = evalRate(p && p.cp);
+          pts.push({ x: (i / (positions.length - 1)) * cssW, y: cssH - v * cssH });
+        });
+        if (!pts.length) return;
+        g.beginPath();
+        g.moveTo(pts[0].x, cssH);
+        pts.forEach((pt) => g.lineTo(pt.x, pt.y));
+        g.lineTo(pts[pts.length - 1].x, cssH);
+        g.closePath();
+        g.fillStyle = 'rgba(201,162,39,0.12)';
+        g.fill();
+        g.beginPath();
+        pts.forEach((pt, i) => { if (i === 0) g.moveTo(pt.x, pt.y); else g.lineTo(pt.x, pt.y); });
+        g.strokeStyle = 'rgba(232,196,106,0.95)';
+        g.lineWidth = 2;
+        g.stroke();
+        if (ctx.cursor >= 0 && ctx.cursor < pts.length) {
+          const pt = pts[ctx.cursor];
+          g.beginPath();
+          g.arc(pt.x, pt.y, 3.5, 0, Math.PI * 2);
+          g.fillStyle = '#e8c46a';
+          g.fill();
+        }
+      }
+
+      function loadCachedAnalysis() {
+        const cached = global.AnalysisEngine && global.AnalysisEngine.loadCached
+          ? global.AnalysisEngine.loadCached(recordId) : null;
+        if (cached) { applyAnalysis(cached); return; }
+        setAnalysisState(tr('尚未分析'));
+        const btn = $('btnAnalyze');
+        if (btn) { btn.disabled = false; btn.textContent = tr('开始分析'); }
+      }
+
+      async function runAnalysis() {
+        const btn = $('btnAnalyze');
+        if (!global.AnalysisEngine || !global.AnalysisEngine.isSupported || !global.AnalysisEngine.isSupported()) {
+          setAnalysisState(tr('当前浏览器不支持本地引擎'), true);
+          if (btn) { btn.disabled = false; btn.textContent = tr('重试'); }
+          return;
+        }
+        if (!ctx.review) return;
+        if (btn) { btn.disabled = true; btn.textContent = tr('分析中…'); }
+        setAnalysisState(tr('分析中…'));
+        try {
+          const data = await global.AnalysisEngine.analyze(ctx.review, {
+            onProgress: (done, total) => { if (ctx.alive) setAnalysisState(tr('分析中…') + ` ${done}/${total}`); },
+          });
+          if (ctx.alive) applyAnalysis(data);
+        } catch (e) {
+          if (!ctx.alive) return;
+          setAnalysisState((e && e.message) || tr('分析请求失败'), true);
+          if (btn) { btn.disabled = false; btn.textContent = tr('重试'); }
+        }
+      }
+
+      function setupAnalysis() {
+        if (!ctx.review || !ctx.alive) return;
+        const card = $('rvAnalysisCard');
+        if (!global.FEATURES || !global.FEATURES.isOn('analysis')) {
+          if (card) card.style.display = 'none';
+          return;
+        }
+        if (card) card.style.display = '';
+        if (analysisInit) return;
+        analysisInit = true;
+        on($('btnAnalyze'), 'click', runAnalysis);
+        loadCachedAnalysis();
+      }
+
+      if (global.FEATURES && global.FEATURES.ready) {
+        global.FEATURES.ready.then(() => setupAnalysis()).catch(() => {});
+      }
+
+    return {
+      setupAnalysis,
+      drawAnalysisChart,
+      get analysisData() { return analysisData; },
+    };
+  }
+
+  global.ReviewAnalysis = { init };
+})(window);
+
+/* ==== js/review-palette.js ==== */
+/**
+ * review-palette.js — 复盘页自由摆放的棋子编辑面板
+ *
+ * 依赖由宿主页面在 init(ctx) 时注入；会变化的值（freeMode / fb / viewpoint）通过 ctx 的 getter 读取。
+ * ⚠️ 加载顺序：必须在 `review.js` 之前。
+ */
+(function (global) {
+  'use strict';
+
+  function init(ctx) {
+    const { $, onDoc, toast } = ctx;
+
+      // ⚠️ 2026-10-04 新功能：自由摆放棋子编辑面板 —— 面板逻辑与插入点
+      // ------------------------------------------------------------------
+      // 规格：自由摆放（freeMode）下单击选中棋盘一格后，在棋盘下方（#boardContainer
+      // 之后，即 review.html 里的 #freePalette 空容器）显示面板，提供
+      //   ① 棋种选择（基本 8 种 / 成駒 6 种）→ 就地替换该格棋种
+      //   ② 成 / 不成 切换（等价于原双击升变，只是多了一个显式按钮）
+      //   ③ 翻转归属（先手 ⇄ 后手）——**真的改数据**：free 模型 cell 本就有 color 字段，
+      //      board.js 渲染时按 piece.color 决定棋子朝向，翻转后视觉朝向随之改变；
+      //      若模型无法表达归属才该禁用此按钮，本仓库并不属于那种情况。
+      //   ④ 清空该格 / 关闭面板（Esc 亦可）
+      // 写入一律经 FreeBoard.getSquare / setSquare（复用 _pushHistory + _afterOp，
+      // 故 Ctrl+Z 同样能回退面板的编辑）；仍遵守自由摆放原语义：不入谱，
+      // 翻页 / 退出自由摆放时由 render() 重装局面丢弃。
+      // 按钮全部是真 <button>（Tab 可达、Enter/空格触发），样式全 inline（禁止改 CSS）。
+      // ==================================================================
+      const PALETTE_BASE = ['歩', '香', '桂', '銀', '金', '角', '飛', '玉'];
+      const PALETTE_PROMO = ['と', '杏', '圭', '全', '馬', '龍'];
+      const PK = window.PieceKinds || {}; // 棋种映射的单一来源（promoteOf / DEMOTE / isPromoted）
+      let paletteSq = null;               // 面板当前作用的格名（跟随 fb.selectedSq）
+
+      /** 面板宿主：优先用 review.html 的 #freePalette，缺失时兜底动态插到 #boardContainer 之后 */
+      function paletteHost() {
+        let host = $('freePalette');
+        if (host) return host;
+        const bc = $('boardContainer');
+        if (!bc || !bc.parentNode) return null;
+        host = document.createElement('div');
+        host.id = 'freePalette';
+        bc.parentNode.insertBefore(host, bc.nextSibling);
+        return host;
+      }
+
+      /** 面板当前是否可见（Esc 用它判断这次按键要不要处理） */
+      function paletteVisible() {
+        const host = $('freePalette');
+        return !!host && host.style.display !== 'none';
+      }
+
+      /** 创建面板骨架：幂等（按钮只建一次，之后靠 refreshPalette 改状态） */
+      function buildPalette() {
+        const host = paletteHost();
+        if (!host || host.dataset.fpBuilt === '1') return host;
+        host.dataset.fpBuilt = '1';
+        host.style.cssText = 'display:none;margin-top:10px;padding:10px 12px;'
+          + 'border:1px solid var(--border, #3a3f47);border-radius:10px;'
+          + 'background:rgba(255,255,255,0.03);font-size:13px;';
+
+        const mkRow = () => {
+          const d = document.createElement('div');
+          d.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
+          return d;
+        };
+        const mkLabel = (text) => {
+          const s = document.createElement('span');
+          s.textContent = text;
+          s.style.cssText = 'font-size:12px;color:var(--text-dim, #999);';
+          return s;
+        };
+        const mkBtn = (label, title) => {
+          const b = document.createElement('button');
+          b.type = 'button'; // 真按钮：可 Tab 聚焦、Enter/空格触发
+          b.className = 'btn btn-ghost btn-sm';
+          b.textContent = label;
+          b.style.minWidth = '38px';
+          if (title) b.title = title;
+          return b;
+        };
+
+        // 标题行：作用格 + 当前棋子状态（翻归属 / 升变后立刻反馈）
+        const head = mkRow();
+        const headTxt = mkLabel('');
+        headTxt.id = 'fpHead';
+        headTxt.style.cssText = 'font-weight:700;font-size:13px;color:var(--gold-light, #e0c46c);';
+        head.appendChild(headTxt);
+        const closeBtn = mkBtn('✕ 关闭', '关闭面板（Esc 亦可）');
+        closeBtn.id = 'fpClose';
+        closeBtn.style.marginLeft = 'auto';
+        closeBtn.addEventListener('click', () => {
+          // 只 hidePalette() 不够：事件冒泡到 document 的 syncPalette 看到 fb.selectedSq
+          // 仍在，会立刻把面板重新显示出来（表现为「关闭按钮没反应」）。同步清掉棋盘选中态。
+          if (ctx.freeMode && ctx.fb && ctx.fb.clearSelection) ctx.fb.clearSelection();
+          hidePalette();
+        });
+        head.appendChild(closeBtn);
+        host.appendChild(head);
+
+        // 棋种行（上）：基本 8 种
+        const rowBase = mkRow();
+        rowBase.style.marginTop = '8px';
+        rowBase.appendChild(mkLabel('基本：'));
+        PALETTE_BASE.forEach((name) => {
+          const b = mkBtn(name, `替换为「${name}」（保留原归属与成 / 不成）`);
+          b.dataset.piece = name;
+          b.addEventListener('click', () => applyPieceSel(name));
+          rowBase.appendChild(b);
+        });
+        host.appendChild(rowBase);
+
+        // 棋种行（下）：成駒 6 种
+        const rowPromo = mkRow();
+        rowPromo.style.marginTop = '6px';
+        rowPromo.appendChild(mkLabel('成駒：'));
+        PALETTE_PROMO.forEach((name) => {
+          const b = mkBtn(name, `替换为「${name}」（保留原归属）`);
+          b.dataset.piece = name;
+          b.addEventListener('click', () => applyPieceSel(name));
+          rowPromo.appendChild(b);
+        });
+        host.appendChild(rowPromo);
+
+        // 操作行：成 / 不成 · 翻转归属 · 清空该格
+        const rowOps = mkRow();
+        rowOps.style.marginTop = '10px';
+        const tgBtn = mkBtn('成 / 不成', '切换该格棋子的升变状态（金、玉不可成）');
+        tgBtn.id = 'fpPromote';
+        tgBtn.addEventListener('click', togglePromoteSel);
+        rowOps.appendChild(tgBtn);
+        const flipBtn = mkBtn('翻转（先手↔后手）', '把该格棋子的所属方取反，棋子朝向随之翻转');
+        flipBtn.id = 'fpFlip';
+        flipBtn.addEventListener('click', flipOwnerSel);
+        rowOps.appendChild(flipBtn);
+        const clrBtn = mkBtn('清空该格', '移除该格棋子（可继续用上方棋种按钮放新子）');
+        clrBtn.id = 'fpClear';
+        clrBtn.addEventListener('click', clearSquareSel);
+        rowOps.appendChild(clrBtn);
+        host.appendChild(rowOps);
+
+        const hint = mkLabel('自由摆放是本地草稿，不入谱；翻页 / 退出自由摆放即丢弃。');
+        hint.style.cssText = 'display:block;margin-top:8px;font-size:11px;color:var(--text-dim, #999);';
+        host.appendChild(hint);
+        return host;
+      }
+
+      /** 刷新面板状态：标题（格 / 归属 / 成不成）+ 成不成按钮可用性 + 棋种按钮高亮 */
+      function refreshPalette() {
+        if (!paletteSq || !ctx.fb) return;
+        const p = ctx.fb.getSquare(paletteSq);
+        const host = $('freePalette');
+        const head = $('fpHead');
+        if (head) {
+          head.textContent = (p && p.piece)
+            ? `${paletteSq} · ${p.color === 'b' ? '先手 ▲' : '后手 △'} ${p.piece}${p.promoted ? '（成）' : '（不成）'}`
+            : `${paletteSq} · 空格（点上方棋种放置；归属默认当前视角方）`;
+        }
+        const tg = $('fpPromote');
+        if (tg) {
+          tg.disabled = !(p && p.piece);
+          tg.style.opacity = tg.disabled ? '0.5' : '';
+        }
+        if (host && host.querySelectorAll) {
+          host.querySelectorAll('button[data-piece]').forEach((b) => {
+            b.style.outline = (p && p.piece && p.piece === b.dataset.piece) ? '2px solid var(--gold, #c9a227)' : '';
+          });
+        }
+      }
+
+      /** 显示面板并绑定作用格 */
+      function showPalette(sq) {
+        const host = buildPalette();
+        if (!host || !sq) return;
+        paletteSq = sq;
+        host.style.display = 'block';
+        refreshPalette();
+      }
+
+      /** 隐藏面板（不动棋盘选中态） */
+      function hidePalette() {
+        const host = $('freePalette');
+        paletteSq = null;
+        if (host) host.style.display = 'none';
+      }
+
+      /**
+       * 显隐同步：只有「自由摆放中 + 棋盘上选中了某格」才显示。两个触发源覆盖全部路径：
+       *   1) 棋盘点击 / 键盘 Enter 选格 → freeboard-dnd 的 _activateSq 回执 fb.onSqSelect；
+       *   2) 页面其它点击（点驹台、点棋盘空白、点工具按钮）→ 本监听（冒泡在 freeboard 的
+       *      处理器之后，读到的 fb.selectedSq 已是最终值）。
+       */
+      function syncPalette() {
+        if (ctx.fb && ctx.fb.onSqSelect !== syncPalette) ctx.fb.onSqSelect = syncPalette; // 幂等接线
+        if (!ctx.freeMode || !ctx.fb || !ctx.fb.selectedSq) { hidePalette(); return; }
+        showPalette(ctx.fb.selectedSq);
+      }
+      onDoc('click', syncPalette);
+
+      /** 棋种按钮：就地替换该格棋种（保留原归属）；空格则以当前视角方归属放一枚 */
+      function applyPieceSel(name) {
+        if (!ctx.freeMode || !ctx.fb || !paletteSq) return;
+        const cur = ctx.fb.getSquare(paletteSq);
+        const promoted = typeof PK.isPromoted === 'function'
+          ? PK.isPromoted(name)
+          : /^(と|成香|杏|成桂|圭|成銀|全|馬|龍)$/.test(name);
+        ctx.fb.setSquare(paletteSq, {
+          piece: name,
+          color: (cur && cur.color) ? cur.color : ctx.viewpoint, // 空格：归属取当前视角方
+          promoted,
+        });
+        refreshPalette();
+      }
+
+      /** 成 / 不成：复用 freeboard.togglePromote（与双击升变同一条路径，归属不变） */
+      function togglePromoteSel() {
+        if (!ctx.freeMode || !ctx.fb || !paletteSq) return;
+        const p = ctx.fb.getSquare(paletteSq);
+        if (!p || !p.piece) return toast('该格没有棋子，无法升变');
+        // 可成判定：未成駒查 PROMOTE，成駒查 DEMOTE；金 / 玉两边都查不到 → 不可成
+        const can = !!((PK.promoteOf && PK.promoteOf(p.piece)) || (PK.DEMOTE && PK.DEMOTE[p.piece]));
+        if (!can) return toast(`「${p.piece}」不能升变 / 降级（金、玉没有成駒形态）`);
+        ctx.fb.togglePromote(paletteSq);
+        refreshPalette();
+      }
+
+      /** 翻转归属：真的把模型里的 color 取反（先手 ⇄ 后手），重绘后朝向随之翻转 */
+      function flipOwnerSel() {
+        if (!ctx.freeMode || !ctx.fb || !paletteSq) return;
+        const p = ctx.fb.getSquare(paletteSq);
+        if (!p || !p.piece) return toast('该格没有棋子，无法翻转归属');
+        const next = p.color === 'b' ? 'w' : 'b';
+        ctx.fb.setSquare(paletteSq, { piece: p.piece, color: next, promoted: p.promoted });
+        refreshPalette();
+        toast(`已翻转归属：${next === 'b' ? '先手 ▲' : '后手 △'}`);
+      }
+
+      /** 清空该格（面板保留，紧接着可用棋种按钮放新子） */
+      function clearSquareSel() {
+        if (!ctx.freeMode || !ctx.fb || !paletteSq) return;
+        if (!ctx.fb.getSquare(paletteSq)) return toast('该格已是空格');
+        ctx.fb.setSquare(paletteSq, null);
+        refreshPalette();
+      }
+
+      // Esc 关闭面板（沿用页面「Esc 取消」的习惯，同时清掉棋盘上的选中态）
+      onDoc('keydown', (e) => {
+        if (e.key !== 'Escape' || !paletteVisible()) return;
+        if (ctx.freeMode && ctx.fb && ctx.fb.clearSelection) ctx.fb.clearSelection();
+        hidePalette();
+      });
+
+    return {
+      hidePalette,
+    };
+  }
+
+  global.ReviewPalette = { init };
+})(window);
+
+/* ==== js/review-share.js ==== */
+/**
+ * review-share.js — 复盘页的收藏到研究与分享局面
+ *
+ * 依赖由宿主页面在 init(ctx) 时注入；会变化的值（cursor / positions / review / freeMode）通过 ctx 的 getter 读取。
+ * ⚠️ 加载顺序：必须在 `review.js` 之前。
+ */
+(function (global) {
+  'use strict';
+
+  const UI = global.UI;
+
+  function init(ctx) {
+    const { guest, $, toast, recordId, on, doExport, tr, buildShareLink, onDoc } = ctx;
+
+      // ---- 收藏到研究（1.9）：复盘页直接选研究，不再要求手输棋谱 ID ----
+      const accountToken = typeof guest.id === 'string' && guest.id.includes('.') ? guest.id : '';
+      const saveStudyBtn = $('btnSaveStudy');
+      if (saveStudyBtn && accountToken) {
+        saveStudyBtn.style.display = '';
+        if (global.FEATURES && global.FEATURES.ready) {
+          global.FEATURES.ready.then(() => {
+            if (saveStudyBtn && !global.FEATURES.isOn('studies')) saveStudyBtn.style.display = 'none';
+          });
+        }
+      }
+      async function openStudySave() {
+        try {
+          const r = await fetch('/api/studies', { headers: { 'X-Account-Token': accountToken } });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || d.ok === false) throw new Error(d.error || '加载研究失败');
+          const mine = (d.studies || []).filter((s) => s.mine);
+          if (!mine.length) return toast('请先在研究页创建研究');
+          $('studySaveSelect').innerHTML = mine
+            .map((s) => `<option value="${UI.esc(s.id)}">${UI.esc(s.title)}（${s.itemCount || 0} 条）</option>`)
+            .join('');
+          $('studySavePly').textContent = String(ctx.cursor);
+          $('studySaveNote').value = '';
+          $('studySaveModal').style.display = 'flex';
+        } catch (e) { toast(e.message); }
+      }
+      async function confirmStudySave() {
+        const studyId = $('studySaveSelect') && $('studySaveSelect').value;
+        if (!studyId) return;
+        try {
+          const r = await fetch(`/api/studies/${encodeURIComponent(studyId)}/items`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Account-Token': accountToken },
+            body: JSON.stringify({ recordId, ply: ctx.cursor, note: $('studySaveNote').value || '' }),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || d.ok === false) throw new Error(d.error || '收藏失败');
+          $('studySaveModal').style.display = 'none';
+          toast('已收藏到研究');
+        } catch (e) { toast(e.message); }
+      }
+      on($('btnSaveStudy'), 'click', openStudySave);
+      on($('studySaveConfirm'), 'click', confirmStudySave);
+      on($('studySaveClose'), 'click', () => { $('studySaveModal').style.display = 'none'; });
+      on($('studySaveModal'), 'click', (e) => {
+        if (e.target === $('studySaveModal')) $('studySaveModal').style.display = 'none';
+      });
+
+      on($('btnExportKif'), 'click', () => doExport('kif'));
+      on($('btnExportCsa'), 'click', () => doExport('csa'));
+
+      // ---- 分享当前局面：复制 SFEN（局面）或带 ?ply=N 的复盘深链 ----
+      const shareModal = $('shareModal');
+
+      /** 当前手 SFEN：优先用回放接口随局面下发的 sfen；仅初始局面可退回 startSfen */
+      function currentSfen() {
+        const pos = ctx.positions[ctx.cursor];
+        if (pos && typeof pos.sfen === 'string' && pos.sfen) return pos.sfen;
+        if (ctx.cursor === 0 && ctx.review && ctx.review.startSfen) return ctx.review.startSfen;
+        return '';
+      }
+
+      function closeShareModal() {
+        if (!shareModal || shareModal.style.display === 'none') return;
+        shareModal.style.display = 'none';
+        const trigger = $('btnSharePosition');
+        if (trigger && trigger.focus) trigger.focus(); // 关闭后焦点回到触发按钮
+      }
+
+      function openShareModal() {
+        if (!ctx.review || !shareModal) return;
+        if (ctx.freeMode) return toast('请先退出自由摆放，再分享棋谱局面');
+        $('sharePly').textContent = tr('第 {n} 手', { n: ctx.cursor });
+        $('shareSfen').value = currentSfen();
+        $('shareLink').value = buildShareLink(global.location.origin, recordId, ctx.cursor);
+        shareModal.style.display = 'flex';
+        const sfenEl = $('shareSfen');
+        if (sfenEl) { sfenEl.focus(); try { sfenEl.select(); } catch (_) {} }
+      }
+
+      /** 复制文本：优先 Clipboard API，失败时回退到选中只读输入框 + execCommand('copy') */
+      async function copyToClipboard(text, inputEl, okMsg) {
+        if (!text) return toast('暂无可复制的局面 SFEN');
+        let ok = false;
+        try {
+          if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
+            await global.navigator.clipboard.writeText(text);
+            ok = true;
+          }
+        } catch (_) { ok = false; }
+        if (!ok && inputEl) {
+          try {
+            inputEl.focus();
+            if (inputEl.select) inputEl.select();
+            if (inputEl.setSelectionRange) inputEl.setSelectionRange(0, text.length);
+            ok = !!(document.execCommand && document.execCommand('copy'));
+          } catch (_) { ok = false; }
+        }
+        if (ok) return toast(okMsg);
+        if (inputEl && inputEl.select) { try { inputEl.select(); } catch (_) {} }
+        toast('复制失败，请手动选择文本复制');
+      }
+
+      on($('btnSharePosition'), 'click', openShareModal);
+      on($('shareClose'), 'click', closeShareModal);
+      on($('shareModal'), 'click', (e) => { if (e.target === shareModal) closeShareModal(); });
+      onDoc('keydown', (e) => {
+        if (e.key === 'Escape' && shareModal && shareModal.style.display !== 'none') closeShareModal();
+      });
+      on($('btnCopySfen'), 'click', () => {
+        const el = $('shareSfen');
+        copyToClipboard((el && el.value) || '', el, '已复制');
+      });
+      on($('btnCopyLink'), 'click', () => {
+        const el = $('shareLink');
+        copyToClipboard((el && el.value) || '', el, '已复制');
+      });
+  }
+
+  global.ReviewShare = { init };
+})(window);
+
 /* ==== js/review.js ==== */
 /**
  * review.js — 复盘器 View：棋谱回放、书签、评论、本地变着、自由摆放、导出 KIF/CSA
@@ -16561,7 +18346,10 @@
       const qs = new URLSearchParams(global.location.search);
       const recordId = (params && params.id) || qs.get('id');
       // 管理员访问他人棋谱：携带 adminToken（服务端校验通过则放行）
-      const adminToken = (params && params.adminToken) || qs.get('adminToken') || '';
+      let adminToken = (params && params.adminToken) || qs.get('adminToken') || '';
+      if (!adminToken && ((params && params.admin) || qs.get('admin'))) {
+        try { adminToken = global.localStorage.getItem(global.NAV.ADMIN_KEY) || ''; } catch (_) { /* 读不到存储 */ }
+      }
       // 管理员可编辑对局信息、公开设置与任意评论（真正的鉴权在服务端 admin.verify）
       const isAdmin = !!adminToken;
       let editingCommentId = null;   // 正在编辑的评论 id（null = 新增）
@@ -16569,6 +18357,14 @@
       /** 统一请求头：管理员带上 x-admin-token */
       function authHeaders() {
         const h = { 'Content-Type': 'application/json' };
+        if (adminToken) h['x-admin-token'] = adminToken;
+        return h;
+      }
+
+      /** 读请求的身份头（不放网址，避免进访问日志） */
+      function readHeaders() {
+        const h = { 'x-guest-id': guest.id };
+        if (guest.key) h['x-guest-key'] = guest.key;
         if (adminToken) h['x-admin-token'] = adminToken;
         return h;
       }
@@ -16633,149 +18429,22 @@
       // 复盘视角（PLAN §S6）：默认先手，可翻转。与对局页观战视角共用 FreeBoard.setViewpoint
       let viewpoint = 'b';
 
-      // ---- 1.6 引擎分析（FEATURE_ANALYSIS + 浏览器本地 WASM）----
-      let analysisData = null;
-      let analysisInit = false;
-
-      function setAnalysisState(text, isErr) {
-        const el = $('rvAnalysisState');
-        if (!el) return;
-        el.textContent = text;
-        el.classList.toggle('err', !!isErr);
-      }
-
-      function evalRate(cp) {
-        if (!Number.isFinite(cp)) return 0.5;
-        return 1 / (1 + Math.pow(10, -cp / 400));
-      }
-
-      function applyAnalysis(data) {
-        analysisData = data;
-        const body = $('rvAnalysisBody');
-        if (body) body.style.display = '';
-        const btn = $('btnAnalyze');
-        if (btn) { btn.disabled = true; btn.textContent = tr('已完成'); }
-        setAnalysisState(tr('已完成'));
-        renderAnalysisSummary();
-        drawAnalysisChart();
-        renderMoveList();
-      }
-
-      function renderAnalysisSummary() {
-        const box = $('rvAnalysisSummary');
-        if (!box) return;
-        if (!analysisData) { box.textContent = ''; return; }
-        const s = analysisData.summary || {};
-        const total = Math.max(0, (analysisData.positions || []).length - 1);
-        box.innerHTML = `<span>${tr('共 {n} 手', { n: total })}</span>`
-          + `<span>${tr('不精确')} <b>${s.inaccuracies || 0}</b></span>`
-          + `<span>${tr('失误')} <b>${s.mistakes || 0}</b></span>`
-          + `<span>${tr('恶手')} <b>${s.blunders || 0}</b></span>`
-          + `<span style="margin-left:auto;">${tr('深度 {n}', { n: esc(String(analysisData.depth || '—')) })}</span>`;
-      }
-
-      function drawAnalysisChart() {
-        const canvas = $('rvEvalChart');
-        const positions = analysisData && analysisData.positions;
-        if (!canvas || !positions || positions.length < 2) return;
-        const cssW = canvas.clientWidth || 640;
-        const cssH = canvas.clientHeight || 120;
-        const dpr = global.devicePixelRatio || 1;
-        canvas.width = Math.max(1, Math.round(cssW * dpr));
-        canvas.height = Math.max(1, Math.round(cssH * dpr));
-        const ctx = canvas.getContext && canvas.getContext('2d');
-        if (!ctx) return;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, cssW, cssH);
-        ctx.fillStyle = 'rgba(128,128,128,0.10)';
-        ctx.fillRect(0, 0, cssW, cssH);
-        ctx.strokeStyle = 'rgba(128,128,128,0.35)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(0, cssH / 2);
-        ctx.lineTo(cssW, cssH / 2);
-        ctx.stroke();
-        const pts = [];
-        positions.forEach((p, i) => {
-          const v = evalRate(p && p.cp);
-          pts.push({ x: (i / (positions.length - 1)) * cssW, y: cssH - v * cssH });
-        });
-        if (!pts.length) return;
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, cssH);
-        pts.forEach((pt) => ctx.lineTo(pt.x, pt.y));
-        ctx.lineTo(pts[pts.length - 1].x, cssH);
-        ctx.closePath();
-        ctx.fillStyle = 'rgba(201,162,39,0.12)';
-        ctx.fill();
-        ctx.beginPath();
-        pts.forEach((pt, i) => { if (i === 0) ctx.moveTo(pt.x, pt.y); else ctx.lineTo(pt.x, pt.y); });
-        ctx.strokeStyle = 'rgba(232,196,106,0.95)';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-        if (cursor >= 0 && cursor < pts.length) {
-          const pt = pts[cursor];
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 3.5, 0, Math.PI * 2);
-          ctx.fillStyle = '#e8c46a';
-          ctx.fill();
-        }
-      }
-
-      function loadCachedAnalysis() {
-        const cached = global.AnalysisEngine && global.AnalysisEngine.loadCached
-          ? global.AnalysisEngine.loadCached(recordId) : null;
-        if (cached) { applyAnalysis(cached); return; }
-        setAnalysisState(tr('尚未分析'));
-        const btn = $('btnAnalyze');
-        if (btn) { btn.disabled = false; btn.textContent = tr('开始分析'); }
-      }
-
-      async function runAnalysis() {
-        const btn = $('btnAnalyze');
-        if (!global.AnalysisEngine || !global.AnalysisEngine.isSupported || !global.AnalysisEngine.isSupported()) {
-          setAnalysisState(tr('当前浏览器不支持本地引擎'), true);
-          if (btn) { btn.disabled = false; btn.textContent = tr('重试'); }
-          return;
-        }
-        if (!review) return;
-        if (btn) { btn.disabled = true; btn.textContent = tr('分析中…'); }
-        setAnalysisState(tr('分析中…'));
-        try {
-          const data = await global.AnalysisEngine.analyze(review, {
-            onProgress: (done, total) => { if (alive) setAnalysisState(tr('分析中…') + ` ${done}/${total}`); },
-          });
-          if (alive) applyAnalysis(data);
-        } catch (e) {
-          if (!alive) return;
-          setAnalysisState((e && e.message) || tr('分析请求失败'), true);
-          if (btn) { btn.disabled = false; btn.textContent = tr('重试'); }
-        }
-      }
-
-      function setupAnalysis() {
-        if (!review || !alive) return;
-        const card = $('rvAnalysisCard');
-        if (!global.FEATURES || !global.FEATURES.isOn('analysis')) {
-          if (card) card.style.display = 'none';
-          return;
-        }
-        if (card) card.style.display = '';
-        if (analysisInit) return;
-        analysisInit = true;
-        on($('btnAnalyze'), 'click', runAnalysis);
-        loadCachedAnalysis();
-      }
-
-      if (global.FEATURES && global.FEATURES.ready) {
-        global.FEATURES.ready.then(() => setupAnalysis()).catch(() => {});
-      }
+      const reviewAnalysis = global.ReviewAnalysis.init({
+        $,
+        tr,
+        renderMoveList,
+        esc,
+        recordId,
+        on,
+        get cursor() { return cursor; },
+        get review() { return review; },
+        get alive() { return alive; },
+      });
 
       async function load() {
-        const authQ = `guest=${encodeURIComponent(guest.id)}${adminToken ? `&token=${encodeURIComponent(adminToken)}` : ''}`;
-        const url = `/api/records/${recordId}/review?${authQ}`;
+        const url = `/api/records/${recordId}/review`;
         try {
-          const r = await fetch(url);
+          const r = await fetch(url, { headers: readHeaders() });
           if (!alive) return;
           if (r.status === 403) throw new Error('只能复盘自己的棋谱');
           if (r.status === 404) throw new Error('棋谱不存在');
@@ -16792,7 +18461,7 @@
         // 加载回放中间局面（失败时同样落到错误态，避免 loading 永远转圈）
         let pb;
         try {
-          const pr = await fetch(`/api/records/${recordId}/playback?${authQ}`);
+          const pr = await fetch(`/api/records/${recordId}/playback`, { headers: readHeaders() });
           if (!alive) return;
           if (!pr.ok) throw new Error(pr.status === 403 ? '只能复盘自己的棋谱' : '局面加载失败');
           pb = await pr.json();
@@ -16810,7 +18479,7 @@
         cursor = clampPly(plyRaw, Math.max(0, positions.length - 1));
         render();
         initPermissionUI();
-        setupAnalysis();
+        reviewAnalysis.setupAnalysis();
         $('loading').style.display = 'none';
         $('review').style.display = 'block';
       }
@@ -17058,7 +18727,7 @@
         renderMoveList();
         renderAnnotations();
         renderVariations();
-        if (analysisData) drawAnalysisChart();
+        if (reviewAnalysis.analysisData) reviewAnalysis.drawAnalysisChart();
       }
 
       function renderMoveList() {
@@ -17076,8 +18745,8 @@
           const spent = Number(times[no - 1]) || 0;
           cum += spent;
           const timeTxt = spent ? ` <span style="color:var(--text-dim);font-size:11px;">(${Math.floor(spent / 60)}:${String(spent % 60).padStart(2, '0')}/${Math.floor(cum / 3600)}:${String(Math.floor((cum % 3600) / 60)).padStart(2, '0')}:${String(cum % 60).padStart(2, '0')})</span>` : '';
-          const ana = analysisData && analysisData.summary && analysisData.summary.moves
-            ? analysisData.summary.moves[no - 1] : null;
+          const ana = reviewAnalysis.analysisData && reviewAnalysis.analysisData.summary && reviewAnalysis.analysisData.summary.moves
+            ? reviewAnalysis.analysisData.summary.moves[no - 1] : null;
           const anaTxt = ana && Number.isFinite(ana.cp)
             ? `<span class="rv-eval-num">${(ana.cp / 100).toFixed(1)}</span>` + (ana.tag
               ? `<span class="rv-eval-tag ${ana.tag}" title="${ana.tag === 'blunder' ? '恶手' : ana.tag === 'mistake' ? '失误' : '不精确'}">${ana.tag === 'blunder' ? '???' : ana.tag === 'mistake' ? '??' : '?'}</span>`
@@ -17085,7 +18754,7 @@
             : '';
           html.push(`<div class="rv-move-row${cursor === no ? ' current' : ''}">
         <span class="rv-no">${no}</span>
-        <span class="rv-mv${cursor === no ? ' cursor' : ''}${isBookmarked(no) ? ' bookmark' : ''}${hasComment(no) ? ' has-comment' : ''}${hasVariation(no) ? ' has-var' : ''}" data-no="${no}">${mark} ${text}${timeTxt}${anaTxt}</span>
+        <span class="rv-mv${cursor === no ? ' cursor' : ''}${isBookmarked(no) ? ' bookmark' : ''}${hasComment(no) ? ' has-comment' : ''}${hasVariation(no) ? ' has-var' : ''}" data-no="${no}">${mark} ${esc(text)}${timeTxt}${anaTxt}</span>
       </div>`);
           // §L：评论直接展示在手数下方（旧格式位置），管理员可就地编辑/删除
           const cs = (review.comments && review.comments[no]) || [];
@@ -17490,7 +19159,7 @@
           fb.setMode('review');
           fb.setInteractive(false);
         }
-        hidePalette(); // 编辑面板随自由摆放一起退出（键盘翻页不产生 document click，必须显式关）
+        reviewPalette.hidePalette(); // 编辑面板随自由摆放一起退出（键盘翻页不产生 document click，必须显式关）
         $('btnFreePlace').classList.remove('active');
         $('btnUndoFree').style.display = 'none';
         render();
@@ -17512,242 +19181,13 @@
       });
 
       // ==================================================================
-      // ⚠️ 2026-10-04 新功能：自由摆放棋子编辑面板 —— 面板逻辑与插入点
-      // ------------------------------------------------------------------
-      // 规格：自由摆放（freeMode）下单击选中棋盘一格后，在棋盘下方（#boardContainer
-      // 之后，即 review.html 里的 #freePalette 空容器）显示面板，提供
-      //   ① 棋种选择（基本 8 种 / 成駒 6 种）→ 就地替换该格棋种
-      //   ② 成 / 不成 切换（等价于原双击升变，只是多了一个显式按钮）
-      //   ③ 翻转归属（先手 ⇄ 后手）——**真的改数据**：free 模型 cell 本就有 color 字段，
-      //      board.js 渲染时按 piece.color 决定棋子朝向，翻转后视觉朝向随之改变；
-      //      若模型无法表达归属才该禁用此按钮，本仓库并不属于那种情况。
-      //   ④ 清空该格 / 关闭面板（Esc 亦可）
-      // 写入一律经 FreeBoard.getSquare / setSquare（复用 _pushHistory + _afterOp，
-      // 故 Ctrl+Z 同样能回退面板的编辑）；仍遵守自由摆放原语义：不入谱，
-      // 翻页 / 退出自由摆放时由 render() 重装局面丢弃。
-      // 按钮全部是真 <button>（Tab 可达、Enter/空格触发），样式全 inline（禁止改 CSS）。
-      // ==================================================================
-      const PALETTE_BASE = ['歩', '香', '桂', '銀', '金', '角', '飛', '玉'];
-      const PALETTE_PROMO = ['と', '杏', '圭', '全', '馬', '龍'];
-      const PK = window.PieceKinds || {}; // 棋种映射的单一来源（promoteOf / DEMOTE / isPromoted）
-      let paletteSq = null;               // 面板当前作用的格名（跟随 fb.selectedSq）
-
-      /** 面板宿主：优先用 review.html 的 #freePalette，缺失时兜底动态插到 #boardContainer 之后 */
-      function paletteHost() {
-        let host = $('freePalette');
-        if (host) return host;
-        const bc = $('boardContainer');
-        if (!bc || !bc.parentNode) return null;
-        host = document.createElement('div');
-        host.id = 'freePalette';
-        bc.parentNode.insertBefore(host, bc.nextSibling);
-        return host;
-      }
-
-      /** 面板当前是否可见（Esc 用它判断这次按键要不要处理） */
-      function paletteVisible() {
-        const host = $('freePalette');
-        return !!host && host.style.display !== 'none';
-      }
-
-      /** 创建面板骨架：幂等（按钮只建一次，之后靠 refreshPalette 改状态） */
-      function buildPalette() {
-        const host = paletteHost();
-        if (!host || host.dataset.fpBuilt === '1') return host;
-        host.dataset.fpBuilt = '1';
-        host.style.cssText = 'display:none;margin-top:10px;padding:10px 12px;'
-          + 'border:1px solid var(--border, #3a3f47);border-radius:10px;'
-          + 'background:rgba(255,255,255,0.03);font-size:13px;';
-
-        const mkRow = () => {
-          const d = document.createElement('div');
-          d.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;';
-          return d;
-        };
-        const mkLabel = (text) => {
-          const s = document.createElement('span');
-          s.textContent = text;
-          s.style.cssText = 'font-size:12px;color:var(--text-dim, #999);';
-          return s;
-        };
-        const mkBtn = (label, title) => {
-          const b = document.createElement('button');
-          b.type = 'button'; // 真按钮：可 Tab 聚焦、Enter/空格触发
-          b.className = 'btn btn-ghost btn-sm';
-          b.textContent = label;
-          b.style.minWidth = '38px';
-          if (title) b.title = title;
-          return b;
-        };
-
-        // 标题行：作用格 + 当前棋子状态（翻归属 / 升变后立刻反馈）
-        const head = mkRow();
-        const headTxt = mkLabel('');
-        headTxt.id = 'fpHead';
-        headTxt.style.cssText = 'font-weight:700;font-size:13px;color:var(--gold-light, #e0c46c);';
-        head.appendChild(headTxt);
-        const closeBtn = mkBtn('✕ 关闭', '关闭面板（Esc 亦可）');
-        closeBtn.id = 'fpClose';
-        closeBtn.style.marginLeft = 'auto';
-        closeBtn.addEventListener('click', () => {
-          // 只 hidePalette() 不够：事件冒泡到 document 的 syncPalette 看到 fb.selectedSq
-          // 仍在，会立刻把面板重新显示出来（表现为「关闭按钮没反应」）。同步清掉棋盘选中态。
-          if (freeMode && fb && fb.clearSelection) fb.clearSelection();
-          hidePalette();
-        });
-        head.appendChild(closeBtn);
-        host.appendChild(head);
-
-        // 棋种行（上）：基本 8 种
-        const rowBase = mkRow();
-        rowBase.style.marginTop = '8px';
-        rowBase.appendChild(mkLabel('基本：'));
-        PALETTE_BASE.forEach((name) => {
-          const b = mkBtn(name, `替换为「${name}」（保留原归属与成 / 不成）`);
-          b.dataset.piece = name;
-          b.addEventListener('click', () => applyPieceSel(name));
-          rowBase.appendChild(b);
-        });
-        host.appendChild(rowBase);
-
-        // 棋种行（下）：成駒 6 种
-        const rowPromo = mkRow();
-        rowPromo.style.marginTop = '6px';
-        rowPromo.appendChild(mkLabel('成駒：'));
-        PALETTE_PROMO.forEach((name) => {
-          const b = mkBtn(name, `替换为「${name}」（保留原归属）`);
-          b.dataset.piece = name;
-          b.addEventListener('click', () => applyPieceSel(name));
-          rowPromo.appendChild(b);
-        });
-        host.appendChild(rowPromo);
-
-        // 操作行：成 / 不成 · 翻转归属 · 清空该格
-        const rowOps = mkRow();
-        rowOps.style.marginTop = '10px';
-        const tgBtn = mkBtn('成 / 不成', '切换该格棋子的升变状态（金、玉不可成）');
-        tgBtn.id = 'fpPromote';
-        tgBtn.addEventListener('click', togglePromoteSel);
-        rowOps.appendChild(tgBtn);
-        const flipBtn = mkBtn('翻转（先手↔后手）', '把该格棋子的所属方取反，棋子朝向随之翻转');
-        flipBtn.id = 'fpFlip';
-        flipBtn.addEventListener('click', flipOwnerSel);
-        rowOps.appendChild(flipBtn);
-        const clrBtn = mkBtn('清空该格', '移除该格棋子（可继续用上方棋种按钮放新子）');
-        clrBtn.id = 'fpClear';
-        clrBtn.addEventListener('click', clearSquareSel);
-        rowOps.appendChild(clrBtn);
-        host.appendChild(rowOps);
-
-        const hint = mkLabel('自由摆放是本地草稿，不入谱；翻页 / 退出自由摆放即丢弃。');
-        hint.style.cssText = 'display:block;margin-top:8px;font-size:11px;color:var(--text-dim, #999);';
-        host.appendChild(hint);
-        return host;
-      }
-
-      /** 刷新面板状态：标题（格 / 归属 / 成不成）+ 成不成按钮可用性 + 棋种按钮高亮 */
-      function refreshPalette() {
-        if (!paletteSq || !fb) return;
-        const p = fb.getSquare(paletteSq);
-        const host = $('freePalette');
-        const head = $('fpHead');
-        if (head) {
-          head.textContent = (p && p.piece)
-            ? `${paletteSq} · ${p.color === 'b' ? '先手 ▲' : '后手 △'} ${p.piece}${p.promoted ? '（成）' : '（不成）'}`
-            : `${paletteSq} · 空格（点上方棋种放置；归属默认当前视角方）`;
-        }
-        const tg = $('fpPromote');
-        if (tg) {
-          tg.disabled = !(p && p.piece);
-          tg.style.opacity = tg.disabled ? '0.5' : '';
-        }
-        if (host && host.querySelectorAll) {
-          host.querySelectorAll('button[data-piece]').forEach((b) => {
-            b.style.outline = (p && p.piece && p.piece === b.dataset.piece) ? '2px solid var(--gold, #c9a227)' : '';
-          });
-        }
-      }
-
-      /** 显示面板并绑定作用格 */
-      function showPalette(sq) {
-        const host = buildPalette();
-        if (!host || !sq) return;
-        paletteSq = sq;
-        host.style.display = 'block';
-        refreshPalette();
-      }
-
-      /** 隐藏面板（不动棋盘选中态） */
-      function hidePalette() {
-        const host = $('freePalette');
-        paletteSq = null;
-        if (host) host.style.display = 'none';
-      }
-
-      /**
-       * 显隐同步：只有「自由摆放中 + 棋盘上选中了某格」才显示。两个触发源覆盖全部路径：
-       *   1) 棋盘点击 / 键盘 Enter 选格 → freeboard-dnd 的 _activateSq 回执 fb.onSqSelect；
-       *   2) 页面其它点击（点驹台、点棋盘空白、点工具按钮）→ 本监听（冒泡在 freeboard 的
-       *      处理器之后，读到的 fb.selectedSq 已是最终值）。
-       */
-      function syncPalette() {
-        if (fb && fb.onSqSelect !== syncPalette) fb.onSqSelect = syncPalette; // 幂等接线
-        if (!freeMode || !fb || !fb.selectedSq) { hidePalette(); return; }
-        showPalette(fb.selectedSq);
-      }
-      onDoc('click', syncPalette);
-
-      /** 棋种按钮：就地替换该格棋种（保留原归属）；空格则以当前视角方归属放一枚 */
-      function applyPieceSel(name) {
-        if (!freeMode || !fb || !paletteSq) return;
-        const cur = fb.getSquare(paletteSq);
-        const promoted = typeof PK.isPromoted === 'function'
-          ? PK.isPromoted(name)
-          : /^(と|成香|杏|成桂|圭|成銀|全|馬|龍)$/.test(name);
-        fb.setSquare(paletteSq, {
-          piece: name,
-          color: (cur && cur.color) ? cur.color : viewpoint, // 空格：归属取当前视角方
-          promoted,
-        });
-        refreshPalette();
-      }
-
-      /** 成 / 不成：复用 freeboard.togglePromote（与双击升变同一条路径，归属不变） */
-      function togglePromoteSel() {
-        if (!freeMode || !fb || !paletteSq) return;
-        const p = fb.getSquare(paletteSq);
-        if (!p || !p.piece) return toast('该格没有棋子，无法升变');
-        // 可成判定：未成駒查 PROMOTE，成駒查 DEMOTE；金 / 玉两边都查不到 → 不可成
-        const can = !!((PK.promoteOf && PK.promoteOf(p.piece)) || (PK.DEMOTE && PK.DEMOTE[p.piece]));
-        if (!can) return toast(`「${p.piece}」不能升变 / 降级（金、玉没有成駒形态）`);
-        fb.togglePromote(paletteSq);
-        refreshPalette();
-      }
-
-      /** 翻转归属：真的把模型里的 color 取反（先手 ⇄ 后手），重绘后朝向随之翻转 */
-      function flipOwnerSel() {
-        if (!freeMode || !fb || !paletteSq) return;
-        const p = fb.getSquare(paletteSq);
-        if (!p || !p.piece) return toast('该格没有棋子，无法翻转归属');
-        const next = p.color === 'b' ? 'w' : 'b';
-        fb.setSquare(paletteSq, { piece: p.piece, color: next, promoted: p.promoted });
-        refreshPalette();
-        toast(`已翻转归属：${next === 'b' ? '先手 ▲' : '后手 △'}`);
-      }
-
-      /** 清空该格（面板保留，紧接着可用棋种按钮放新子） */
-      function clearSquareSel() {
-        if (!freeMode || !fb || !paletteSq) return;
-        if (!fb.getSquare(paletteSq)) return toast('该格已是空格');
-        fb.setSquare(paletteSq, null);
-        refreshPalette();
-      }
-
-      // Esc 关闭面板（沿用页面「Esc 取消」的习惯，同时清掉棋盘上的选中态）
-      onDoc('keydown', (e) => {
-        if (e.key !== 'Escape' || !paletteVisible()) return;
-        if (freeMode && fb && fb.clearSelection) fb.clearSelection();
-        hidePalette();
+      const reviewPalette = global.ReviewPalette.init({
+        $,
+        onDoc,
+        toast,
+        get freeMode() { return freeMode; },
+        get fb() { return fb; },
+        get viewpoint() { return viewpoint; },
       });
 
       // 导出棋谱（KIF / CSA）
@@ -17758,9 +19198,8 @@
       //   2) 文件名优先用服务端 Content-Disposition 的 `filename*`（"先手_后手_日期.kif"，RFC 5987），
       //      拿不到再退回本地拼的默认名，保证「另存为」有可读文件名。
       async function doExport(fmt) {
-        const q = `fmt=${fmt}&guest=${encodeURIComponent(guest.id)}${adminToken ? `&token=${encodeURIComponent(adminToken)}` : ''}`;
         try {
-          const res = await fetch(`/api/records/${recordId}/export?${q}`);
+          const res = await fetch(`/api/records/${recordId}/export?fmt=${fmt}`, { headers: readHeaders() });
           if (!alive) return;
           if (!res.ok) {
             let msg = `导出失败（${res.status}）`;
@@ -17789,122 +19228,20 @@
           if (alive) toast('网络错误，导出失败');
         }
       }
-      // ---- 收藏到研究（1.9）：复盘页直接选研究，不再要求手输棋谱 ID ----
-      const accountToken = typeof guest.id === 'string' && guest.id.includes('.') ? guest.id : '';
-      const saveStudyBtn = $('btnSaveStudy');
-      if (saveStudyBtn && accountToken) {
-        saveStudyBtn.style.display = '';
-        if (global.FEATURES && global.FEATURES.ready) {
-          global.FEATURES.ready.then(() => {
-            if (saveStudyBtn && !global.FEATURES.isOn('studies')) saveStudyBtn.style.display = 'none';
-          });
-        }
-      }
-      async function openStudySave() {
-        try {
-          const r = await fetch('/api/studies', { headers: { 'X-Account-Token': accountToken } });
-          const d = await r.json().catch(() => ({}));
-          if (!r.ok || d.ok === false) throw new Error(d.error || '加载研究失败');
-          const mine = (d.studies || []).filter((s) => s.mine);
-          if (!mine.length) return toast('请先在研究页创建研究');
-          $('studySaveSelect').innerHTML = mine
-            .map((s) => `<option value="${UI.esc(s.id)}">${UI.esc(s.title)}（${s.itemCount || 0} 条）</option>`)
-            .join('');
-          $('studySavePly').textContent = String(cursor);
-          $('studySaveNote').value = '';
-          $('studySaveModal').style.display = 'flex';
-        } catch (e) { toast(e.message); }
-      }
-      async function confirmStudySave() {
-        const studyId = $('studySaveSelect') && $('studySaveSelect').value;
-        if (!studyId) return;
-        try {
-          const r = await fetch(`/api/studies/${encodeURIComponent(studyId)}/items`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Account-Token': accountToken },
-            body: JSON.stringify({ recordId, ply: cursor, note: $('studySaveNote').value || '' }),
-          });
-          const d = await r.json().catch(() => ({}));
-          if (!r.ok || d.ok === false) throw new Error(d.error || '收藏失败');
-          $('studySaveModal').style.display = 'none';
-          toast('已收藏到研究');
-        } catch (e) { toast(e.message); }
-      }
-      on($('btnSaveStudy'), 'click', openStudySave);
-      on($('studySaveConfirm'), 'click', confirmStudySave);
-      on($('studySaveClose'), 'click', () => { $('studySaveModal').style.display = 'none'; });
-      on($('studySaveModal'), 'click', (e) => {
-        if (e.target === $('studySaveModal')) $('studySaveModal').style.display = 'none';
-      });
-
-      on($('btnExportKif'), 'click', () => doExport('kif'));
-      on($('btnExportCsa'), 'click', () => doExport('csa'));
-
-      // ---- 分享当前局面：复制 SFEN（局面）或带 ?ply=N 的复盘深链 ----
-      const shareModal = $('shareModal');
-
-      /** 当前手 SFEN：优先用回放接口随局面下发的 sfen；仅初始局面可退回 startSfen */
-      function currentSfen() {
-        const pos = positions[cursor];
-        if (pos && typeof pos.sfen === 'string' && pos.sfen) return pos.sfen;
-        if (cursor === 0 && review && review.startSfen) return review.startSfen;
-        return '';
-      }
-
-      function closeShareModal() {
-        if (!shareModal || shareModal.style.display === 'none') return;
-        shareModal.style.display = 'none';
-        const trigger = $('btnSharePosition');
-        if (trigger && trigger.focus) trigger.focus(); // 关闭后焦点回到触发按钮
-      }
-
-      function openShareModal() {
-        if (!review || !shareModal) return;
-        if (freeMode) return toast('请先退出自由摆放，再分享棋谱局面');
-        $('sharePly').textContent = tr('第 {n} 手', { n: cursor });
-        $('shareSfen').value = currentSfen();
-        $('shareLink').value = buildShareLink(global.location.origin, recordId, cursor);
-        shareModal.style.display = 'flex';
-        const sfenEl = $('shareSfen');
-        if (sfenEl) { sfenEl.focus(); try { sfenEl.select(); } catch (_) {} }
-      }
-
-      /** 复制文本：优先 Clipboard API，失败时回退到选中只读输入框 + execCommand('copy') */
-      async function copyToClipboard(text, inputEl, okMsg) {
-        if (!text) return toast('暂无可复制的局面 SFEN');
-        let ok = false;
-        try {
-          if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
-            await global.navigator.clipboard.writeText(text);
-            ok = true;
-          }
-        } catch (_) { ok = false; }
-        if (!ok && inputEl) {
-          try {
-            inputEl.focus();
-            if (inputEl.select) inputEl.select();
-            if (inputEl.setSelectionRange) inputEl.setSelectionRange(0, text.length);
-            ok = !!(document.execCommand && document.execCommand('copy'));
-          } catch (_) { ok = false; }
-        }
-        if (ok) return toast(okMsg);
-        if (inputEl && inputEl.select) { try { inputEl.select(); } catch (_) {} }
-        toast('复制失败，请手动选择文本复制');
-      }
-
-      on($('btnSharePosition'), 'click', openShareModal);
-      on($('shareClose'), 'click', closeShareModal);
-      on($('shareModal'), 'click', (e) => { if (e.target === shareModal) closeShareModal(); });
-      onDoc('keydown', (e) => {
-        if (e.key === 'Escape' && shareModal && shareModal.style.display !== 'none') closeShareModal();
-      });
-      on($('btnCopySfen'), 'click', () => {
-        const el = $('shareSfen');
-        copyToClipboard((el && el.value) || '', el, '已复制');
-      });
-      on($('btnCopyLink'), 'click', () => {
-        const el = $('shareLink');
-        copyToClipboard((el && el.value) || '', el, '已复制');
+      global.ReviewShare.init({
+        guest,
+        $,
+        toast,
+        recordId,
+        on,
+        doExport,
+        tr,
+        buildShareLink,
+        onDoc,
+        get cursor() { return cursor; },
+        get positions() { return positions; },
+        get review() { return review; },
+        get freeMode() { return freeMode; },
       });
 
       // §S6：复盘视角翻转（先手 ⇄ 后手）——与对局页观战视角同一套 FreeBoard.setViewpoint
@@ -19020,7 +20357,6 @@
     const api = deps.api;
     const ensureBoard = deps.ensureBoard;
     const guest = deps.guest;
-    const onSelectPiece = deps.onSelectPiece;
     const toast = deps.toast;
     // 「退出对局」按钮的跳转（确认 + 发 leave + 路由）统一由 play.js 注入——
     // 它还要置 confirmLeave 放行标志，避免离开守卫二次弹确认。
@@ -19126,7 +20462,12 @@ function scrollBoardIntoViewOnce() {
   if (boardScrolled) return;
   boardScrolled = true;
   if (window.innerWidth > 900) return;
-  const el = $('roomTop') || $('boardContainer');
+  // 屏幕矮的手机放不下房间信息栏：横屏直接对齐棋盘，竖屏从对手玩家栏开始，双方棋钟都留在屏内
+  const { innerWidth: vw, innerHeight: vh } = window;
+  let id = 'roomTop';
+  if (vh <= 520 && vw > vh) id = 'spriteStage';
+  else if (vh <= 700 && vw <= 640) id = 'topPlayerBar';
+  const el = $(id) || $('boardContainer');
   if (!el) return;
   const t = setTimeout(() => {
     try { el.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_) {}
@@ -19596,7 +20937,7 @@ function showResult(st) {
         <!-- 立绘舞台：立绘与棋盘区同排 flex 实占列（结构上不遮挡驹台/棋盘）；
              宽度不够时由 renderSprites 协商缩格或隐藏立绘（Portrait.fitColumns） -->
         <div id="spriteStage" style="width:100%;display:flex;justify-content:center;align-items:center;gap:12px;">
-        <div id="spriteB" style="flex:0 0 auto;width:110px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
+        <div id="spriteB" class="anime-battle-sprite" style="flex:0 0 auto;width:176px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
         <!-- 棋盘区：左=对手持驹，中=棋盘，右=自己持驹（由 play.js 按视角摆放） -->
         <div class="board-area">
           <div class="hand-row" id="oppHand">
@@ -19609,7 +20950,7 @@ function showResult(st) {
             <div class="hand-pieces" id="myHandPieces"></div>
           </div>
         </div>
-        <div id="spriteW" style="flex:0 0 auto;width:110px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
+        <div id="spriteW" class="anime-battle-sprite" style="flex:0 0 auto;width:176px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
         </div>
 
         <!-- 下方玩家栏（自己） -->
@@ -19723,7 +21064,6 @@ function showResult(st) {
       const guest = global.NAV.getGuest();   // 铁律1：替代原 NAV.renderNav('play')（导航由外壳渲染）
       const api = global.API;                // 铁律2：不再 api.connect（外壳持有唯一 WS）
       const $ = (id) => UI.$(id);
-      const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
       // 动态拼接文案（带数字/变量）无法靠 i18n 的 DOM 整段匹配翻译，必须在调用点走 t()
       const tr = (s, vars) => ((global.I18N && global.I18N.t) ? global.I18N.t(s, vars) : s);
@@ -20234,7 +21574,9 @@ function showResult(st) {
       }
 
       function checkSilentConnection() {
-        if (disposed || replacedByOther || connState !== 'online' || !api.isConnected()) return;
+        if (disposed || replacedByOther || !api.isConnected()) return;
+        // syncing 也要查：走子确认超时会先切到 syncing，若连接其实已假死，在旧连接上重试多少次都没用
+        if (connState !== 'online' && connState !== 'syncing') return;
         if (!state || state.status !== 'PLAYING') return;
         const last = api.lastMessageAt || lastStateAt || 0;
         if (!last) return;
@@ -20833,7 +22175,7 @@ function showResult(st) {
       // （结构上不可能重叠），宽度不够时按 Portrait.fitColumns 协商：棋盘缩格让位，
       // 缩到 40px 格仍放不下则隐藏立绘。棋盘级 --cell-size 覆盖只作用于本局棋盘。
       // ==================================================================
-      const SPRITE_COL_W = 110;  // 与模板内联宽度一致
+      const SPRITE_COL_W = 176;  // 与模板内联宽度一致（加大立绘存在感）
       const SPRITE_GAP = 12;     // 与模板 spriteStage gap 一致
       const MIN_SPRITE_CELL = 40;
       let lastSpriteState = null;
@@ -20852,7 +22194,10 @@ function showResult(st) {
         const specs = {};
         for (const seat of ['b', 'w']) {
           const sp = st && st.players && st.players[seat] ? st.players[seat].sprite : null;
-          specs[seat] = (!narrow && sp && sp.value) ? sp : null;
+          const fallback = (!narrow && !(sp && sp.value) && global.Anime && global.Anime.isEnabled())
+            ? global.Anime.defaultSpriteFor(seat, myColor)
+            : null;
+          specs[seat] = (!narrow && sp && sp.value) ? sp : fallback;
         }
         const boardEl = $('boardContainer') && $('boardContainer').querySelector('.shogi-board');
         let showB = !!specs.b;
@@ -20891,9 +22236,41 @@ function showResult(st) {
           if (!show) { global.Portrait.render(box, null); continue; }
           global.Portrait.render(box, specs[seat]);
           global.Portrait.setState(box, winSeat ? (seat === winSeat ? 'win' : 'lose') : 'idle');
+          box.classList.toggle('is-turn', !ended && st && st.turn === seat);
         }
       }
-      teardown.push(api.on('state', (data) => renderSprites(data)));
+      let prevCutinPly = -1;
+      let prevCutinStatus = null;
+      teardown.push(api.on('state', (data) => {
+        renderSprites(data);
+        const A = global.Anime;
+        const ply = data && Array.isArray(data.moves) ? data.moves.length : 0;
+        if (A && A.allowCutin() && prevCutinPly >= 0) {
+          const moverSeat = ply % 2 === 1 ? 'b' : 'w';
+          const charFor = (seat) => ((myColor === 'w')
+            ? (seat === 'w' ? A.activeChar() : A.opponentChar())
+            : (seat === 'b' ? A.activeChar() : A.opponentChar()));
+          if (data.status === 'FINISHED' && prevCutinStatus && prevCutinStatus !== 'FINISHED' && data.result) {
+            if (data.result === '-') {
+              A.showCutin({ type: 'draw', charId: A.activeChar().id });
+            } else if (myColor === 'b' || myColor === 'w') {
+              const iWon = data.result === myColor;
+              A.showCutin({ type: iWon ? 'win' : 'lose', charId: A.activeChar().id });
+            } else {
+              A.showCutin({ type: 'win', charId: charFor(data.result).id });
+            }
+          } else if (ply === prevCutinPly + 1) {
+            const lastUsi = data.moves[ply - 1];
+            if (data.check) {
+              A.showCutin({ type: 'check', charId: charFor(moverSeat).id });
+            } else if (A.isPromoteUsi(lastUsi)) {
+              A.showCutin({ type: 'promote', charId: charFor(moverSeat).id });
+            }
+          }
+        }
+        prevCutinPly = ply;
+        prevCutinStatus = data ? data.status : null;
+      }));
       // 窗口缩放：立绘显隐与棋盘让位都依赖舞台宽度，resize 后重新协商（节流 150ms）
       const onSpriteResize = () => {
         clearTimeout(spriteResizeTimer);
@@ -20905,6 +22282,7 @@ function showResult(st) {
         clearTimeout(spriteResizeTimer);
         global.Portrait.dispose($('spriteB'));
         global.Portrait.dispose($('spriteW'));
+        if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
       });
 
       // ==================================================================
@@ -21037,7 +22415,8 @@ function showResult(st) {
     }
 
     // ---- 登录 / 登出 ----
-    on($('btnAdminLogin'), 'click', () => {
+    on($('adminLoginCard'), 'submit', (e) => {
+      e.preventDefault();
       const pwEl = $('adminPassword');
       const password = pwEl ? pwEl.value : '';
       if (!password) return toast('请输入管理密码');
@@ -21250,7 +22629,7 @@ function showResult(st) {
       const box = $('adminRecordList');
       if (box) box.innerHTML = ctx.AdminUI ? ctx.AdminUI.loading('正在加载棋谱…') : '';
       try {
-        const data = await global.ApiUtils.get(`/api/history?adminToken=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get('/api/history', { adminToken: getToken() });
         if (!alive()) return;
         allRecords = data.records || [];
         renderPaged('records', allRecords, 'recordPager', renderRecords);
@@ -21431,14 +22810,14 @@ function showResult(st) {
     // 回放/导出必须携带管理员 token（否则 403）
     hub.adminPlayback = (id) => {
       // 站内整页跳转 → SPA 路由（铁律3）
-      global.Router.navigate(`review.html?id=${id}&adminToken=${encodeURIComponent(getToken() || '')}`);
+      global.Router.navigate(`review.html?id=${id}&admin=1`);
     };
     hub.adminExport = async (id, fmt) => {
       // 与 review 页同口径：先 fetch 再触发下载。
       // 此前用 location.href 直接打开接口，401/403/404 时浏览器会离开管理页、只剩一段 JSON。
       try {
-        const res = await fetch(`/api/records/${encodeURIComponent(id)}/export?fmt=${encodeURIComponent(fmt)}`
-          + `&token=${encodeURIComponent(getToken() || '')}`);
+        const res = await fetch(`/api/records/${encodeURIComponent(id)}/export?fmt=${encodeURIComponent(fmt)}`,
+          { headers: { 'x-admin-token': getToken() || '' } });
         if (!alive()) return;
         if (!res.ok) {
           if (res.status === 401 || res.status === 403) {
@@ -21536,7 +22915,7 @@ function showResult(st) {
       const box = $('adminUserList');
       if (box) box.innerHTML = ctx.AdminUI ? ctx.AdminUI.loading('正在加载用户…') : '';
       try {
-        const data = await global.ApiUtils.get(`/api/admin/users?token=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get('/api/admin/users', { adminToken: getToken() });
         if (!alive()) return;
         allUsers = data.users || [];
         renderPaged('users', allUsers, 'userPager', renderUsers);
@@ -21566,7 +22945,7 @@ function showResult(st) {
       el.innerHTML = users.map((u) => `
     <div class="record-item">
       <div style="font-size:13px;display:flex;justify-content:space-between;gap:10px;">
-        <span>${u.isAccount ? '<span title="正式账号">🔐</span>' : '<span title="游客">👤</span>'} ${esc(u.name)}${u.title ? `（${esc(u.title)}）` : ''} <span style="color:var(--text-dim);font-size:11px;">(${u.id})</span><button class=\"btn btn-ghost btn-sm\" style=\"padding:0 5px;font-size:10px;margin-left:3px;line-height:1.4;\" data-act=\"user-copy-id\" data-id=\"${esc(u.id)}\" title=\"复制 id（发放道具时用）\">📋 复制</button></span>
+        <span>${u.isAccount ? '<span title="正式账号">🔐</span>' : '<span title="游客">👤</span>'} ${esc(u.name)}${u.title ? `（${esc(u.title)}）` : ''} <span style="color:var(--text-dim);font-size:11px;">(${u.id})</span><button class="btn btn-ghost btn-sm" style="padding:0 5px;font-size:10px;margin-left:3px;line-height:1.4;" data-act="user-copy-id" data-id="${esc(u.id)}" title="复制 id（发放道具时用）">📋 复制</button></span>
         <span style="font-size:11px;">${u.banned ? '<span style="color:var(--red-light);">⛔ 封禁中</span>' : ''}</span>
       </div>
       <div class="r-result result-win">Lv.${u.level || 0} · ELO ${u.rating}</div>
@@ -21610,7 +22989,7 @@ function showResult(st) {
 
     hub.viewUser = async (id) => {
       try {
-        const data = await global.ApiUtils.get(`/api/admin/users/${id}?token=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get(`/api/admin/users/${id}`, { adminToken: getToken() });
         if (!alive()) return;
         VIEWED_ID.v = id;
         const nameEl = $('detailUserName');
@@ -21808,7 +23187,7 @@ function showResult(st) {
       const sel = $('userGrantItem');
       if (!sel) return;
       try {
-        const d = await global.ApiUtils.get(`/api/admin/items/catalog?token=${encodeURIComponent(getToken())}`);
+        const d = await global.ApiUtils.get('/api/admin/items/catalog', { adminToken: getToken() });
         const cat = (d && d.catalog) || [];
         const keep = sel.value;
         sel.innerHTML = '<option value="">（选择道具）</option>'
@@ -21909,7 +23288,7 @@ function showResult(st) {
       const box = auditListEl();
       if (box) box.innerHTML = ctx.AdminUI ? ctx.AdminUI.loading('正在加载审计记录…') : '';
       try {
-        const data = await global.ApiUtils.get(`/api/admin/audit?token=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get('/api/admin/audit', { adminToken: getToken() });
         if (!alive()) return;
         allAudit = data.events || [];
         initAuditFilters();
@@ -22089,7 +23468,7 @@ function showResult(st) {
 
     async function loadTournaments() {
       try {
-        const data = await global.ApiUtils.get(`/api/admin/tournaments?token=${encodeURIComponent(getToken())}`);
+        const data = await global.ApiUtils.get('/api/admin/tournaments', { adminToken: getToken() });
         if (!alive()) return;
         allTournaments = data.tournaments || [];
         // 赛事 tab **刻意不分页**：它内部已按「待审核 / 进行中 / 历史」分三块渲染，
@@ -23121,7 +24500,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
     let PACKS = [];
     let PACK_TOKEN = null;   // 已校验、待安装的 .tdpack（30 分钟内有效，一次性）
     const BY_ID = new Map();
-    const KIND_LABEL = { avatar: '头像', sprite: '立绘', pieces: '棋子', board: '棋盘', bgm: 'BGM', byoyomi: '读秒音', audiopack: '读秒语音包' };
+    const KIND_LABEL = { character: '角色', avatar: '头像', sprite: '立绘', pieces: '棋子', board: '棋盘', bgm: 'BGM', byoyomi: '读秒音', audiopack: '读秒语音包' };
     const KIND_TO_TYPE = { avatar: 'avatar', sprite: 'sprite', pieces: 'pieces', board: 'board', bgm: 'bgm', byoyomi: 'byoyomi', audiopack: 'byoyomi' };
 
     function authHeaders() {
@@ -23129,7 +24508,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
     }
 
     async function apiGet(path) {
-      const res = await fetch(`${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(getToken() || '')}`);
+      const res = await fetch(path, { headers: { 'x-admin-token': getToken() || '' } });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.ok === false) throw new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
       return data;
@@ -23707,7 +25086,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
       }
     }
 
-    const KIND_ICON = { avatar: '🧑', sprite: '🎭', pieces: '♟', board: '🪵', bgm: '🎵', byoyomi: '⏱', audiopack: '🎙' };
+    const KIND_ICON = { character: '✨', avatar: '🧑', sprite: '🎭', pieces: '♟', board: '🪵', bgm: '🎵', byoyomi: '⏱', audiopack: '🎙' };
 
     function renderAssets() {
       const box = $('shopAssetList');
@@ -24061,7 +25440,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
     const authHeaders = () => ({ 'Content-Type': 'application/json', 'x-admin-token': getToken() || '' });
 
     async function apiGet(path) {
-      const res = await fetch(`${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(getToken() || '')}`);
+      const res = await fetch(path, { headers: { 'x-admin-token': getToken() || '' } });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.ok === false) throw new Error(data.error || `请求失败（HTTP ${res.status}）`);
       return data;
@@ -24252,12 +25631,12 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
     -->
 
     <!-- 管理员未登录时 -->
-    <div class="card" id="adminLoginCard" style="max-width:420px;padding:28px;">
+    <form class="card" id="adminLoginCard" style="max-width:420px;padding:28px;">
       <div class="section-title">管理员登录</div>
       <div style="font-size:13px;color:var(--text-dim);margin:10px 0 16px;">请输入管理密码以访问全部棋谱与用户数据</div>
-      <input type="password" class="input" id="adminPassword" placeholder="管理密码" style="width:100%;">
-      <button class="btn btn-primary" id="btnAdminLogin" style="margin-top:14px;width:100%;">登录</button>
-    </div>
+      <input type="password" class="input" id="adminPassword" name="password" autocomplete="current-password" placeholder="管理密码" style="width:100%;">
+      <button class="btn btn-primary" id="btnAdminLogin" type="submit" style="margin-top:14px;width:100%;">登录</button>
+    </form>
 
     <!-- 管理员已登录 -->
     <div id="adminPanel" style="display:none;">
@@ -24508,6 +25887,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <input class="input" id="itemEditId" placeholder="id（唯一，如 bgm-custom-1）" style="width:180px;">
             <select class="input" id="itemEditType" style="width:110px;">
+              <option value="character">角色</option>
               <option value="avatar">头像</option>
               <option value="bgm">BGM</option>
               <option value="sprite">立绘</option>

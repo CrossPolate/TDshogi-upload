@@ -10,7 +10,7 @@
 const features = require('../../features');
 const puzzles = require('../../puzzles');
 const rateLimit = require('../../ratelimit');
-const { resolveOwner, resolveOwnerWrite } = require('../context');
+const { resolveReader, resolveOwnerWrite } = require('../context');
 
 module.exports = function registerPuzzles(app) {
   function gate(res) {
@@ -24,14 +24,14 @@ module.exports = function registerPuzzles(app) {
   app.get('/api/puzzles/daily', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
-    const playerId = resolveOwner(req.query.guest) || null;
+    const playerId = resolveReader(req);
     res.json(puzzles.dailyFor(playerId));
   });
 
   app.get('/api/puzzles/me', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
-    const playerId = resolveOwner(req.query.guest) || null;
+    const playerId = resolveReader(req);
     res.json({ ok: true, ...puzzles.streak(playerId) });
   });
 

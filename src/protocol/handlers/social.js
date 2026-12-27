@@ -11,12 +11,15 @@
  */
 'use strict';
 
+const accounts = require('../../accounts');
 const auth = require('../../auth');
 const reports = require('../../reports');
 const { searchRecords } = require('../../records');
 
 module.exports = {
   _hRename(clientId, player, data) {
+    // 账号改昵称要扣积分并校验字符，只走 POST /api/account/nickname；这里只给游客用
+    if (accounts.getAccount(player.playerId)) { this._error(clientId, '账号请在个人页改昵称'); return; }
     const res = auth.rename(player.playerId, data && data.name, player.key);
     if (!res.ok) { this._error(clientId, res.error); return; }
     player.name = res.name;

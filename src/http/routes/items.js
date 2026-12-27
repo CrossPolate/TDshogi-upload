@@ -36,6 +36,12 @@ module.exports = function registerItems(app) {
     res.json({ ok: true, catalog: items.publicCatalog() });
   });
 
+  // 角色列表与持有状态（游客/登录用户均可访问：游客默认持有免费角色，登录用户带钱包与已购角色）
+  app.get('/api/characters', (req, res) => {
+    const accountId = resolveAccount(req);
+    res.json({ ok: true, ...items.charactersSnapshot(accountId) });
+  });
+
   // BGM 三轨（公开可读；带上 token 则按「玩家装备」覆盖系统默认）
   // ⚠️ 2026-10-08：三首默认 BGM 人人自带且默认装备 —— 登录后返回装备轨，游客走系统轨。
   // 同时下发 appearance（棋子图集 / 读秒音，装扮槽位），前端启动时一次拉齐。

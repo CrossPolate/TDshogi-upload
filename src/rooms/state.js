@@ -122,7 +122,7 @@ module.exports = function applyState(X) {
       const n = (room.game.moves || []).length;
       const c = room._kifCache;
       if (c && c.sfen === sfen && c.n === n) return c.kif;
-      let kif = [];
+      let kif;
       try {
         const { movesToKif } = require('../records');
         kif = movesToKif(sfen, room.game.moves || []);
@@ -188,6 +188,12 @@ module.exports = function applyState(X) {
           log.error('rooms', 'state 推送失败', { err, roomId: room.id, clientId: cid });
         }
       }
+    },
+
+    /** 向房间全员（双方与观战者）推送最新状态 */
+    pushRoomState(roomId) {
+      const room = this._room(roomId);
+      if (room) this._pushState(room);
     },
 
     /**

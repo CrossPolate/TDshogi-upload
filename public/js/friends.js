@@ -85,7 +85,6 @@
       const guest = global.NAV.getGuest();
       const isAccount = typeof guest.id === 'string' && guest.id.includes('.');
       const token = guest.id;
-      const q = `token=${encodeURIComponent(token)}`;
 
       if (!isAccount) {
         $('frGuest').style.display = '';
@@ -97,7 +96,7 @@
       $('frBody').style.display = '';
 
       async function apiGet(path) {
-        const r = await fetch(`${path}${path.includes('?') ? '&' : '?'}${q}`);
+        const r = await fetch(path, { headers: token ? { 'x-account-token': token } : {} });
         const d = await r.json().catch(() => ({}));
         if (!r.ok || d.ok === false) throw new Error((d && d.error) || `请求失败（HTTP ${r.status}）`);
         return d;

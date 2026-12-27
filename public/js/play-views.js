@@ -26,7 +26,6 @@
     const api = deps.api;
     const ensureBoard = deps.ensureBoard;
     const guest = deps.guest;
-    const onSelectPiece = deps.onSelectPiece;
     const toast = deps.toast;
     // 「退出对局」按钮的跳转（确认 + 发 leave + 路由）统一由 play.js 注入——
     // 它还要置 confirmLeave 放行标志，避免离开守卫二次弹确认。
@@ -132,7 +131,12 @@ function scrollBoardIntoViewOnce() {
   if (boardScrolled) return;
   boardScrolled = true;
   if (window.innerWidth > 900) return;
-  const el = $('roomTop') || $('boardContainer');
+  // 屏幕矮的手机放不下房间信息栏：横屏直接对齐棋盘，竖屏从对手玩家栏开始，双方棋钟都留在屏内
+  const { innerWidth: vw, innerHeight: vh } = window;
+  let id = 'roomTop';
+  if (vh <= 520 && vw > vh) id = 'spriteStage';
+  else if (vh <= 700 && vw <= 640) id = 'topPlayerBar';
+  const el = $(id) || $('boardContainer');
   if (!el) return;
   const t = setTimeout(() => {
     try { el.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_) {}

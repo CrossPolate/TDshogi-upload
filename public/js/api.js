@@ -8,7 +8,7 @@
  *  - 事件订阅（on(type, handler)）
  *  - REST 请求工具（get/post）
  *
- * WS 路径：ws(s)://host/ws?guest=<guestId>
+ * WS 路径：ws(s)://host/ws（身份由连接后的首条 `auth` 消息提供）
  */
 (function (global) {
   // 离线消息队列上限：避免长时间断线时消息无限增长（旧实现无上限）。
@@ -100,6 +100,19 @@
       this.scheduleReconnect(this.guestId);
     }
 
+    /** 身份放在消息里而不是网址或请求头，避免写进代理访问日志 */
+    _sendAuth(ws) {
+      let key = null;
+      // B1：游客持有证明（非口令，仅作会话归属校验）。账号身份时服务端会忽略它。
+      try {
+        const g = global.NAV && global.NAV.getGuest && global.NAV.getGuest();
+        key = (g && g.key) || null;
+      } catch (_) { /* 取不到就不带（老数据首次也会由 getGuest 惰性补发） */ }
+      try {
+        ws.send(JSON.stringify({ type: 'auth', data: { guestId: this.guestId || null, key } }));
+      } catch (_) { /* 发送失败时服务端会因认证超时关闭，走正常重连 */ }
+    }
+
     _flushQueue() {
       if (!this.isConnected() || !this.messageQueue.length) return;
       const q = this.messageQueue;
@@ -127,13 +140,7 @@
       this._manualClose = false;
       this._bindNetwork();
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      let url = `${proto}://${location.host}/ws?guest=${encodeURIComponent(this.guestId)}`;
-      // B1：带上游客持有证明（非口令，仅作会话归属校验）。
-      // 账号身份（token）时服务端会忽略它；游客身份则用于首次绑定 secret / 后续改名换头像校验。
-      try {
-        const g = global.NAV && global.NAV.getGuest && global.NAV.getGuest();
-        if (g && g.key) url += `&key=${encodeURIComponent(g.key)}`;
-      } catch (_) { /* 取不到就不带（老数据首次也会由 getGuest 惰性补发） */ }
+      const url = `${proto}://${location.host}/ws`;
       let ws;
       try {
         ws = new WebSocket(url);
@@ -156,6 +163,8 @@
       ws.onopen = () => {
         if (this.ws !== ws) return;
         this._clearConnectTimer();
+        // 必须是本连接的第一条消息，早于 emit('open') 与离线队列
+        this._sendAuth(ws);
         this.connected = true;
         this.lastMessageAt = Date.now();
         const reconnected = this._everOpened || this.reconnectAttempts > 0;

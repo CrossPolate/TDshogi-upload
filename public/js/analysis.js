@@ -18,7 +18,9 @@
   const DEFAULT_DEPTH = 12;
   const DEFAULT_MOVETIME = 250;
   const MAX_PLIES = 300;
-  const CACHE_PREFIX = 'tdshogi_analysis_v1_';
+  // v1 的缓存是用错协议算出来的（引擎忽略了全部着法），升版本号让它失效
+  const CACHE_PREFIX = 'tdshogi_analysis_v2_';
+  const STALE_CACHE_PREFIX = 'tdshogi_analysis_v1_';
   const DEFAULT_SFEN = 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1';
 
   function parseInfo(line) {
@@ -124,7 +126,10 @@
       const keys = [];
       for (let i = 0; i < localStorage.length; i += 1) {
         const k = localStorage.key(i);
-        if (k && k.startsWith(CACHE_PREFIX)) keys.push(k);
+        if (k && (k.startsWith(CACHE_PREFIX) || k.startsWith(STALE_CACHE_PREFIX))) keys.push(k);
+      }
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        if (keys[i].startsWith(STALE_CACHE_PREFIX)) localStorage.removeItem(keys.splice(i, 1)[0]);
       }
       // 只保留最近 20 局分析，避免 localStorage 被历史分析撑满
       while (keys.length >= 20) localStorage.removeItem(keys.shift());
@@ -279,9 +284,10 @@
     const session = new EngineSession();
     try {
       await session.start();
-      const uciok = session.waitLine((l) => l === 'uciok', 8000);
-      session.send('uci');
-      await uciok;
+      // 必须用 usi：走法和局面都是将棋记法，uci 模式下引擎会**静默忽略**它们，只分析开局
+      const usiok = session.waitLine((l) => l === 'usiok', 8000);
+      session.send('usi');
+      await usiok;
       session.send('setoption name UCI_Variant value shogi');
       const readyok = session.waitLine((l) => l === 'readyok', 8000);
       session.send('isready');

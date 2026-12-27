@@ -52,7 +52,7 @@ function listBackups(dir = BACKUP_DIR) {
     .sort()
     .map((f) => {
       const full = path.join(dir, f);
-      let size = 0;
+      let size;
       try { size = fs.statSync(full).size; } catch (_) { size = 0; }
       return { file: f, path: full, size };
     });
@@ -163,7 +163,7 @@ function runBackup(opts = {}) {
     return { ok: false, reason: `备份校验失败（已删除）：${check.reason}` };
   }
 
-  let size = 0;
+  let size;
   try { size = fs.statSync(finalDest).size; } catch (_) { size = 0; }
   const pruned = prune({ dir, keep, maxBytes });
 

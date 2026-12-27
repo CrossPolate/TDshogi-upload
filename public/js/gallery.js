@@ -51,8 +51,6 @@
     mount(container, params) {
       this._teardown = [];
       let opening = (params && params.opening) || '';
-      const guest = global.NAV.getGuest(); // 替代原 NAV.renderNav('gallery')
-      const api = global.API;
       const $ = (id) => UI.$(id);
       const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
