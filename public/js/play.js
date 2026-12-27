@@ -101,7 +101,7 @@
         <!-- 立绘舞台：立绘与棋盘区同排 flex 实占列（结构上不遮挡驹台/棋盘）；
              宽度不够时由 renderSprites 协商缩格或隐藏立绘（Portrait.fitColumns） -->
         <div id="spriteStage" style="width:100%;display:flex;justify-content:center;align-items:center;gap:12px;">
-        <div id="spriteB" style="flex:0 0 auto;width:110px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
+        <div id="spriteB" class="anime-battle-sprite" style="flex:0 0 auto;width:176px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
         <!-- 棋盘区：左=对手持驹，中=棋盘，右=自己持驹（由 play.js 按视角摆放） -->
         <div class="board-area">
           <div class="hand-row" id="oppHand">
@@ -114,7 +114,7 @@
             <div class="hand-pieces" id="myHandPieces"></div>
           </div>
         </div>
-        <div id="spriteW" style="flex:0 0 auto;width:110px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
+        <div id="spriteW" class="anime-battle-sprite" style="flex:0 0 auto;width:176px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
         </div>
 
         <!-- 下方玩家栏（自己） -->
@@ -1339,7 +1339,7 @@
       // （结构上不可能重叠），宽度不够时按 Portrait.fitColumns 协商：棋盘缩格让位，
       // 缩到 40px 格仍放不下则隐藏立绘。棋盘级 --cell-size 覆盖只作用于本局棋盘。
       // ==================================================================
-      const SPRITE_COL_W = 110;  // 与模板内联宽度一致
+      const SPRITE_COL_W = 176;  // 与模板内联宽度一致（加大立绘存在感）
       const SPRITE_GAP = 12;     // 与模板 spriteStage gap 一致
       const MIN_SPRITE_CELL = 40;
       let lastSpriteState = null;
@@ -1358,7 +1358,10 @@
         const specs = {};
         for (const seat of ['b', 'w']) {
           const sp = st && st.players && st.players[seat] ? st.players[seat].sprite : null;
-          specs[seat] = (!narrow && sp && sp.value) ? sp : null;
+          const fallback = (!narrow && !(sp && sp.value) && global.Anime && global.Anime.isEnabled())
+            ? global.Anime.defaultSpriteFor(seat, myColor)
+            : null;
+          specs[seat] = (!narrow && sp && sp.value) ? sp : fallback;
         }
         const boardEl = $('boardContainer') && $('boardContainer').querySelector('.shogi-board');
         let showB = !!specs.b;
@@ -1397,9 +1400,41 @@
           if (!show) { global.Portrait.render(box, null); continue; }
           global.Portrait.render(box, specs[seat]);
           global.Portrait.setState(box, winSeat ? (seat === winSeat ? 'win' : 'lose') : 'idle');
+          box.classList.toggle('is-turn', !ended && st && st.turn === seat);
         }
       }
-      teardown.push(api.on('state', (data) => renderSprites(data)));
+      let prevCutinPly = -1;
+      let prevCutinStatus = null;
+      teardown.push(api.on('state', (data) => {
+        renderSprites(data);
+        const A = global.Anime;
+        const ply = data && Array.isArray(data.moves) ? data.moves.length : 0;
+        if (A && A.allowCutin() && prevCutinPly >= 0) {
+          const moverSeat = ply % 2 === 1 ? 'b' : 'w';
+          const charFor = (seat) => ((myColor === 'w')
+            ? (seat === 'w' ? A.activeChar() : A.opponentChar())
+            : (seat === 'b' ? A.activeChar() : A.opponentChar()));
+          if (data.status === 'FINISHED' && prevCutinStatus && prevCutinStatus !== 'FINISHED' && data.result) {
+            if (data.result === '-') {
+              A.showCutin({ type: 'draw', charId: A.activeChar().id });
+            } else if (myColor === 'b' || myColor === 'w') {
+              const iWon = data.result === myColor;
+              A.showCutin({ type: iWon ? 'win' : 'lose', charId: A.activeChar().id });
+            } else {
+              A.showCutin({ type: 'win', charId: charFor(data.result).id });
+            }
+          } else if (ply === prevCutinPly + 1) {
+            const lastUsi = data.moves[ply - 1];
+            if (data.check) {
+              A.showCutin({ type: 'check', charId: charFor(moverSeat).id });
+            } else if (A.isPromoteUsi(lastUsi)) {
+              A.showCutin({ type: 'promote', charId: charFor(moverSeat).id });
+            }
+          }
+        }
+        prevCutinPly = ply;
+        prevCutinStatus = data ? data.status : null;
+      }));
       // 窗口缩放：立绘显隐与棋盘让位都依赖舞台宽度，resize 后重新协商（节流 150ms）
       const onSpriteResize = () => {
         clearTimeout(spriteResizeTimer);
@@ -1411,6 +1446,7 @@
         clearTimeout(spriteResizeTimer);
         global.Portrait.dispose($('spriteB'));
         global.Portrait.dispose($('spriteW'));
+        if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
       });
 
       // ==================================================================

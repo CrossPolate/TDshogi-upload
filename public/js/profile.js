@@ -283,6 +283,7 @@
             <div class="shop-toolbar">
               <div class="shop-tabs" id="itemsCatTabs">
                 <button class="shop-tab active" data-cat="all" type="button">全部</button>
+                <button class="shop-tab" data-cat="character" type="button">角色</button>
                 <button class="shop-tab" data-cat="avatar" type="button">头像</button>
                 <button class="shop-tab" data-cat="bgm" type="button">BGM</button>
                 <button class="shop-tab" data-cat="sprite" type="button">立绘</button>

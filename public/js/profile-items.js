@@ -30,6 +30,7 @@
         if (!ctx.isSelf) { card.style.display = 'none'; return; }
 
         const SLOT_LABELS = {
+          character: '角色',
           avatar: '头像',
           'bgm-menu': '菜单BGM',
           'bgm-game': '开局BGM',
@@ -40,7 +41,7 @@
           byoyomi: '读秒音',
         };
         // 与 src/items/catalog.js 的 SLOTS 顺序一致
-        const SLOTS = ['avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
+        const SLOTS = ['character', 'avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
         // BGM 可自由装配到任意一栏（菜单/开局/终盘），顺序与 SLOTS 中 BGM 槽一致
         const BGM_SLOTS = [['bgm-menu', '菜单'], ['bgm-game', '开局'], ['bgm-endgame', '终盘']];
         const el = (id) => $(id);

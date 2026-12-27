@@ -335,6 +335,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <input class="input" id="itemEditId" placeholder="id（唯一，如 bgm-custom-1）" style="width:180px;">
             <select class="input" id="itemEditType" style="width:110px;">
+              <option value="character">角色</option>
               <option value="avatar">头像</option>
               <option value="bgm">BGM</option>
               <option value="sprite">立绘</option>

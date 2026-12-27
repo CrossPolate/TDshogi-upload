@@ -434,15 +434,69 @@ function avatarOptionsFor(accountId) {
 function skinFor(accountId) {
   const id = accountId ? String(accountId) : '';
   const eq = effectiveEquipped(id);
-  const out = { sprite: null, pieces: null, board: null, bgm: null };
+  const out = { sprite: null, pieces: null, board: null, bgm: null, character: null };
   for (const slot of ['sprite', 'pieces', 'board']) {
     const it = eq[slot] ? getItem(eq[slot]) : null;
     // sprite 附带 art（帧条/表情差分规格，2026-11-17 美术框架），前端 Portrait 消费
     out[slot] = it ? { ...it.asset, ...(it.art ? { art: it.art } : {}) } : null;
   }
+  // 装备了角色（character）时，下发角色信息；未单独装备 sprite 时以角色立绘作为对局立绘
+  const charIt = eq.character ? getItem(eq.character) : null;
+  if (charIt && charIt.type === 'character') {
+    out.character = {
+      id: charIt.id,
+      name: charIt.name,
+      ...(charIt.character || {}),
+      portrait: charIt.asset && charIt.asset.value ? charIt.asset.value : null,
+    };
+    if (!out.sprite && charIt.asset && charIt.asset.value) {
+      out.sprite = { ...charIt.asset };
+    }
+  }
   const tracks = bgmTracksFor(id);
   out.bgm = tracks.game || null;
   return out;
+}
+
+/**
+ * 角色图鉴与持有快照（面向游客与正式用户统一口径）：
+ *  - 游客（accountId 为空）：免费角色（小春 / 凛）默认 owned=true，付费角色 locked=true 可预览；
+ *  - 正式用户：返回真实铜币余额、已购买/免费持有状态与服务端已装备角色 id。
+ */
+function charactersSnapshot(accountId) {
+  const id = accountId ? String(accountId) : '';
+  const loggedIn = !!id;
+  const own = loggedIn ? new Set(store.owned(id)) : new Set();
+  const eq = loggedIn ? effectiveEquipped(id) : {};
+  const list = getCatalog()
+    .filter((it) => it && it.type === 'character' && isPublished(it))
+    .map((it) => {
+      const isFree = it.price === null;
+      const owned = isFree || own.has(it.id);
+      return {
+        id: it.id,
+        name: it.name,
+        desc: it.desc || '',
+        rarity: it.rarity || 'R',
+        price: it.price,
+        limited: !!it.limited,
+        unlock: it.unlock || null,
+        owned,
+        locked: !owned,
+        asset: it.asset,
+        character: it.character || {},
+      };
+    });
+  const defaultId = list.find((c) => c.owned)?.id || null;
+  const equippedId = (eq.character && list.some((c) => c.id === eq.character && c.owned))
+    ? eq.character
+    : defaultId;
+  return {
+    loggedIn,
+    wallet: loggedIn ? store.wallet(id) : { coin: 0 },
+    equippedId,
+    characters: list.map((c) => ({ ...c, equipped: c.id === equippedId })),
+  };
 }
 
 /**
@@ -517,7 +571,7 @@ const packsApi = {
 
 module.exports = {
   SLOTS, BGM_SLOTS, DEFAULT_BGM_EQUIP, DEFAULT_EQUIP,
-  catalog, publicCatalog, snapshot, equip, buy, redeem, grant, addCoin,
+  catalog, publicCatalog, snapshot, charactersSnapshot, equip, buy, redeem, grant, addCoin,
   avatarOptionsFor, skinFor, bgmTracksFor, effectiveEquipped, appearanceFor, refreshCatalog,
   // ⚠️ 2026-10-12（P1-④）：槽位推导的唯一真相源（导出供测试/后台复用，前端经 catalog.equipSlot 用）
   slotForItem,

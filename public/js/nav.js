@@ -99,6 +99,7 @@
     // 2026-10-04：顶部导航「棋谱」项移除 —— 棋谱检索台已并入个人页「棋谱」标签
     // （history.html 改为跳转）。棋谱广场入口仍在 gallery.html 与个人页棋谱标签。
     { id: 'tournaments', label: '赛事', href: 'tournaments.html' },
+    { id: 'characters', label: '角色', href: 'characters.html', feature: 'anime' },
     { id: 'arenas', label: '竞技场', href: 'arenas.html', feature: 'arenas' },
     { id: 'puzzles', label: '题库', href: 'puzzles.html', feature: 'puzzles' },
     { id: 'friends', label: '好友', href: 'friends.html', feature: 'social' },
