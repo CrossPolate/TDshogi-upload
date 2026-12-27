@@ -210,8 +210,8 @@
           <button class="btn btn-ghost btn-sm" id="btnShopRefresh">刷新商城</button>
         </div>
         <div style="font-size:12px;color:var(--text-dim);margin-bottom:12px;line-height:1.7;">
-          先上传素材，再新建商品。BGM / 头像 / 立绘 / 棋子 / 棋盘 / 读秒音**默认全部为空**：
-          玩家装备后才生效，代码仓库不再自带 BGM 或头像素材。<br>
+          先上传素材，再新建商品。BGM / 头像素材默认全部为空；内置角色、基础棋盘棋子与名片背景
+          可直接使用。角色立绘与出战形象已统一，不再单独上架「立绘」商品。<br>
           推荐把整套装扮打成 <b>.tdpack</b> 扩展包上传：先校验 → 安装为草稿 → 在下方预览 → 确认后发布。
         </div>
 
@@ -245,8 +245,7 @@
               图片目录 <code>avatars/ sprites/ pieces/ boards/</code>，BGM <code>bgm/</code>，读秒 <code>byoyomi/</code>；
               可选 <code>cover.webp</code>、<code>LICENSE.txt</code>。<br>
               头像必须 256×256；棋子图集必须 2:1（推荐 512×256，8 列 × 4 行）；棋盘建议 ≥512。<br>
-              立绘可选动画规格：<code>frames</code>（1–64，横排帧条）、<code>fps</code>（1–30）、
-              <code>expressions</code>（idle/talk/win/lose → 包内图片路径）。<br>
+              角色立绘统一由角色商品提供（<code>/img/anime/同名.webp</code>），旧包内的 sprite 商品会保留解析但不再单独装备。<br>
               读秒包需 13 条：<code>remain_60/30/20</code> + <code>count_10…count_01</code>；
               也接受 <code>60/30/20.mp3</code> 与 <code>1…10.mp3</code>（或中文「一…十」）。
               MP3 建议 96kbps 单声道 44.1kHz，单条 0.4–1.8 秒、≤2MB。
@@ -288,7 +287,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <select class="input" id="uploadKind" style="width:160px;">
               <option value="avatar">头像（256×256）</option>
-              <option value="sprite">立绘</option>
+              <option value="namecard">名片背景</option>
               <option value="pieces">棋子图集</option>
               <option value="board">棋盘</option>
               <option value="bgm">BGM 音频</option>
@@ -299,7 +298,7 @@
             <button class="btn btn-primary btn-sm" id="btnUpload">上传</button>
           </div>
           <div style="font-size:11px;color:var(--text-dim);margin-top:6px;line-height:1.7;">
-            头像必须 256×256；立绘 64–2048；棋子/棋盘 64–4096；BGM / 读秒音 mp3/ogg/wav（≤12MB）。
+            头像必须 256×256；名片背景短边 ≥256、最长边 ≤4096；棋子/棋盘 64–4096；BGM / 读秒音 mp3/ogg/wav（≤12MB）。
             上传后可直接在下方素材库点「用于新商品」。
           </div>
           <div id="uploadResult" style="margin-top:8px;font-size:12px;"></div>
@@ -313,7 +312,8 @@
               <select class="input" id="shopAssetKind" style="width:130px;">
                 <option value="">全部</option>
                 <option value="avatar">头像</option>
-                <option value="sprite">立绘</option>
+                <option value="sprite">立绘（旧素材）</option>
+                <option value="namecard">名片背景</option>
                 <option value="pieces">棋子</option>
                 <option value="board">棋盘</option>
                 <option value="bgm">BGM</option>
@@ -337,8 +337,8 @@
             <select class="input" id="itemEditType" style="width:110px;">
               <option value="character">角色</option>
               <option value="avatar">头像</option>
+              <option value="namecard">名片背景</option>
               <option value="bgm">BGM</option>
-              <option value="sprite">立绘</option>
               <option value="pieces">棋子</option>
               <option value="board">棋盘</option>
               <option value="byoyomi">读秒音</option>

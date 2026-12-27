@@ -92,7 +92,7 @@ test('管理员上架付费新角色：未买禁装备，充币购买后解锁�
       desc: '限定测试角色。',
       rarity: 'SR',
       price: 900,
-      asset: { kind: 'image', value: '/img/anime/shiratsuyu.jpg' },
+      asset: { kind: 'image', value: '/img/anime/shiratsuyu.webp' },
       character: {
         title: '夜樱棋士',
         badge: '夜桜',

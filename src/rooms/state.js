@@ -39,14 +39,18 @@ module.exports = function applyState(X) {
       st.movesKif = this._kifCached(room);
       const profB = room.players.b ? ratings.profile(room.players.b.playerId) : null;
       const profW = room.players.w ? ratings.profile(room.players.w.playerId) : null;
+      // 2026-12-27：角色统一 —— character 随座位下发（含 id/name/title/badge/accent/portrait）；
+      // sprite 保留为同一份透明角色立绘（{kind,value}，value=/img/anime/同名.webp），供旧渲染兼容。
+      const itemsB = room.players.b ? this._playerItems(room.players.b.playerId) : {};
+      const itemsW = room.players.w ? this._playerItems(room.players.w.playerId) : {};
       st.players = {
         // connected：该座位当前是否在线（前端据此显示「对手断线，等待重连」）
         // level：等级系统（PLAN §K7），供对局页玩家栏展示
         // title：称号（PLAN §R5）——注意 `ratings.profile()` **不含** title，它只存在于会话中
         // ⚠️ 2026-10-03 新功能：道具系统骨架 —— sprite（对战立绘，来自 items.skinFor）
         // ⚠️ 2026-10-08：bgm = 该玩家开局曲 URL（对局中可与对手 BGM 交替播放）
-        b: room.players.b ? { id: room.players.b.playerId, name: room.players.b.name, rating: profB.rating, level: profB.level, title: this._playerTitle(room.players.b.playerId), avatar: this._playerAvatar(room.players.b.playerId), sprite: this._playerItems(room.players.b.playerId).sprite || null, bgm: this._playerItems(room.players.b.playerId).bgm || null, connected: room.players.b.connected !== false } : null,
-        w: room.players.w ? { id: room.players.w.playerId, name: room.players.w.name, rating: profW.rating, level: profW.level, title: this._playerTitle(room.players.w.playerId), avatar: this._playerAvatar(room.players.w.playerId), sprite: this._playerItems(room.players.w.playerId).sprite || null, bgm: this._playerItems(room.players.w.playerId).bgm || null, connected: room.players.w.connected !== false } : null,
+        b: room.players.b ? { id: room.players.b.playerId, name: room.players.b.name, rating: profB.rating, level: profB.level, title: this._playerTitle(room.players.b.playerId), avatar: this._playerAvatar(room.players.b.playerId), sprite: itemsB.sprite || null, character: itemsB.character || null, bgm: itemsB.bgm || null, connected: room.players.b.connected !== false } : null,
+        w: room.players.w ? { id: room.players.w.playerId, name: room.players.w.name, rating: profW.rating, level: profW.level, title: this._playerTitle(room.players.w.playerId), avatar: this._playerAvatar(room.players.w.playerId), sprite: itemsW.sprite || null, character: itemsW.character || null, bgm: itemsW.bgm || null, connected: room.players.w.connected !== false } : null,
       };
       // §P1 R-d：当前手番方能否入玉宣言——前端据此决定是否亮出「入玉宣言」按钮。
       // 规则只在 `game.canDeclareNyugyoku()` 实现一处，前端不自己算点数；条件不满足时

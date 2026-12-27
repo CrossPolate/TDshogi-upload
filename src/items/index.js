@@ -31,7 +31,7 @@ const bgmRoles = require('./bgm-roles');
 const assets = require('./assets');
 const packsMod = require('./packs');
 const {
-  SLOTS, BGM_SLOTS, DEFAULT_BGM_EQUIP, DEFAULT_EQUIP, isBgmType,
+  SLOTS, BGM_SLOTS, DEFAULT_BGM_EQUIP, DEFAULT_EQUIP, DEFAULT_CHARACTER_ID, isBgmType,
   getCatalog, reloadCatalog, isPublished,
 } = catalogMod;
 
@@ -50,12 +50,48 @@ function getItem(itemId) {
  * ⚠️ 2026-10-12：附带 `equipSlot`（来自 slotForItem，槽位的**唯一真相源**）——
  * 前端展示"装备到 XX"与发请求都读它，不再自己推导（双真相源是 BAD_SLOT 类缺陷的温床）。 */
 function catalog() {
-  return getCatalog().map((it) => ({ ...it, equipSlot: slotForItem(it), equipSlots: equipSlotsFor(it) }));
+  return getCatalog().map((it) => ({
+    ...it,
+    skin: skinTokenFor(it),
+    equipSlot: slotForItem(it),
+    equipSlots: equipSlotsFor(it),
+  }));
 }
 
 /** 公开目录：仅已发布的商品（草稿只在管理端可见；素材可公开预览） */
 function publicCatalog() {
-  return getCatalog().filter(isPublished).map((it) => ({ ...it, equipSlot: slotForItem(it), equipSlots: equipSlotsFor(it) }));
+  return getCatalog().filter(isPublished).filter((it) => !!slotForItem(it)).map((it) => ({
+    ...it,
+    skin: skinTokenFor(it),
+    equipSlot: slotForItem(it),
+    equipSlots: equipSlotsFor(it),
+  }));
+}
+
+/**
+ * 棋盘 / 棋子皮肤的稳定键（前端写入 `html[data-board-skin]` / `html[data-piece-skin]`）。
+ *
+ * 优先使用目录里显式声明的 `skin`（内置商品已声明 kaya / sumi / kinki / ryoko）；
+ * 旧外置商品没有该字段时按素材值兜底：glyph 直接用值，图片取文件名（去扩展名），
+ * 统一加 `item-` 前缀，避免自定义素材文件名（如 kaya/sumi）误命中内置皮肤 CSS。
+ * 非棋盘/棋子或推不出来时返回 null（前端会移除属性，回退基础样式）。
+ * @param {object|null} item
+ * @returns {string|null}
+ */
+function skinTokenFor(item) {
+  if (!item || (item.type !== 'board' && item.type !== 'pieces')) return null;
+  const clean = (v) => {
+    const s = String(v || '').trim().toLowerCase();
+    return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) ? s : null;
+  };
+  const explicit = clean(item.skin);
+  if (explicit) return explicit;
+  const asset = item.asset && typeof item.asset === 'object' ? item.asset : null;
+  if (!asset || typeof asset.value !== 'string') return null;
+  if (asset.kind === 'glyph') return clean('item-' + asset.value);
+  const file = asset.value.split(/[?#]/)[0].split('/').pop() || '';
+  const base = file.replace(/\.[a-z0-9]+$/i, '').replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  return clean('item-' + base);
 }
 
 /** 该道具可装备的全部槽位：BGM 可装到任意 BGM 栏（菜单/开局/终盘），其余只有各自类型槽 */
@@ -152,9 +188,15 @@ function effectiveEquipped(accountId) {
 function snapshot(accountId) {
   const id = accountId ? String(accountId) : '';
   const own = new Set(store.owned(id));
-  const list = getCatalog().filter(isPublished).map((it) => {
+  // 只展示可装备到槽位的已发布商品；旧 sprite（统一角色后无槽位）不再进入玩家目录/装扮页
+  const list = getCatalog().filter(isPublished).filter((it) => !!slotForItem(it)).map((it) => {
     const unlocked = it.price === null || own.has(it.id);
-    const withSlot = { ...it, equipSlot: slotForItem(it), equipSlots: equipSlotsFor(it) };
+    const withSlot = {
+      ...it,
+      skin: skinTokenFor(it),
+      equipSlot: slotForItem(it),
+      equipSlots: equipSlotsFor(it),
+    };
     return unlocked ? withSlot : { ...withSlot, locked: true };
   });
   return {
@@ -426,8 +468,10 @@ function avatarOptionsFor(accountId) {
 }
 
 /**
- * 对局皮肤：一次读取立绘/棋子/棋盘 + 开局 BGM（未装备或游客 → null）。
+ * 对局皮肤：一次读取棋子/棋盘 + 开局 BGM（未装备或游客 → null）。
  * 供房间把 sprite/pieces/board/bgm 下发到 state.players.*（DESIGN §7）。
+ * 2026-12-27：角色与出战立绘统一 —— `sprite` 永远取当前角色立绘（character.asset），
+ * 旧数据里单独装备的 sprite 槽不再参与（保留解析兼容，不删旧记录）。
  * ⚠️ 2026-10-08：附带 `bgm`（该玩家开局曲 URL），对局中可与对手 BGM 交替播放。
  * @returns {{sprite:object|null, pieces:object|null, board:object|null, bgm:string|null}}
  */
@@ -435,13 +479,24 @@ function skinFor(accountId) {
   const id = accountId ? String(accountId) : '';
   const eq = effectiveEquipped(id);
   const out = { sprite: null, pieces: null, board: null, bgm: null, character: null };
-  for (const slot of ['sprite', 'pieces', 'board']) {
+  for (const slot of ['pieces', 'board']) {
     const it = eq[slot] ? getItem(eq[slot]) : null;
     // sprite 附带 art（帧条/表情差分规格，2026-11-17 美术框架），前端 Portrait 消费
     out[slot] = it ? { ...it.asset, ...(it.art ? { art: it.art } : {}) } : null;
   }
-  // 装备了角色（character）时，下发角色信息；未单独装备 sprite 时以角色立绘作为对局立绘
-  const charIt = eq.character ? getItem(eq.character) : null;
+  // 装备了角色（character）时，下发角色信息，并以角色立绘作为唯一对局立绘
+  // 没有显式装备角色时回落到默认免费角色（与角色寮/图鉴的默认出战口径一致），
+  // 保证每个玩家（含游客）都有统一的透明角色立绘下发到对局 state。
+  let charIt = eq.character ? getItem(eq.character) : null;
+  if (!charIt) {
+    const own = new Set(store.owned(id));
+    const usable = (it) => !!it && it.type === 'character' && isPublished(it)
+      && (it.price === null || own.has(it.id));
+    const preferred = getItem(DEFAULT_CHARACTER_ID);
+    charIt = usable(preferred)
+      ? preferred
+      : getCatalog().find(usable) || null;
+  }
   if (charIt && charIt.type === 'character') {
     out.character = {
       id: charIt.id,
@@ -449,7 +504,7 @@ function skinFor(accountId) {
       ...(charIt.character || {}),
       portrait: charIt.asset && charIt.asset.value ? charIt.asset.value : null,
     };
-    if (!out.sprite && charIt.asset && charIt.asset.value) {
+    if (charIt.asset && charIt.asset.value) {
       out.sprite = { ...charIt.asset };
     }
   }
@@ -535,11 +590,32 @@ function appearanceFor(accountId) {
   const byoKind = byoIt && byoIt.asset ? byoIt.asset.kind : null;
   return {
     atlas: (piecesIt && piecesIt.asset && piecesIt.asset.value) || null,
-    board: (boardIt && boardIt.asset && boardIt.asset.value) || null,
+    // 皮肤键：前端实时写入 html 的 data-piece-skin / data-board-skin（未装备为 null）
+    pieceSkin: skinTokenFor(piecesIt),
+    boardSkin: skinTokenFor(boardIt),
+    // board 仅为「图片纹理 URL」兼容旧外置棋盘；内置 glyph 皮肤交给 data-board-skin + CSS
+    board: (boardIt && boardIt.asset && boardIt.asset.kind === 'image' && boardIt.asset.value) || null,
     // synth 只为兼容旧外置数据；新目录不接受，且前端不再用它发声
     byoyomi: (byoIt && byoIt.asset && byoKind !== 'synth' && byoIt.asset.value) || null,
     bgm: bgmTracksFor(id),
   };
+}
+
+/**
+ * 玩家当前装备的个人名片背景 URL（供 `/api/profile` 公开返回，本人/他人视图都能实际显示）。
+ * 未登录 / 未装备 / 素材不是站内图片 → null（前端回退普通名片）。
+ * @param {string} accountId
+ * @returns {string|null}
+ */
+function namecardFor(accountId) {
+  const id = accountId ? String(accountId) : '';
+  if (!id) return null;
+  const eq = effectiveEquipped(id);
+  const it = eq.namecard ? getItem(eq.namecard) : null;
+  if (!it || !it.asset || it.asset.kind !== 'image') return null;
+  const v = typeof it.asset.value === 'string' ? it.asset.value : '';
+  // 只下发站内绝对路径，避免把外链/协议相对 URL 带进 CSS
+  return (v.charAt(0) === '/' && v.charAt(1) !== '/' && v.length > 1) ? v : null;
 }
 
 /**
@@ -572,9 +648,10 @@ const packsApi = {
 module.exports = {
   SLOTS, BGM_SLOTS, DEFAULT_BGM_EQUIP, DEFAULT_EQUIP,
   catalog, publicCatalog, snapshot, charactersSnapshot, equip, buy, redeem, grant, addCoin,
-  avatarOptionsFor, skinFor, bgmTracksFor, effectiveEquipped, appearanceFor, refreshCatalog,
+  avatarOptionsFor, skinFor, bgmTracksFor, effectiveEquipped, appearanceFor, namecardFor, refreshCatalog,
   // ⚠️ 2026-10-12（P1-④）：槽位推导的唯一真相源（导出供测试/后台复用，前端经 catalog.equipSlot 用）
   slotForItem,
+  skinTokenFor,
   // ⚠️ 2026-10-12（P2-⑥）：发放/货币流水（append-only），后台对账与排查滥发用
   recentLogs: (n) => store.recentLogs(n),
   // ⚠️ 2026-10-03 新功能：道具系统骨架 —— 定义兑换码（管理员/活动用；CLI 与后台都走这里）。

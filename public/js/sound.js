@@ -2,8 +2,10 @@
  * sound.js — 音效与 BGM（Web Audio 合成 + 真实音频文件，PLAN §U4）
  *
  * 提供：
- *  - playMove()      行棋落子：默认真实木棋子敲击声（可选合成音/关闭）
- *  - playCapture()   吃子：同一素材降速播放（更沉；可选合成音）
+ *  - playImpact()    统一走子打击音（2026-12-27）：落子/打子/吃子/升变/将军分级。
+ *                    落子顿挫、吃子碎金、升变金属泛音、王手→双王手→詰み逐级加重；
+ *                    只做短促噪声瞬态 + 阻尼共振 + 非谐泛音，**不写旋律**，不循环。
+ *  - playMove()/playCapture()  旧入口，内部转调 playImpact()，保持旧调用方兼容
  *  - playByoyomi()   读秒滴答：高频短「嗒」
  *  - playStart()     对局开始：上扬双音
  *  - playEnd()       对局结束：下行双音
@@ -16,6 +18,8 @@
  *  - `default` 方案由 AudioContext 实时合成（仅当用户明确选择时使用）；
  *  - `file:<名字>` / 后台素材 URL 播放真实音频；
  *    文件缺失或自动播放被拦时**保持静音**，不回退合成音，也绝不抛错。
+ *    （2026-12-27：file 方案的真实木击仍是主体；碎金/升变/将军的装饰层只在
+ *    真实音频确认开播后才叠加，维持“失败即静音、不合成主体”的旧契约。）
  *  代码仓库不内置任何 BGM / 读秒音，素材统一由后台上传。
  *
  * 首次用户交互后 AudioContext 才允许出声（浏览器自动播放策略），
@@ -39,7 +43,12 @@
   function ensureCtx() {
     if (!ctx) {
       const AC = global.AudioContext || global.webkitAudioContext;
-      if (AC) ctx = new AC();
+      if (AC) {
+        // 短促打击优先低延迟；老浏览器不认识 options 时退回无参构造
+        try { ctx = new AC({ latencyHint: 'interactive' }); } catch (_) {
+          try { ctx = new AC(); } catch (_) { ctx = null; }
+        }
+      }
     }
     if (ctx && ctx.state === 'suspended') { try { ctx.resume(); } catch (_) {} }
     return ctx;
@@ -54,100 +63,377 @@
     gainNode.gain.exponentialRampToValueAtTime(0.0001, t0 + decay);
   }
 
-  /** 落子：短促噪声冲击 + 中频衰减（木质敲击感） */
-  function playMove() {
-    if (!enabled) return;
-    const v = variant('soundMove');
-    if (v === 'off') return;            // 用户显式关闭
-    if (v === 'default') { synthMove(); return; }
-    // 文件方案失败 → 静音（不再自动回退合成音；合成音只在用户显式选 default 时使用）
-    playMoveFile(1);
+  // ==================================================================
+  // 走子打击音引擎（2026-12-27 统一打击感）
+  // ----------------------------------------------------------------
+  // 目标：落子顿挫 / 吃子碎金 / 升变 / 将军分级（王手 → 双王手 → 詰み）。
+  // 设计原则：
+  //  - 只做“短促打击”：噪声瞬态 + 阻尼共振 + 非谐金属泛音，**不写旋律与和弦进行**，
+  //    单次总时长 ≤ ~0.45s；不循环，不加保持音，不碰 BGM。
+  //  - 音色方案仍由 Settings.soundMove 决定：file:* 用真实木击做主体（保持旧契约：
+  //    文件失败/自动播放被拦时保持静音，不合成主体），default 用本引擎全合成；
+  //    off / Settings.sound=false → 一律不出声。
+  //  - 解锁期不排队：AudioContext 未 running 时只保留“最新一条”，resume 成功且仍在
+  //    RESUME_WAIT_MS 内才补播，避免解锁瞬间把之前积压的落子音一口气重放。
+  //  - 快速走子：CHOKE_WINDOW_MS 内触发越多，主体增益略降、装饰层减量（只留主体）。
+  //  - 重放保护：带 id 的事件（board.js 的 impactSeq）只播一次；无 id 时同形态 30ms 合并。
+  // ==================================================================
+  const RESUME_WAIT_MS = 460;
+  const DEDUPE_MS = 30;
+  const CHOKE_WINDOW_MS = 220;
+  let sfxBus = null;
+  let sfxBusAc = null;
+  let noiseBuf = null;
+  let noiseBufAc = null;
+  let lastImpactId = '';
+  let lastImpactSig = '';
+  let lastImpactAt = -1e9;
+  let impactTimes = [];
+  let pendingImpact = null;
+
+  function nowMs() {
+    try {
+      if (global.performance && typeof global.performance.now === 'function') return global.performance.now();
+    } catch (_) { /* ignore */ }
+    return Date.now();
   }
 
-  /** 落子合成音（真实音频不可用时的回退路径） */
-  function synthMove() {
-    const ac = ensureCtx();
-    if (!ac) return;
-    const t0 = ac.currentTime;
-    const master = ac.createGain();
-    master.gain.value = MASTER;
-    master.connect(ac.destination);
-
-    // 噪声冲击（木击的"啪"）
-    const dur = 0.06;
-    const buffer = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 2);
+  /** 将军级别 → 1/2/3；0 或非法值视为“无”。支持数字与 'check'|'double'|'mate'。 */
+  function tierNumber(v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.min(3, Math.round(v)));
+    if (typeof v === 'string') {
+      const s = v.toLowerCase().trim();
+      if (s === 'check' || s === '王手') return 1;
+      if (s === 'double' || s === 'double-check' || s === 'doublecheck' || s === '双王手') return 2;
+      if (s === 'mate' || s === 'checkmate' || s === '詰み') return 3;
+      const n = Number(s);
+      if (Number.isFinite(n)) return Math.max(0, Math.min(3, Math.round(n)));
     }
-    const noise = ac.createBufferSource();
-    noise.buffer = buffer;
-    const nFilter = ac.createBiquadFilter();
-    nFilter.type = 'bandpass';
-    nFilter.frequency.value = 1800;
-    nFilter.Q.value = 0.8;
-    const nGain = ac.createGain();
-    env(nGain, t0, 1, 0.07);
-    noise.connect(nFilter).connect(nGain).connect(master);
-    noise.start(t0);
-
-    // 中频体感（木头的"咚"）
-    const osc = ac.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(420, t0);
-    osc.frequency.exponentialRampToValueAtTime(160, t0 + 0.09);
-    const oGain = ac.createGain();
-    env(oGain, t0, 0.9, 0.1);
-    osc.connect(oGain).connect(master);
-    osc.start(t0);
-    osc.stop(t0 + 0.12);
+    return v === true ? 1 : 0;
   }
 
-  /** 吃子：落子 + 更重的低频（厚度感） */
-  function playCapture() {
-    if (!enabled) return;
+  /**
+   * 规范化事件（纯函数，便于测试/多入口复用）。
+   * 入参可为字符串（'move'|'drop'|'capture'|'promote'）或对象：
+   *   { kind, drop, capture, promote, check/checkTier: 0..3, captureLevel: 1..3, id }
+   * board.js 的 impact 事件可直接传入。
+   */
+  function normalizeImpact(ev) {
+    let e = ev;
+    if (typeof e === 'string') e = { kind: e };
+    if (!e || typeof e !== 'object') e = {};
+    const kind0 = String(e.kind || e.type || '').toLowerCase();
+    const capture = !!(e.capture || kind0 === 'capture');
+    const promote = !!(e.promote || e.promotion || kind0 === 'promote' || kind0 === 'promotion');
+    const drop = !!(e.drop || kind0 === 'drop');
+    const check = tierNumber(e.checkTier != null ? e.checkTier : e.check);
+    let level = Number(e.captureLevel);
+    if (!Number.isFinite(level) || level <= 0) level = capture ? 1 : 0;
+    level = Math.max(0, Math.min(3, Math.round(level)));
+    return {
+      id: e.id != null ? String(e.id) : '',
+      kind: drop ? 'drop' : (capture ? 'capture' : 'move'),
+      capture, promote, drop, check, captureLevel: level,
+    };
+  }
+
+  /** 当前是否允许出打击音（总开关 + soundMove 方案；BGM 开关不影响音效） */
+  function impactAudible() {
+    if (!enabled) return false;
     const v = variant('soundMove');
-    if (v === 'off') return;
-    if (v === 'default') { synthCapture(); return; }
-    // 文件方案：降一点速高（0.82）= 更沉；失败静音
-    playMoveFile(0.82);
+    return typeof v === 'string' && v !== 'off';
   }
 
-  /** 吃子合成音（真实音频不可用时的回退路径） */
-  function synthCapture() {
-    const ac = ensureCtx();
-    if (!ac) return;
-    const t0 = ac.currentTime;
-    const master = ac.createGain();
-    master.gain.value = MASTER;
-    master.connect(ac.destination);
-
-    const dur = 0.08;
-    const buffer = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 1.5);
+  /** 合成总线：MASTER 增益 + 限幅压缩，连续触发也不削波 */
+  function ensureSfxBus(ac) {
+    if (sfxBus && sfxBusAc === ac) return sfxBus;
+    const bus = ac.createGain();
+    bus.gain.value = MASTER;
+    let linked = false;
+    if (typeof ac.createDynamicsCompressor === 'function') {
+      try {
+        const comp = ac.createDynamicsCompressor();
+        comp.threshold.value = -16;
+        comp.knee.value = 14;
+        comp.ratio.value = 5;
+        comp.attack.value = 0.002;
+        comp.release.value = 0.12;
+        bus.connect(comp);
+        comp.connect(ac.destination);
+        linked = true;
+      } catch (_) { linked = false; }
     }
-    const noise = ac.createBufferSource();
-    noise.buffer = buffer;
-    const nFilter = ac.createBiquadFilter();
-    nFilter.type = 'lowpass';
-    nFilter.frequency.value = 900;
-    const nGain = ac.createGain();
-    env(nGain, t0, 1.1, 0.1);
-    noise.connect(nFilter).connect(nGain).connect(master);
-    noise.start(t0);
-
-    const osc = ac.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(300, t0);
-    osc.frequency.exponentialRampToValueAtTime(110, t0 + 0.12);
-    const oGain = ac.createGain();
-    env(oGain, t0, 1.0, 0.13);
-    osc.connect(oGain).connect(master);
-    osc.start(t0);
-    osc.stop(t0 + 0.15);
+    if (!linked) bus.connect(ac.destination);
+    sfxBus = bus;
+    sfxBusAc = ac;
+    return bus;
   }
+
+  /** 0.6s 白噪声素材（每个 AudioContext 只生成一次，短音从随机偏移截取） */
+  function noiseFor(ac) {
+    if (noiseBuf && noiseBufAc === ac) return noiseBuf;
+    const rate = Number(ac.sampleRate) || 44100;
+    const buf = ac.createBuffer(1, Math.max(1, Math.floor(rate * 0.6)), rate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    noiseBuf = buf;
+    noiseBufAc = ac;
+    return buf;
+  }
+
+  /** 可选声像（浏览器不支持 StereoPanner 时直连） */
+  function connectVoice(ac, node, out, pan) {
+    if (pan && typeof ac.createStereoPanner === 'function') {
+      try {
+        const p = ac.createStereoPanner();
+        p.pan.value = Math.max(-1, Math.min(1, pan));
+        node.connect(p);
+        p.connect(out);
+        return;
+      } catch (_) { /* 回退直连 */ }
+    }
+    node.connect(out);
+  }
+
+  /** 阻尼共振：快速起音 + 指数衰减；可带音高下滑（木头/皮革的体感） */
+  function tone(ac, out, o) {
+    const t = o.t;
+    const dur = Math.max(0.012, o.dur);
+    const f0 = Math.max(20, o.f0);
+    const f1 = Math.max(20, o.f1 == null ? f0 : o.f1);
+    const osc = ac.createOscillator();
+    osc.type = o.type || 'sine';
+    osc.frequency.setValueAtTime(f0, t);
+    if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(f1, t + (o.glide || dur));
+    const g = ac.createGain();
+    const atk = Math.max(0.0008, o.attack == null ? 0.002 : o.attack);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, o.peak), t + Math.min(atk, dur * 0.5));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g);
+    connectVoice(ac, g, out, o.pan);
+    osc.start(t);
+    osc.stop(t + dur + 0.03);
+  }
+
+  /** 滤波噪声瞬态（击打“啪/嚓”），可选扫频 */
+  function noiseHit(ac, out, o) {
+    const t = o.t;
+    const dur = Math.max(0.012, o.dur);
+    const buf = noiseFor(ac);
+    const src = ac.createBufferSource();
+    src.buffer = buf;
+    let node = src;
+    if (o.filterType !== 'none') {
+      const f = ac.createBiquadFilter();
+      f.type = o.filterType || 'bandpass';
+      f.frequency.setValueAtTime(Math.max(30, o.freq || 2000), t);
+      if (o.freqEnd) f.frequency.exponentialRampToValueAtTime(Math.max(30, o.freqEnd), t + dur);
+      f.Q.value = o.q == null ? 0.8 : o.q;
+      node.connect(f);
+      node = f;
+    }
+    const g = ac.createGain();
+    const atk = Math.max(0.0008, o.attack == null ? 0.0015 : o.attack);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, o.peak), t + Math.min(atk, dur * 0.5));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    node.connect(g);
+    connectVoice(ac, g, out, o.pan);
+    const total = Number(buf.duration) || 0.6;
+    const offset = Math.random() * Math.max(0, total - dur - 0.05);
+    src.start(t, offset, dur + 0.02);
+  }
+
+  /** 落子/打子/吃子的主体：木质敲击（噪声瞬态 + 下滑共振 + 低体感） */
+  function baseMove(ac, bus, t, spec, vel) {
+    const drop = !!spec.drop;
+    const capture = !!spec.capture;
+    noiseHit(ac, bus, { t, dur: drop ? 0.03 : 0.02, peak: (drop ? 0.5 : 0.54) * vel, freq: drop ? 1450 : 2500, q: 0.85 });
+    tone(ac, bus, { t, f0: drop ? 232 : 315, f1: drop ? 102 : 160, dur: drop ? 0.14 : 0.085, peak: (drop ? 0.7 : 0.6) * vel, type: 'sine', attack: 0.0015 });
+    tone(ac, bus, { t: t + 0.002, f0: drop ? 430 : 570, f1: drop ? 210 : 300, dur: 0.045, peak: 0.2 * vel, type: 'triangle', attack: 0.001 });
+    tone(ac, bus, { t, f0: drop ? 92 : 110, f1: drop ? 50 : 72, dur: drop ? 0.13 : 0.075, peak: (drop ? 0.42 : 0.25) * vel, type: 'sine', attack: 0.004 });
+    if (capture) {
+      // 吃子主体更沉：与上方的碎金层形成“重落 + 碎响”
+      tone(ac, bus, { t, f0: 250, f1: 96, dur: 0.12, peak: 0.46 * vel, type: 'sine', attack: 0.002 });
+      noiseHit(ac, bus, { t, dur: 0.03, peak: 0.3 * vel, freq: 1200, q: 0.7 });
+    }
+  }
+
+  /** 吃子碎金：随机错落的非谐金属小片 + 高频噪声 */
+  function captureLayers(ac, bus, t, level, vel) {
+    noiseHit(ac, bus, { t: t + 0.004, dur: 0.05, peak: 0.26 * vel, freq: 5200, q: 0.7 });
+    noiseHit(ac, bus, { t: t + 0.006, dur: 0.035, peak: 0.14 * vel, freq: 7600, q: 0.9, filterType: 'highpass' });
+    const n = 4 + level * 2;   // 6 / 8 / 10 片
+    for (let i = 0; i < n; i++) {
+      const f = 2300 + Math.random() * (level >= 3 ? 5200 : 4200);
+      const dt = 0.004 + Math.random() * 0.048;
+      tone(ac, bus, {
+        t: t + dt,
+        f0: f * (0.97 + Math.random() * 0.06),
+        f1: f * (0.78 + Math.random() * 0.16),
+        dur: 0.035 + Math.random() * 0.085,
+        peak: (0.1 + Math.random() * 0.1) * vel,
+        type: i % 2 ? 'triangle' : 'sine',
+        attack: 0.001,
+        pan: (Math.random() * 2 - 1) * 0.5,
+      });
+    }
+    if (level >= 2) {
+      // 大子被吃：多一口金属余振（非谐双音，不构成旋律）
+      tone(ac, bus, { t: t + 0.02, f0: 1620, f1: 1480, dur: 0.16, peak: 0.07 * vel, type: 'sine' });
+    }
+  }
+
+  /** 升变：气流上扫 + 非谐金属泛音（比例取自 1/1.59/2.17…，不是音阶） */
+  function promotionLayers(ac, bus, t, vel) {
+    noiseHit(ac, bus, { t: t + 0.015, dur: 0.24, peak: 0.22 * vel, freq: 1100, freqEnd: 6200, q: 1.8, attack: 0.02 });
+    const base = 1380;
+    const ratios = [1, 1.59, 2.17, 2.91, 3.67];
+    const pans = [-0.35, 0.3, -0.15, 0.4, 0];
+    for (let i = 0; i < ratios.length; i++) {
+      const f = base * ratios[i] * (0.985 + Math.random() * 0.03);
+      tone(ac, bus, {
+        t: t + 0.025 + i * 0.012,
+        f0: f,
+        f1: f * 1.025,
+        dur: 0.16 + i * 0.035,
+        peak: (0.13 - i * 0.018) * vel,
+        type: i % 2 ? 'sine' : 'triangle',
+        attack: 0.004,
+        pan: pans[i],
+      });
+    }
+    noiseHit(ac, bus, { t: t + 0.06, dur: 0.025, peak: 0.12 * vel, freq: 6200, q: 0.9 });
+  }
+
+  /** 将军分级：低「咚」+ 不协和金属警示泛音；双王手两击，詰み重击 + 封印金属声 */
+  function checkLayers(ac, bus, t, tier, vel) {
+    const hit = (tt, strength, baseF) => {
+      tone(ac, bus, { t: tt, f0: baseF, f1: baseF * 0.46, dur: tier >= 3 ? 0.34 : 0.18, peak: 0.62 * strength * vel, type: 'sine', attack: 0.006 });
+      tone(ac, bus, { t: tt, f0: baseF * 1.8, f1: baseF * 0.72, dur: 0.08, peak: 0.34 * strength * vel, type: 'triangle', attack: 0.003 });
+      noiseHit(ac, bus, { t: tt, dur: 0.028, peak: 0.3 * strength * vel, freq: 720, q: 0.7, filterType: 'lowpass' });
+      tone(ac, bus, { t: tt + 0.005, f0: 1183, f1: 1110, dur: 0.07, peak: 0.05 * strength * vel, type: 'triangle', pan: -0.25 });
+      tone(ac, bus, { t: tt + 0.005, f0: 1657, f1: 1573, dur: 0.06, peak: 0.045 * strength * vel, type: 'sine', pan: 0.25 });
+    };
+    if (tier <= 1) { hit(t, 1, 120); return; }
+    if (tier === 2) { hit(t, 1, 126); hit(t + 0.075, 0.92, 108); return; }
+    hit(t, 1.25, 104);
+    hit(t + 0.1, 0.95, 84);
+    const seal = [412, 683, 1067, 1651];   // 近似 1 / 1.66 / 2.59 / 4.0，刻意不协和
+    const pans = [-0.3, 0.25, 0.1, -0.15];
+    for (let i = 0; i < seal.length; i++) {
+      tone(ac, bus, { t: t + 0.02 + i * 0.006, f0: seal[i], f1: seal[i] * 0.985, dur: 0.2 + 0.04 * i, peak: (0.12 - 0.022 * i) * vel, type: i % 2 ? 'triangle' : 'sine', attack: 0.002, pan: pans[i] });
+    }
+  }
+
+  function impactAccents(ac, bus, t, spec, vel) {
+    if (spec.capture) captureLayers(ac, bus, t, Math.max(1, spec.captureLevel), vel);
+    if (spec.promote) promotionLayers(ac, bus, t, vel);
+    if (spec.check > 0) checkLayers(ac, bus, t, spec.check, vel);
+  }
+
+  /**
+   * 真实音频主体（file 方案）。只在 play() 确认开播后回调 onStarted，
+   * 让装饰层跟随真实主体；失败/被拦 → 什么都不合成（保持旧契约）。
+   */
+  function playImpactFile(path, rate, volume, onStarted) {
+    let a;
+    try { a = new global.Audio(encodeURI(path)); } catch (_) { return false; }
+    a._tdSfx = true;
+    try {
+      a.volume = volume;
+      if (rate) a.playbackRate = rate;
+    } catch (_) { /* ignore */ }
+    let settled = false;
+    const fail = () => { settled = true; };
+    a.onerror = fail;
+    let p;
+    try { p = a.play(); } catch (_) { settled = true; return false; }
+    const started = () => {
+      if (settled) return;
+      settled = true;
+      try { if (typeof onStarted === 'function') onStarted(); } catch (_) { /* ignore */ }
+    };
+    if (p && typeof p.then === 'function') {
+      p.then(started).catch(fail);
+    } else {
+      if (settled) return false;
+      started();
+      return true;
+    }
+    return true;
+  }
+
+  function scheduleImpact(ac, spec) {
+    if (!ac || ac.state !== 'running' || !impactAudible()) return false;
+    const bus = ensureSfxBus(ac);
+    const now = nowMs();
+    impactTimes = impactTimes.filter((x) => now - x < CHOKE_WINDOW_MS);
+    const pressure = impactTimes.length;
+    const vel = pressure >= 5 ? 0.64 : pressure >= 2 ? 0.84 : 1;   // 快速走子时整体略收
+    const sparse = pressure >= 7;                                  // 极密时只留主体，避免糊成噪音墙
+    impactTimes.push(now);
+    const t = (ac.currentTime || 0) + 0.006;
+    const v = variant('soundMove');
+    if (typeof v === 'string' && v.indexOf('file:') === 0) {
+      const rate = spec.drop ? 0.94 : spec.capture ? 0.88 : spec.promote ? 1.06 : 1;
+      playImpactFile('sound/' + v.slice(5) + '.mp3', rate, 0.85, () => {
+        if (sparse || ac.state !== 'running') return;
+        // 真实主体开播后 ~4ms 再叠装饰层：贴合但不拖后
+        impactAccents(ac, bus, (ac.currentTime || 0) + 0.004, spec, vel);
+      });
+      return true;
+    }
+    baseMove(ac, bus, t, spec, vel);
+    if (!sparse) impactAccents(ac, bus, t, spec, vel);
+    return true;
+  }
+
+  /**
+   * 统一走子打击音入口。
+   * @param {string|object} event 见 normalizeImpact；board.js 可直接传 impact 事件对象
+   * @returns {boolean} true=本次已计入并（立即或解锁后）发声；false=静音/被去重/被拦
+   */
+  function playImpact(event) {
+    const spec = normalizeImpact(event);
+    if (!impactAudible()) return false;
+    const at = nowMs();
+    const sig = spec.kind + '|' + (spec.capture ? 1 : 0) + '|' + (spec.promote ? 1 : 0) + '|' + spec.check + '|' + spec.captureLevel;
+    if (spec.id) {
+      if (spec.id === lastImpactId) return false;          // 同一个 board 事件的重放
+      lastImpactId = spec.id;
+    } else if (sig === lastImpactSig && at - lastImpactAt < DEDUPE_MS) {
+      return false;                                        // 同形态的贴脸重复（UI 反馈 + 自动触发撞车）
+    }
+    lastImpactSig = sig;
+    lastImpactAt = at;
+
+    const ac = ensureCtx();
+    if (!ac) return false;
+    if (ac.state === 'running') return scheduleImpact(ac, spec);
+
+    // 上下文未解锁：只保留最新一条，resume 后仍在 RESUME_WAIT_MS 内才播；不排队补放旧声
+    const ticket = { ac, spec, at };
+    pendingImpact = ticket;
+    try {
+      const p = ac.resume();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (pendingImpact !== ticket) return;
+          pendingImpact = null;
+          if (nowMs() - ticket.at <= RESUME_WAIT_MS && ac.state === 'running') scheduleImpact(ac, spec);
+        }).catch(() => { if (pendingImpact === ticket) pendingImpact = null; });
+      }
+    } catch (_) { /* 解锁失败：保持静音 */ }
+    return false;
+  }
+
+  /** 旧入口：落子（新引擎的纯移动形态） */
+  function playMove() { return playImpact('move'); }
+
+  /** 旧入口：吃子（新引擎的吃子形态，带碎金层） */
+  function playCapture() { return playImpact({ kind: 'capture', capture: true }); }
 
   /**
    * 读秒音方案（2026-10-21：默认**无**）。
@@ -405,7 +691,7 @@
    * ⚠️ 契约（Bug5 修）：**必须真的具备降级能力**——文件缺失（404）、格式不支持、
    * 自动播放被拦时，要让调用方回退合成音，而不是"装作播了"。
    * 旧实现的 `const p = a.play(); return true;` 破坏了这个契约：`.catch(()=>{})` 把
-   * reject 吞掉又无条件返回 true，调用方 `if (playMoveFile(...)) return;` 于是**永不回退**，
+   * reject 吞掉又无条件返回 true，调用方 `if (playFileSound(...)) return;` 于是**永不回退**，
    * 结果完全没声音（静默失败，最难查）。
    *
    * 回退触发（两条都要覆盖，不同浏览器走的不一样）：
@@ -444,18 +730,6 @@
     }
     if (p && typeof p.catch === 'function') p.catch(fallback);
     return true;
-  }
-
-  /**
-   * 落子/吃子的真实音频方案：`file:<名字>` → `sound/<名字>.mp3`。
-   * @param {number} rate 播放速率（吃子 <1 = 更沉）
-   * @param {Function} [onFail] 真实音频失败时的回退（合成音）
-   * @returns {boolean} 是否已用真实音频顶上（false 时调用方需立刻回退合成音）
-   */
-  function playMoveFile(rate, onFail) {
-    const v = variant('soundMove');
-    if (typeof v !== 'string' || v.indexOf('file:') !== 0) return false;
-    return playFileSound('sound/' + v.slice(5) + '.mp3', { volume: 0.9, rate: rate || 1 }, onFail);
   }
 
   // ==================================================================
@@ -879,6 +1153,7 @@
   function setEnabled(on) {
     if (global.Settings) { global.Settings.set('sound', !!on); return; }
     enabled = !!on;
+    if (!enabled) pendingImpact = null;
     try { localStorage.setItem(SOUND_KEY, enabled ? 'on' : 'off'); } catch (_) {}
   }
 
@@ -889,6 +1164,7 @@
    */
   function applyEnabled(on) {
     enabled = !!on;
+    if (!enabled) pendingImpact = null;   // 静音：丢弃尚未解锁补播的那一条
   }
 
   function isEnabled() { return enabled; }
@@ -1017,6 +1293,8 @@
 
   global.Sound = {
     playMove, playCapture, playByoyomi, playStart, playEnd,
+    // 统一打击音（2026-12-27）：落子/打子/吃子/升变/将军分级
+    playImpact, normalizeImpact, impactAudible,
     playMinuteWarning, playByoyomiMark,
     variant, setByoyomiVariant, setBoardSkin,
     // 读秒语音包（2026-10-12）：报时决策 + 播报 + manifest 加载

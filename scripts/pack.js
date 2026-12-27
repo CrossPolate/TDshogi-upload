@@ -34,6 +34,7 @@ const FILES = [
   'freeboard.js',
   'portrait.js',
   'anime.js',
+  'stage.js',
   'router.js',
   'home.js',
   'lobby.js',

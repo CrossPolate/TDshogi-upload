@@ -103,7 +103,7 @@
       </div>
 
       <!-- 身份卡 -->
-      <div class="card profile-head">
+      <div class="card profile-head" id="profileHead">
         <div class="profile-avatar" id="avatar" title="点击更换头像" style="cursor:pointer;">棋</div>
         <div style="flex:1;">
           <div style="font-size:24px;font-weight:800;font-family:var(--font-serif);" id="pName">无名棋士</div>
@@ -245,7 +245,7 @@
 
         <!-- 未登录：引导（不发任何请求） -->
         <div id="itemsGuest" style="display:none;padding:28px 24px;font-size:13px;color:var(--text-dim);line-height:1.9;">
-          登录后可用道具 / 装扮：头像、BGM、对战立绘、棋子与棋盘皮肤。
+          登录后可用道具 / 装扮：角色、头像、名片背景、BGM、棋子与棋盘皮肤。
           请在上方「🔐 账号」处注册或登录（游客无道具）。
         </div>
 
@@ -286,7 +286,7 @@
                 <button class="shop-tab" data-cat="character" type="button">角色</button>
                 <button class="shop-tab" data-cat="avatar" type="button">头像</button>
                 <button class="shop-tab" data-cat="bgm" type="button">BGM</button>
-                <button class="shop-tab" data-cat="sprite" type="button">立绘</button>
+                <button class="shop-tab" data-cat="namecard" type="button">名片背景</button>
                 <button class="shop-tab" data-cat="pieces" type="button">棋子</button>
                 <button class="shop-tab" data-cat="board" type="button">棋盘</button>
                 <button class="shop-tab" data-cat="byoyomi" type="button">读秒音</button>
@@ -473,10 +473,20 @@
         }
       });
 
+      // 登录 / 登出 / 换号：视觉装扮（皮肤属性、名片背景）与 BGM 三轨都按新身份重新加载
+      function refreshIdentityAppearance() {
+        if (global.ProfileItems && typeof global.ProfileItems.refreshSkinAppearance === 'function') {
+          global.ProfileItems.refreshSkinAppearance();
+        }
+        if (global.Sound && typeof global.Sound.initFromServer === 'function') global.Sound.initFromServer();
+      }
+
       function applySession(token, name, flash) {
         localStorage.setItem(SESSION_KEY, token);
         guest = { id: token, name };
         global.NAV.saveGuest(guest);
+        // 登录 / 换号后立即刷新棋盘棋子皮肤属性与名片背景（跨页面 SPA 切换也生效）
+        refreshIdentityAppearance();
         renderAccountUI();
         // ⚠️ 2026-10-02 体验修复：成功提示改为 reload 后展示（此前先 toast 再 reload，
         // 消息被刷新立刻吞掉，用户以为没成功）。用 sessionStorage 跨越重挂传递。
@@ -554,6 +564,7 @@
         // 重置为新的游客身份（**新 id** 才会让 nav.js 的 storage 同步判定为"身份变更"）
         const fresh = { id: global.NAV.genId(), name: global.NAV.randomName() };
         global.NAV.saveGuest(fresh);
+        refreshIdentityAppearance();
         // ⚠️ 登出提示同样跨重挂保留（否则「已退出登录」永远看不到）；文案点明已切回游客身份
         window.sessionStorage.setItem('tdshogi_flash', '已退出登录，已切换为游客身份');
         // SPA：同 applySession——以新游客身份重连 WS 后重挂当前 View，不整页 reload
@@ -589,6 +600,7 @@
         localStorage.removeItem(SESSION_KEY);
         const fresh = { id: global.NAV.genId(), name: global.NAV.randomName() };
         global.NAV.saveGuest(fresh);
+        refreshIdentityAppearance();
         window.sessionStorage.setItem('tdshogi_flash', '已退出所有设备');
         guest = fresh;
         if (api.reconnectAs) api.reconnectAs(fresh.id);
@@ -784,6 +796,10 @@
           renderEloChart(p.history || []);
           renderRecords(data.records || []);
           renderHonors(data.honors);
+          // 个人名片背景（独立装扮槽 namecard）：本人与他人视图都用服务端下发的 URL 实际渲染
+          if (global.ProfileItems && typeof global.ProfileItems.writeNamecard === 'function') {
+            global.ProfileItems.writeNamecard(data.namecard);
+          }
           if (!isSelf) {
             // 看别人时，头部显示的必须是被查看者的名字（页面初始渲染的是"我"的名字）
             const name = data.name || '无名棋士';
@@ -904,14 +920,33 @@
           const result = r.result === 'b' ? '先手胜' : r.result === 'w' ? '后手胜' : (r.resultDetail || '和棋');
           const iWon = mineIsB ? r.result === 'b' : r.result === 'w';
           const cls = iWon ? 'result-win' : 'result-lose';
+          // 概览接口返回的是轻量摘要（含 moveCount，不含完整 moves 数组）；
+          // 旧调用可能只带 moves，故两者兜底，避免最近对局恒显示“0 手”。
+          const moveCount = typeof r.moveCount === 'number'
+            ? r.moveCount
+            : (Array.isArray(r.moves) ? r.moves.length : 0);
           return `
-        <div class="record-item"${r.id ? ` data-href="review.html?id=${encodeURIComponent(r.id)}"` : ''}>
+        <div class="record-item"${r.id ? ` role="link" tabindex="0" data-href="review.html?id=${encodeURIComponent(r.id)}"` : ''}>
           <div style="font-size:13px;">${esc(names[0])} vs ${esc(names[1])} <span style="color:var(--text-dim);font-size:11px;">（${isSelf ? '我执' : '执'}${mineIsB ? '先' : '后'}手）</span></div>
           <div class="r-result ${cls}">${iWon ? '胜' : (r.result === '-' ? '和' : '负')} · ${esc(result)}</div>
-          <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">${(r.moves || []).length} 手 · ${I18N.fmt(r.createdAt)}</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">${moveCount} 手 · ${I18N.fmt(r.createdAt)}</div>
         </div>
       `;
         }).join('');
+      }
+
+      // 最近对局条目可 Tab 聚焦：回车 / 空格进入复盘（复用 data-href 的点击委托，导航只走一条路）。
+      // 中文输入法组合中的回车/空格不触发（与 records-console.js / gallery.js 同口径）。
+      const recentBox = $('recentRecords');
+      if (recentBox) {
+        on(recentBox, 'keydown', (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          const item = e.target && e.target.closest && e.target.closest('.record-item[data-href]');
+          if (!item) return;
+          e.preventDefault();
+          item.click();
+        });
       }
 
       // ⚠️ 这里曾**重复声明**了一个 `esc()`（文件上方已有）。函数声明在同一作用域里

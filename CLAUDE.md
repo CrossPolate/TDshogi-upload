@@ -1,5 +1,7 @@
 # TDShogi 维护说明
 
+接手先读 [AGENTS.md](AGENTS.md) 和 [设计目录](design/README.md)，按完整用户流程检查关联模块。只同步 Upload 仓库。
+
 在线将棋对战平台。Node 22+（见 `.nvmrc`），Express + ws 单进程，SQLite；前端原生 JS 单页应用。
 功能与环境变量见 `README.md`，部署见 `DEPLOY.md`。
 

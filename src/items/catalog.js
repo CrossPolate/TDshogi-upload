@@ -28,9 +28,11 @@ const { readJson, writeJson } = require('../storage');
 // ⚠️ 2026-10-03 新功能：道具系统骨架 —— 装备槽位（顺序即前端展示顺序）
 // ⚠️ 2026-10-08：BGM 拆成三槽（菜单/开局/终盘），对应三轨 BGM。
 // ⚠️ 2026-10-21：默认装备已清空；所有装扮由管理员上架、玩家自行装备。
-const SLOTS = ['character', 'avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
+// 2026-12-27：角色与出战立绘统一（不再单独装备 sprite）；新增独立「名片背景」槽 namecard。
+const SLOTS = ['character', 'avatar', 'namecard', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'pieces', 'board', 'byoyomi'];
 /** 商品 type（BGM 商品统一 type='bgm'，装备到三个 bgm-* 任一槽） */
-const ITEM_TYPES = ['character', 'avatar', 'bgm', 'sprite', 'pieces', 'board', 'byoyomi'];
+// sprite 仅保留给旧扩展包/旧外置目录解析（没有槽位、不会出现在玩家目录/装扮页），新商品不再提供立绘类型。
+const ITEM_TYPES = ['character', 'avatar', 'namecard', 'bgm', 'sprite', 'pieces', 'board', 'byoyomi'];
 const BGM_SLOTS = ['bgm-menu', 'bgm-game', 'bgm-endgame'];
 const RARITIES = ['N', 'R', 'SR'];
 /** synth = 程序合成音（仅为兼容旧外置数据保留；新商品请上传真实音频） */
@@ -78,6 +80,11 @@ const DEFAULT_BGM_EQUIP = {};
 /**
  * 默认内置免费角色（所有游客与正式用户默认持有，price: null）。
  * 后续新角色由管理员在后台以 type='character'、price>0 上架售卖（写入 data/items-catalog.json）。
+ *
+ * 2026-12-27：角色立绘统一使用透明底 WebP（/img/anime/<name>.webp，不再另选 sprite 立绘）；
+ * 同时内置免费棋盘 / 棋子皮肤各两款与两款免费名片背景，保证新账号开箱即可换装。
+ * `skin` 是稳定的前端皮肤键（写入 html 的 data-board-skin / data-piece-skin），
+ * 与商品 id 解耦，方便后台用同 id 覆盖素材而不改变 CSS 选择器。
  */
 const DEFAULT_CHARACTER_ID = 'char_koharu';
 const DEFAULT_ITEMS = [
@@ -88,7 +95,7 @@ const DEFAULT_ITEMS = [
     desc: '天锻道场的见习少女，性格温柔元气，常伴棋士左右。',
     rarity: 'R',
     price: null,
-    asset: { kind: 'image', value: '/img/anime/koharu.jpg' },
+    asset: { kind: 'image', value: '/img/anime/koharu.webp' },
     character: {
       title: '天锻道场见习生',
       subtitle: '温柔元气 · 道场向导',
@@ -118,7 +125,7 @@ const DEFAULT_ITEMS = [
     desc: '擅长居飞车速攻的冷峻棋士，落子干脆凌厉。',
     rarity: 'R',
     price: null,
-    asset: { kind: 'image', value: '/img/anime/rin.jpg' },
+    asset: { kind: 'image', value: '/img/anime/rin.webp' },
     character: {
       title: '苍穹居飞车棋士',
       subtitle: '冷峻凌厉 · 速攻派',
@@ -148,7 +155,7 @@ const DEFAULT_ITEMS = [
     desc: '夕山神社的狐耳巫女，执子从容优雅，终盘读秒沉静如水。',
     rarity: 'SR',
     price: 800,
-    asset: { kind: 'image', value: '/img/anime/shiratsuyu.jpg' },
+    asset: { kind: 'image', value: '/img/anime/shiratsuyu.webp' },
     character: {
       title: '夕山神社巫女',
       subtitle: '典雅神秘 · 终盘沉稳',
@@ -176,7 +183,7 @@ const DEFAULT_ITEMS = [
     desc: '名门出身的振飞车天才大小姐，手执金扇，棋风华丽大胆。',
     rarity: 'SR',
     price: 800,
-    asset: { kind: 'image', value: '/img/anime/kaede.jpg' },
+    asset: { kind: 'image', value: '/img/anime/kaede.webp' },
     character: {
       title: '红叶振飞车大小姐',
       subtitle: '华丽张扬 · 振飞车派',
@@ -204,7 +211,7 @@ const DEFAULT_ITEMS = [
     desc: '以精准诘将棋闻名的终盘智将，温润儒雅却招招致命。',
     rarity: 'SR',
     price: 1200,
-    asset: { kind: 'image', value: '/img/anime/suisen.jpg' },
+    asset: { kind: 'image', value: '/img/anime/suisen.webp' },
     character: {
       title: '月下终盘棋士',
       subtitle: '冷静缜密 · 终盘智将',
@@ -224,6 +231,72 @@ const DEFAULT_ITEMS = [
         draw: '彼此毫无破绽，真是令人愉快的和局。',
       },
     },
+  },
+  {
+    id: 'avatar_crane', type: 'avatar', name: '月下鹤', desc: '月白纸鹤，松青底。', rarity: 'N', price: null,
+    asset: { kind: 'image', value: '/img/avatar-crane.svg' },
+  },
+  {
+    id: 'avatar_maple', type: 'avatar', name: '朱枫', desc: '秋山朱枫，金箔底。', rarity: 'N', price: null,
+    asset: { kind: 'image', value: '/img/avatar-maple.svg' },
+  },
+  {
+    id: 'board_kaya',
+    type: 'board',
+    name: '榧木棋盘',
+    desc: '温润榧木纹理，经典道场配色。',
+    rarity: 'N',
+    price: null,
+    skin: 'kaya',
+    asset: { kind: 'glyph', value: 'kaya' },
+  },
+  {
+    id: 'board_sumi',
+    type: 'board',
+    name: '墨染棋盘',
+    desc: '深墨如夜，落子似星。',
+    rarity: 'N',
+    price: null,
+    skin: 'sumi',
+    asset: { kind: 'glyph', value: 'sumi' },
+  },
+  {
+    id: 'pieces_kinki',
+    type: 'pieces',
+    name: '金棋楷书',
+    desc: '经典金棋楷书棋子图集。',
+    rarity: 'N',
+    price: null,
+    skin: 'kinki',
+    asset: { kind: 'image', value: '/pieces/kinki.png' },
+  },
+  {
+    id: 'pieces_ryoko',
+    type: 'pieces',
+    name: '绫子棋子',
+    desc: '清雅备用字体棋子图集。',
+    rarity: 'N',
+    price: null,
+    skin: 'ryoko',
+    asset: { kind: 'image', value: '/pieces/ryoko.png' },
+  },
+  {
+    id: 'namecard_evening',
+    type: 'namecard',
+    name: '暮色将棋',
+    desc: '夕阳与王将的名片背景。',
+    rarity: 'N',
+    price: null,
+    asset: { kind: 'image', value: '/img/evening.webp' },
+  },
+  {
+    id: 'namecard_hero',
+    type: 'namecard',
+    name: '金光落子',
+    desc: '光束中落下的金步，霸气名片背景。',
+    rarity: 'N',
+    price: null,
+    asset: { kind: 'image', value: '/img/hero-shogi.jpg' },
   },
 ];
 
@@ -370,6 +443,12 @@ function normalizeItem(raw) {
     }
     if (Object.keys(ch).length) out.character = ch;
   }
+  // 棋盘 / 棋子皮肤的稳定键（写入 html data-* 属性，CSS 按此选择器换肤）。
+  // 内置项显式给出；外置旧数据缺省时由 items/index.js 按素材路径兜底推导。
+  if (type === 'board' || type === 'pieces') {
+    const skin = typeof it.skin === 'string' ? it.skin.trim().toLowerCase() : '';
+    if (/^[a-z0-9][a-z0-9_-]{0,31}$/.test(skin)) out.skin = skin;
+  }
   return out;
 }
 
@@ -431,6 +510,13 @@ function persistExternal(list) {
 function upsertItem(raw) {
   const input = raw && typeof raw === 'object' ? { ...raw } : raw;
   const list = loadRawExternal().slice();
+  // 覆盖内置棋盘/棋子（或旧外置项）时，请求若没带 skin 键则沿用当前生效的键：
+  // 后台编辑表单不暴露 skin，直接丢字段会让 data-board-skin / data-piece-skin 退化，CSS 失配。
+  if (input && input.id && input.skin === undefined
+    && (input.type === 'board' || input.type === 'pieces')) {
+    const prev = getCatalog().find((x) => x && x.id === input.id);
+    if (prev && prev.skin) input.skin = prev.skin;
+  }
   const idx = input && input.id
     ? list.findIndex((x) => x && typeof x === 'object' && String(x.id) === String(input.id))
     : -1;

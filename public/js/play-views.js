@@ -79,6 +79,7 @@ function renderPlayerBars(st) {
   const oppDisconnected = opp && opp.connected === false && st.status === 'PLAYING';
   $('topName').textContent = (opp && opp.name) || (oppSeat === 'b' ? '先手' : '後手');
   $('topName').setAttribute('data-player-id', (opp && opp.id) || ''); // 悬停信息卡
+  if ($('topSeat')) $('topSeat').textContent = oppSeat === 'b' ? '先手' : '後手';
   // 断线文案按“谁在看”和“是不是赛事局”区分：
   //  - 观战者不会“获胜”（此前直接显示“判你获胜”）；
   //  - 赛事局按设计不断线判负（服务端直接跳过宽限计时），不能承诺 60 秒判胜。
@@ -111,11 +112,34 @@ function renderPlayerBars(st) {
     : ((me && me.name) || (mySeatX === 'b' ? '先手' : '後手'));
   $('bottomName').textContent = myName;
   $('bottomName').setAttribute('data-player-id', (me && me.id) || '');
+  if ($('bottomSeat')) $('bottomSeat').textContent = mySeatX === 'b' ? '先手' : '後手';
   $('bottomRating').textContent = me ? playerMeta(me) : '';
   $('bottomPlayerBar').classList.toggle('active', st.turn === mySeatX);
   // 头像同理：只有对局者才回退到本地头像，观战者不能用观众头像冒充选手
   const myAvatar = (me && me.avatar) || (ctx.isPlayer && guest ? guest.avatar : null);
   setAv('bottomAvatar', myAvatar, myName);
+
+  // 角色：只读 character 元数据（名称 / 称号）写到棋手栏小字，不渲染立绘；
+  // 头像与角色解耦（上方 setAv 只使用账号头像）。服务端尚未下发 character 时,
+  // 对局者用本地装备角色作只读回退；观战者不臆测选手角色。
+  const S = global.Stage;
+  const A = global.Anime;
+  if (S && typeof S.fillCharacter === 'function') {
+    const localOn = S.charactersEnabled && S.charactersEnabled();
+    const charFor = (p, seat) => {
+      if (ctx.isPlayer && seat === ctx.mySeat && localOn && A) return A.activeChar();
+      if (p && p.character) return p.character;
+      if (!ctx.isPlayer || !localOn || !A) return null;
+      return seat === ctx.mySeat ? A.activeChar() : A.opponentChar();
+    };
+    S.fillCharacter($('topChar'), charFor(opp, oppSeat));
+    S.fillCharacter($('bottomChar'), charFor(me, mySeatX));
+    // 宽屏两侧透明角色：左 = 先手（b），右 = 后手（w）。优先 state.players[seat].character.portrait，
+    // 回退 sprite.value；无素材则隐藏该侧。绝不用角色图充当头像（头像见上方 setAv）。
+    if (typeof S.setFlanks === 'function') {
+      S.setFlanks($('playPage'), { b: charFor(players.b, 'b'), w: charFor(players.w, 'w') });
+    }
+  }
 }
 
 /**
@@ -134,8 +158,8 @@ function scrollBoardIntoViewOnce() {
   // 屏幕矮的手机放不下房间信息栏：横屏直接对齐棋盘，竖屏从对手玩家栏开始，双方棋钟都留在屏内
   const { innerWidth: vw, innerHeight: vh } = window;
   let id = 'roomTop';
-  if (vh <= 520 && vw > vh) id = 'spriteStage';
-  else if (vh <= 700 && vw <= 640) id = 'topPlayerBar';
+  if (vh <= 520 && vw > vh) id = 'boardContainer';
+  else if (vw <= 640) id = 'topPlayerBar';
   const el = $(id) || $('boardContainer');
   if (!el) return;
   const t = setTimeout(() => {
@@ -258,6 +282,7 @@ function render(state) {
     $('btnRematch').style.display = (ctx.isPlayer && !isTournament) ? 'inline' : 'none';
     $('bannerRematch').style.display = (ctx.isPlayer && !isTournament) ? 'inline' : 'none';  // 观战者/赛事局不可点再来一局
   } else {
+    resultShown = false;
     $('banner').classList.remove('show');
     $('btnRematch').style.display = 'none';
   }
@@ -281,7 +306,7 @@ function renderMoveList(st) {
   const moves = st.moves || [];
   const kif = st.movesKif || [];
   if (!moves.length) {
-    el.innerHTML = '<div style="color:var(--text-dim);font-size:12px;">尚未走子</div>';
+    el.innerHTML = '<div class="stage-moves-empty">尚未走子</div>';
     return;
   }
   // 每手耗时（KIF 消費時間/累計時間样式）
@@ -301,7 +326,7 @@ function renderMoveList(st) {
     // （防御完全空转）。改为调用真实存在的 `UI.esc`。
     const escFn = (global.UI && global.UI.esc) || ((x) => String(x));
     const safeLabel = escFn(label);
-    return `<div class="move-row"><span class="no">${i + 1}</span><span>${player} ${safeLabel}${timeTxt}</span></div>`;
+    return `<div class="move-row stage-move"><span class="no">${i + 1}</span><span>${player} ${safeLabel}${timeTxt}</span></div>`;
   }).join('');
   el.scrollTop = el.scrollHeight;
 }
@@ -401,6 +426,15 @@ function refreshActionGuards() {
   });
   const rep = $('btnReportSubmit');
   if (rep) rep.disabled = !online;
+  // 棋盘下方统一操作区：只有存在可用主操作时才显示（观战中 / 赛事终局不占位）
+  const dock = $('stageDock');
+  if (dock) {
+    const anyVisible = ['btnResign', 'btnDeclare', 'btnRematch'].some((id) => {
+      const b = $(id);
+      return !!(b && b.style.display !== 'none' && !b.hidden);
+    });
+    dock.hidden = !anyVisible;
+  }
 }
 function requestRematch() {
   if (rematchRequested) return;
@@ -444,7 +478,10 @@ bind($('btnViewpoint'), 'click', () => {
   else if (ctx.fb) ctx.fb.setViewpoint(ctx.spectatorViewpoint);
 });
 
+let resultShown = false;
 function showResult(st) {
+  if (resultShown) return;
+  resultShown = true;
   const names = st.players || {};
   const bName = (names.b && names.b.name) || '先手';
   const wName = (names.w && names.w.name) || '後手';

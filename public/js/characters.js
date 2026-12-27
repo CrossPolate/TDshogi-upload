@@ -22,7 +22,7 @@
       <div>
         <div class="anime-panel-kicker" aria-hidden="true">CHARACTER DORM &nbsp; / &nbsp; 寮舎</div>
         <h1 class="char-dorm-title">角色寮</h1>
-        <p class="char-dorm-sub">切换大厅看板娘与对局出战角色；新上架角色可在此预览并解锁。</p>
+        <p class="char-dorm-sub">选择陪伴你进入大厅与棋局的角色。头像、名片和棋具可在<a href="profile.html#items">个人装扮</a>中单独更换。</p>
       </div>
       <div class="char-dorm-wallet" id="charDormWallet">
         <span class="char-wallet-pill" id="charWalletPill">加载中…</span>
@@ -45,7 +45,7 @@
 
       <aside class="char-detail card" id="charDetail">
         <div class="char-detail-art">
-          <img id="charDetailImg" src="/img/anime/koharu.jpg" alt="角色立绘">
+          <img id="charDetailImg" src="/img/anime/koharu.webp" alt="角色立绘">
           <div class="char-detail-vignette"></div>
           <div class="char-detail-badges">
             <span class="char-rarity-tag" id="charDetailRarity">R</span>
@@ -196,7 +196,7 @@
           if (isEq) {
             actions.innerHTML = '<button type="button" class="btn btn-ghost btn-lg char-act-btn" disabled>✓ 当前看板娘 / 出战中</button>';
           } else if (cur.owned) {
-            actions.innerHTML = `<button type="button" class="btn btn-primary btn-lg char-act-btn" data-act="equip" ${busy ? 'disabled' : ''}>设为看板娘并出战</button>`;
+            actions.innerHTML = `<button type="button" class="btn btn-primary btn-lg char-act-btn" data-act="equip" ${busy ? 'disabled' : ''}>设为当前角色并出战</button>`;
           } else if (cur.limited) {
             actions.innerHTML = '<button type="button" class="btn btn-ghost btn-lg char-act-btn" disabled>限定角色 · 活动或兑换码获取</button>';
           } else if (!roster.loggedIn) {

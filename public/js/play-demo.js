@@ -66,6 +66,13 @@
     return index + ':' + (demoInfo ? demoInfo.moves.length : 0) + ':' + (demoInfo ? demoInfo.baseIndex : 0);
   }
 
+  /** 同步舞台模式标识：进入感想战 → 'demo'，退出 → 'play'（未加载 stage.js 时静默跳过） */
+  function setStageMode(mode) {
+    try {
+      if (window.Stage && typeof window.Stage.setMode === 'function') window.Stage.setMode(mode);
+    } catch (_) { /* 舞台只是外壳，失败不影响推演 */ }
+  }
+
   function enterDemo(st) {
     // 终局分支会在 api.on('state') 里 enterDemo 后直接 return（不跑 render），
     // 所以玩家栏必须在这里补渲染一次，否则重进者永远看不到双方名字与 id
@@ -89,6 +96,7 @@
     demoInfo = st.demo || { moves: [], kif: [], baseIndex: (getState().moves || []).length, baseCount: (getState().moves || []).length, legalTargetsBySq: {}, legalMoves: [], turn: 'b', demonstratorSeat: null, demonstratorName: null };
     demoCursor = demoEdge();
     if ($('demoBar')) $('demoBar').style.display = 'flex';
+    setStageMode('demo');
     applyDemoMode();
     // 进入终局时 views.render() 在感想战分支直接 return，不会调用普通 renderMoveList；
     // 此前这里漏了 renderDemoMoveList()，导致终局后的棋谱列表停留在旧内容（甚至为空），
@@ -109,6 +117,7 @@
     demoLegalCache = {};
     demoLegalReqKeys = {};
     if ($('demoBar')) $('demoBar').style.display = 'none';
+    setStageMode('play');
   }
 
   function ensureOriginalPositions() {
@@ -186,16 +195,16 @@
       const timeTxt = (spent || cum) ? ' (' + Math.floor(spent / 60) + ':' + String(spent % 60).padStart(2, '0') + '/' + Math.floor(cum / 3600) + ':' + Math.floor((cum % 3600) / 60) + ':' + String(cum % 60).padStart(2, '0') + ')' : '';
       // ⚠️ 2026-10-02 审查 P3：div 不能把整段属性串 style="…" 拼进已有 style 里（会产出畸形
       // style="…" style="…"）；这里只拼「值」。span 那处本就是独立属性、可继续用 style 串。
-      html.push('<div class="move-row' + cur + '" data-no="' + no + '" style="cursor:pointer;' + (off ? 'color:var(--text-dim);opacity:.55;' : '') + '"><span class="no">' + no + '</span><span' + (off ? style : '') + '>' + mark + ' ' + escHtml(kifAll[no - 1] || (state.moves || [])[no - 1] || '') + timeTxt + '</span></div>');
+      html.push('<div class="move-row stage-move' + cur + '" data-no="' + no + '" style="cursor:pointer;' + (off ? 'color:var(--text-dim);opacity:.55;' : '') + '"><span class="no">' + no + '</span><span' + (off ? style : '') + '>' + mark + ' ' + escHtml(kifAll[no - 1] || (state.moves || [])[no - 1] || '') + timeTxt + '</span></div>');
     }
     for (let i = 0; i < demoInfo.moves.length; i++) {
       const no = bi + i + 1;
       const mark = no % 2 === 1 ? '▲' : '△';
       const cur = demoCursor === no ? ' current' : '';
       const live = no === demoEdge() ? ' 🎤' : '';
-      html.push('<div class="move-row' + cur + '" data-no="' + no + '" style="cursor:pointer;color:var(--gold-light);"><span class="no">' + no + '</span><span>' + mark + ' ' + escHtml(demoInfo.kif[i] || demoInfo.moves[i]) + live + '</span></div>');
+      html.push('<div class="move-row stage-move' + cur + '" data-no="' + no + '" style="cursor:pointer;color:var(--gold-light);"><span class="no">' + no + '</span><span>' + mark + ' ' + escHtml(demoInfo.kif[i] || demoInfo.moves[i]) + live + '</span></div>');
     }
-    el.innerHTML = html.join('');
+    el.innerHTML = html.join('') || '<div class="stage-moves-empty">尚未走子</div>';
     el.querySelectorAll('.move-row').forEach((row) => {
       row.addEventListener('click', () => {
         demoCursor = Math.min(parseInt(row.dataset.no, 10), demoEdge());
@@ -213,7 +222,6 @@
     const fb = getFb();
     const seatInfo = getSeat();
     const mySeat = seatInfo.mySeat;
-    const isPlayer = seatInfo.isPlayer;
     const seat = demoInfo ? demoInfo.demonstratorSeat : null;
     const name = demoInfo ? demoInfo.demonstratorName : null;
     const amDemo = !!mySeat && seat === mySeat;
@@ -237,7 +245,6 @@
     $('btnFreeMode').style.display = amDemo ? 'inline-block' : 'none';
     $('btnFreeMode').textContent = freeMode ? '🧑‍🔧 退出自由摆棋' : '✋ 自由摆棋';
     $('btnDemoLatest').style.display = (demoCursor < demoEdge()) ? 'inline-block' : 'none';
-    $('btnDemoRematch').style.display = isPlayer ? 'inline-block' : 'none';
     const turn = demoInfo ? (demoInfo.turn || 'b') : 'b';
     const turnHint = $('turnHint');
     if (turnHint) turnHint.textContent = turn === 'b' ? '当前轮到 先手▲' : '当前轮到 後手△';
@@ -335,12 +342,14 @@
       el.addEventListener('click', fn);
       teardown.push(() => el.removeEventListener('click', fn));
     };
-    bind($('btnDemoClaim'), () => api.send({ type: 'demo_claim' }));
+    bind($('btnDemoClaim'), () => {
+      $('banner')?.classList.remove('show');
+      api.send({ type: 'demo_claim' });
+    });
     bind($('btnDemoTransfer'), () => api.send({ type: 'demo_transfer' }));
     bind($('btnDemoUndo'), () => api.send({ type: 'demo_undo' }));
     bind($('btnDemoClear'), () => { if (confirm('清空全部推演手，回到本谱终局局面？')) api.send({ type: 'demo_reset' }); });
     bind($('btnDemoLatest'), () => { demoCursor = demoEdge(); applyDemoMode(); updateDemoUI(); });
-    bind($('btnDemoRematch'), () => { api.send({ type: 'rematch' }); toast('已请求再来一局，等待对方同意…'); });
     bind($('btnFreeMode'), () => {
       if (!getFb()) return;
       freeMode = !freeMode;

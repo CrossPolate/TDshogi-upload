@@ -7,6 +7,139 @@
 (function (global) {
   'use strict';
 
+  // ==================================================================
+  // 棋盘 / 棋子皮肤属性（2026-12-27）
+  //
+  // 约定：`html[data-board-skin="kaya|sumi|<物品 skin 键>"]`、
+  //       `html[data-piece-skin="kinki|ryoko|<物品 skin 键>"]`；
+  //       未装备 / 卸下 / 失效时**移除属性**（不写空串），CSS 回退基础样式。
+  // 皮肤键来自服务端 appearance / 快照的 `skin` 字段，前端不自行发明业务规则；
+  // 启动时由本模块兜底拉一次 `/api/items/bgm-roles`，保证任意页面刷新后也生效
+  // （实时换装由 applyAppearanceFromEquipped 写入，不依赖重新加载）。
+  // ==================================================================
+  const SKIN_ATTRS = [['boardSkin', 'data-board-skin'], ['pieceSkin', 'data-piece-skin']];
+
+  function normalizeSkinToken(value) {
+    const s = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) ? s : '';
+  }
+
+  /** 把皮肤键写入/移除 html 属性；非法或空值一律视为“未装备”。 */
+  function writeSkinAttr(attr, value) {
+    const doc = global.document;
+    const root = doc && doc.documentElement;
+    if (!root || typeof root.setAttribute !== 'function') return;
+    const token = normalizeSkinToken(value);
+    try {
+      if (token) root.setAttribute(attr, token);
+      else root.removeAttribute(attr);
+    } catch (_) { /* 老浏览器忽略 */ }
+  }
+
+  /** 个人名片背景：把当前装备的站内图片 URL 写到 #profileHead 的 CSS 变量（换下/卸下即清除）。 */
+  function writeNamecard(url) {
+    const doc = global.document;
+    const head = doc && typeof doc.getElementById === 'function' ? doc.getElementById('profileHead') : null;
+    if (!head || !head.style) return;
+    const v = typeof url === 'string' ? url.trim() : '';
+    const safe = (v.charAt(0) === '/' && v.charAt(1) !== '/' && v.length > 1)
+      ? v.replace(/["\\\n\r)]/g, '')
+      : '';
+    try {
+      if (safe) {
+        head.classList.add('has-namecard');
+        head.style.setProperty('--namecard-bg', `url("${safe}")`);
+        head.setAttribute('data-namecard', 'on');
+      } else {
+        head.classList.remove('has-namecard');
+        head.style.removeProperty('--namecard-bg');
+        head.removeAttribute('data-namecard');
+      }
+    } catch (_) { /* 老浏览器忽略 */ }
+  }
+
+  /** 应用服务端 appearance 的皮肤键（只处理 data-*；图集/纹理/音频仍由 Sound 负责）。 */
+  function applySkinAppearance(ap) {
+    if (!ap || typeof ap !== 'object') return;
+    for (const [key, attr] of SKIN_ATTRS) {
+      if (key in ap) writeSkinAttr(attr, ap[key]);
+    }
+  }
+
+  /** 从快照里的目录项推导皮肤键：优先服务端 `skin`，旧数据按素材值兜底。 */
+  function itemSkinToken(it) {
+    if (!it || (it.type !== 'board' && it.type !== 'pieces')) return '';
+    const explicit = normalizeSkinToken(it.skin);
+    if (explicit) return explicit;
+    const a = it.asset && typeof it.asset === 'object' ? it.asset : {};
+    if (typeof a.value !== 'string') return '';
+    if (a.kind === 'glyph') return normalizeSkinToken('item-' + a.value);
+    const file = a.value.split(/[?#]/)[0].split('/').pop() || '';
+    const base = file.replace(/\.[a-z0-9]+$/i, '').replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    return normalizeSkinToken('item-' + base);
+  }
+
+  /** 当前登录身份（账号 id）——与 Sound.initFromServer 读取同一来源。 */
+  function currentAccountToken() {
+    try {
+      const g = JSON.parse(global.localStorage.getItem('tdshogi_guest') || 'null');
+      if (g && g.id && String(g.id).includes('.')) return String(g.id);
+    } catch (_) { /* 隐私模式 / 无存储 */ }
+    return null;
+  }
+
+  /** 页面加载兜底：拉一次当前外观并写入皮肤属性（失败静默，保留现有属性）。 */
+  function bootSkinAttributes() {
+    if (typeof global.fetch !== 'function') return;
+    const token = currentAccountToken();
+    const headers = { Accept: 'application/json' };
+    if (token) headers['x-account-token'] = token;
+    try {
+      global.fetch('/api/items/bgm-roles', { headers, credentials: 'same-origin' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (token === currentAccountToken() && d && d.ok && d.appearance) applySkinAppearance(d.appearance);
+        })
+        .catch(() => {});
+    } catch (_) { /* 离线 / 老浏览器 */ }
+  }
+
+  /**
+   * 身份切换（登录 / 登出 / 其它标签页换号）后立即刷新外观：
+   *  - 先清掉上一个身份的皮肤属性与名片背景，避免旧账号皮肤残留；
+   *  - 再按 localStorage 里的当前身份重新拉服务端外观（游客得到 null → 保持已清除）。
+   */
+  function refreshSkinAppearance() {
+    global.PIECE_ATLAS_DEFAULT = 'pieces/kinki.png';
+    if (global.Anime) global.Anime.syncRoster();
+    writeSkinAttr('data-board-skin', '');
+    writeSkinAttr('data-piece-skin', '');
+    writeNamecard(null);
+    try {
+      if (global.Sound && typeof global.Sound.setBoardSkin === 'function') global.Sound.setBoardSkin(null);
+      if (global.Sound && typeof global.Sound.setByoyomiVariant === 'function') global.Sound.setByoyomiVariant(null);
+    } catch (_) { /* Sound 未就绪 */ }
+    bootSkinAttributes();
+  }
+
+  /**
+   * 确保 wardrobe.css 已加载（名片背景 / 装扮缩略图样式）。
+   * 正式入口由 app.html 引入；这里兜底：如果页面尚未登记该样式表，动态补一个，
+   * 避免 SPA 首次进入个人页/装扮页时名片背景没有样式。
+   */
+  function ensureWardrobeStylesheet() {
+    const doc = global.document;
+    if (!doc || !doc.head || typeof doc.createElement !== 'function' || typeof doc.querySelector !== 'function') return;
+    try {
+      if (doc.querySelector('link[href*="wardrobe.css"]')) return;
+      const link = doc.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'css/wardrobe.css';
+      link.setAttribute('data-wardrobe-css', '');
+      doc.head.appendChild(link);
+    } catch (_) { /* 老浏览器忽略 */ }
+  }
+
   function init(ctx) {
     const { $, esc, sessionToken, toast, container, td, on, isLoggedIn } = ctx;
 
@@ -32,16 +165,16 @@
         const SLOT_LABELS = {
           character: '角色',
           avatar: '头像',
+          namecard: '名片背景',
           'bgm-menu': '菜单BGM',
           'bgm-game': '开局BGM',
           'bgm-endgame': '终盘BGM',
-          sprite: '立绘',
           pieces: '棋子',
           board: '棋盘',
           byoyomi: '读秒音',
         };
         // 与 src/items/catalog.js 的 SLOTS 顺序一致
-        const SLOTS = ['character', 'avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
+        const SLOTS = ['character', 'avatar', 'namecard', 'board', 'pieces', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'byoyomi'];
         // BGM 可自由装配到任意一栏（菜单/开局/终盘），顺序与 SLOTS 中 BGM 槽一致
         const BGM_SLOTS = [['bgm-menu', '菜单'], ['bgm-game', '开局'], ['bgm-endgame', '终盘']];
         const el = (id) => $(id);
@@ -65,6 +198,13 @@
             return `<div class="piece-img shop-piece-cell" style="width:${size}px;height:${size}px;`
               + `background-image:url('${esc(a.value)}');background-position:0 0;`
               + `background-size:${8 * size}px auto;vertical-align:middle;"></div>`;
+          }
+          // 内置棋盘皮肤是无图片的 CSS 皮肤：缩略图用色块 + 名称，避免把皮肤键当文字/坏图
+          if (it.type === 'board' && a.kind === 'glyph' && a.value) {
+            const size = thumb || 64;
+            return `<div class="skin-swatch" data-skin="${esc(it.skin || a.value)}" title="${esc(it.name || '')}"`
+              + ` style="width:${size}px;height:${size}px;display:inline-flex;align-items:center;justify-content:center;`
+              + `border-radius:6px;font-size:${thumb ? 10 : 12}px;background:linear-gradient(145deg,#d9b272,#8a5a2b);color:#fff;">${esc(it.name || '')}</div>`;
           }
           if (a.kind === 'image' && a.value) {
             const dim = thumb
@@ -172,7 +312,7 @@
               ? `<span class="shop-price owned">已拥有</span>`
               : `<span class="shop-price">💰 ${esc(String(it.price))}</span>`;
           const fullDesc = (it.desc || SLOT_LABELS[it.type] || it.type) + (unlocked ? ' · ' + unlocked : '');
-          return `<div class="shop-card rarity-${esc(rarity)}${equippedSlot ? ' equipped' : ''}">`
+          return `<div class="shop-card rarity-${esc(rarity)}${equippedSlot ? ' equipped' : ''}" data-kind="${esc(it.type)}">`
             + `<div class="shop-card-badge rarity-${esc(rarity)}">${esc(rarity)}</div>`
             + (equippedSlot
               ? `<div class="shop-card-badge equipped-tag">装备中</div>`
@@ -230,6 +370,7 @@
               // ⚠️ 2026-10-08 修复：res.equipped 是原始 store 数据（不含 DEFAULT_EQUIP 回落），
               // 直接覆盖会丢掉默认装备 → 改用 loadSnapshot 重刷完整快照。
               await loadSnapshot();
+              if (slot === 'character' && global.Anime) await global.Anime.syncRoster();
               if (slot.indexOf('bgm-') === 0 && window.Sound && window.Sound.initFromServer) {
                 window.Sound.initFromServer();
               }
@@ -250,12 +391,20 @@
           const eq = snap.equipped || {};
           const cat = (id) => (id ? catById(id) : null);
           const pieces = cat(eq.pieces);
+          const board = cat(eq.board);
+          const namecard = cat(eq.namecard);
+          // 棋盘 / 棋子皮肤：实时写 html 属性（CSS 按 data-board-skin / data-piece-skin 换肤）
+          writeSkinAttr('data-board-skin', itemSkinToken(board));
+          writeSkinAttr('data-piece-skin', itemSkinToken(pieces));
+          // 个人名片背景：实时换到个人页身份卡（卸下时清除，回到普通名片）
+          writeNamecard(namecard && namecard.asset && namecard.asset.kind === 'image' ? namecard.asset.value : null);
           // 未装备 → 回到游戏基础图集（不是商品默认装扮）
           window.PIECE_ATLAS_DEFAULT = (pieces && pieces.asset && pieces.asset.value) || 'pieces/kinki.png';
           // 棋盘纹理：与 Sound 启动时同一入口（CSS 变量），棋盘已渲染也会即时换肤
-          const board = cat(eq.board);
           if (window.Sound && window.Sound.setBoardSkin) {
-            window.Sound.setBoardSkin((board && board.asset && board.asset.value) || null);
+            // 内置 glyph 棋盘皮肤没有图片 URL → 传 null 清掉旧纹理，交给 data-board-skin + CSS
+            const boardUrl = board && board.asset && board.asset.kind === 'image' ? board.asset.value : null;
+            window.Sound.setBoardSkin(boardUrl);
           }
           try { document.dispatchEvent(new CustomEvent('tdshogi-appearance')); } catch (_) {}
           const byo = cat(eq.byoyomi);
@@ -390,6 +539,8 @@
 
         // ---- 初始化：按登录态分流 ----
         if (!isLoggedIn(ctx.guest.id)) {
+          // 登出 / 切换为游客：清掉上一个身份的皮肤属性与名片背景（旧头像/皮肤不能残留）
+          refreshSkinAppearance();
           el('itemsGuest').style.display = 'block';
           el('itemsBody').style.display = 'none';
           return; // 游客：不发请求
@@ -405,5 +556,28 @@
     };
   }
 
-  global.ProfileItems = { init };
+  global.ProfileItems = {
+    init, applySkinAppearance, itemSkinToken, writeSkinAttr, writeNamecard,
+    refreshSkinAppearance,
+  };
+
+  // 放在脚本末尾：bundle 在 </body> 前加载，DOM 已就绪；页面刷新后无需进入个人页也生效。
+  if (global.document) {
+    ensureWardrobeStylesheet();
+    if (global.document.readyState === 'loading') {
+      global.document.addEventListener('DOMContentLoaded', bootSkinAttributes, { once: true });
+    } else {
+      bootSkinAttributes();
+    }
+  }
+  // 跨标签页身份切换（boot.js 的 storage 监听会重连+重挂当前 View；这里同步刷新皮肤属性）
+  try {
+    global.addEventListener('storage', (e) => {
+      if (!e || e.key !== 'tdshogi_guest') return;
+      refreshSkinAppearance();
+      if (global.Sound && typeof global.Sound.initFromServer === 'function') {
+        try { global.Sound.initFromServer(); } catch (_) { /* BGM 刷新失败不影响装扮 */ }
+      }
+    });
+  } catch (_) { /* 老浏览器忽略 */ }
 })(window);

@@ -87,8 +87,8 @@
   /** 着法记录 HTML（纯函数；USI 已由服务端正则校验，仍做转义兜底） */
   function movesHtml(state) {
     const rows = moveRows(state);
-    if (!rows.length) return '<li class="practice-moves-empty">尚未走子</li>';
-    return rows.map((row) => '<li class="practice-move" data-ply="' + row.ply + '" data-side="' + row.side + '">'
+    if (!rows.length) return '<li class="practice-moves-empty stage-moves-empty">尚未走子</li>';
+    return rows.map((row) => '<li class="practice-move stage-move" data-ply="' + row.ply + '" data-side="' + row.side + '">'
       + '<span class="practice-move-no">' + row.no + '.</span>'
       + '<span class="practice-move-side">' + escapeHtml(tr(SIDE_LABEL[row.side])) + '</span>'
       + '<span class="practice-move-usi">' + escapeHtml(row.usi) + '</span>'
@@ -102,109 +102,69 @@
     title: '练习棋盘 · TDShogi',
 
     render() {
+      const S = global.Stage;
+      const topHand = S.handRow({ id: 'practiceTopHand', piecesId: 'practiceTopHandPieces', label: '持驹' });
+      const bottomHand = S.handRow({ id: 'practiceBottomHand', piecesId: 'practiceBottomHandPieces', label: '持驹' });
       return `
-  <main class="container practice-page" id="practicePage">
-    <section class="card practice-card" id="practiceCard" aria-labelledby="practiceTitle">
-      <aside class="practice-anime-rail" id="practiceAnimeRail" hidden aria-label="对局角色立绘">
-        <div class="practice-rail-card" id="practiceRailTop">
-          <img class="practice-rail-img" id="practiceRailTopImg" src="" alt="">
-          <div class="practice-rail-vignette"></div>
-          <div class="practice-rail-meta">
-            <span class="practice-rail-side" id="practiceRailTopSide">后手</span>
-            <strong class="practice-rail-name" id="practiceRailTopName">雾岛 凛</strong>
-            <span class="practice-rail-turn" id="practiceRailTopTurn" hidden>行棋中</span>
+  <main class="container stage-page practice-page" id="practicePage" data-stage-mode="practice">
+    ${S.head({
+      mode: 'practice',
+      title: '练习棋盘',
+      subtitle: '同屏双人 · 标准将棋 · 不登录、不记战绩、不计分',
+      extra: '<div class="practice-turn" id="practiceTurn" role="status" aria-live="polite" data-turn="">正在准备棋盘…</div>',
+    })}
+    <div class="stage-layout">
+      <div class="stage-main">
+        ${S.scene({
+          id: 'practiceStage', className: 'practice-stage', viewpoint: 'b',
+          topPlayer: S.playerBar({
+            id: 'practiceTop', position: 'top', color: 'w', labelId: 'practiceTopLabel', name: false,
+            roleId: 'practiceTopRole', characterId: 'practiceTopChar', seatGlyph: '△', ariaLabel: '上方玩家',
+          }),
+          board: S.boardArea({
+            className: 'practice-board-area', topHand, boardId: 'practiceBoard', boardClass: 'practice-board', bottomHand,
+          }),
+          bottomPlayer: S.playerBar({
+            id: 'practiceBottom', position: 'bottom', color: 'b', labelId: 'practiceBottomLabel', name: false,
+            roleId: 'practiceBottomRole', characterId: 'practiceBottomChar', seatGlyph: '▲', ariaLabel: '下方玩家',
+          }),
+        })}
+        ${S.dock(`
+          <div class="stage-actions practice-controls" role="group" aria-label="练习操作">
+            <button class="btn btn-ghost btn-sm practice-btn" id="practiceUndo" type="button" disabled>悔棋</button>
+            <button class="btn btn-ghost btn-sm practice-btn" id="practiceRestart" type="button" disabled>重新开始</button>
+            <button class="btn btn-ghost btn-sm practice-btn" id="practiceFlip" type="button" disabled aria-pressed="false">翻转棋盘</button>
           </div>
-        </div>
-        <div class="practice-rail-card" id="practiceRailBottom">
-          <img class="practice-rail-img" id="practiceRailBottomImg" src="" alt="">
-          <div class="practice-rail-vignette"></div>
-          <div class="practice-rail-meta">
-            <span class="practice-rail-side" id="practiceRailBottomSide">先手</span>
-            <strong class="practice-rail-name" id="practiceRailBottomName">小春</strong>
-            <span class="practice-rail-turn" id="practiceRailBottomTurn" hidden>行棋中</span>
+          <div class="practice-promote" id="practicePromote" role="group" aria-label="选择是否升变" hidden>
+            <span class="practice-promote-text" id="practicePromoteText">这手可以升变，请选择：</span>
+            <div class="practice-promote-actions">
+              <button class="btn btn-primary btn-sm practice-btn" id="practicePromoteYes" type="button">升变</button>
+              <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteNo" type="button">不升变</button>
+              <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteCancel" type="button">取消</button>
+            </div>
           </div>
-        </div>
+          <div class="practice-result" id="practiceResult" role="alert" hidden>
+            <strong class="practice-result-title" id="practiceResultTitle"></strong>
+            <p class="practice-result-detail" id="practiceResultDetail"></p>
+            <div class="practice-result-actions">
+              <button class="btn btn-primary btn-sm practice-btn" id="practiceAgain" type="button">再来一局</button>
+            </div>
+          </div>
+          <div class="practice-status-row stage-status">
+            <div class="practice-status" id="practiceStatus" role="status" aria-live="polite">正在准备棋盘…</div>
+            <button class="btn btn-ghost btn-sm practice-btn practice-retry" id="practiceRetry" type="button" hidden>重试加载</button>
+          </div>
+        `, { className: 'stage-dock--stack', ariaLabel: '练习操作' })}
+      </div>
+      <aside class="stage-side">
+        ${S.recordPanel({
+          title: '着法记录', titleId: 'practiceMovesTitle', level: 2, tag: 'ol', listId: 'practiceMoves',
+          listClass: 'practice-moves', className: 'practice-record', labelledBy: 'practiceMovesTitle',
+          headExtra: '<span class="stage-panel-hint">USI</span>',
+        })}
+        <p class="stage-note">同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。</p>
       </aside>
-
-      <header class="practice-head">
-        <div class="practice-head-text">
-          <h1 class="practice-title" id="practiceTitle">练习棋盘</h1>
-          <p class="practice-sub">同屏双人 · 标准将棋 · 不登录、不记战绩、不计分</p>
-        </div>
-        <div class="practice-turn" id="practiceTurn" role="status" aria-live="polite" data-turn="">正在准备棋盘…</div>
-      </header>
-
-      <div class="practice-stage" id="practiceStage" data-viewpoint="b">
-        <section class="practice-player practice-player--top" id="practiceTop" data-color="w" aria-label="上方玩家">
-          <div class="practice-anime-avatar" id="practiceTopAvatar" hidden><img src="" alt=""></div>
-          <div class="practice-player-meta">
-            <span class="practice-player-label" id="practiceTopLabel">后手</span>
-            <span class="practice-anime-name" id="practiceTopChar" hidden></span>
-            <span class="practice-player-role" id="practiceTopRole" hidden>行棋中</span>
-          </div>
-          <div class="practice-hand" id="practiceTopHand" role="group" aria-label="持驹">
-            <span class="practice-hand-label">持驹</span>
-          </div>
-        </section>
-
-        <div class="board-wrap practice-board" id="practiceBoard"></div>
-
-        <section class="practice-player practice-player--bottom" id="practiceBottom" data-color="b" aria-label="下方玩家">
-          <div class="practice-anime-avatar" id="practiceBottomAvatar" hidden><img src="" alt=""></div>
-          <div class="practice-player-meta">
-            <span class="practice-player-label" id="practiceBottomLabel">先手</span>
-            <span class="practice-anime-name" id="practiceBottomChar" hidden></span>
-            <span class="practice-player-role" id="practiceBottomRole" hidden>行棋中</span>
-          </div>
-          <div class="practice-hand" id="practiceBottomHand" role="group" aria-label="持驹">
-            <span class="practice-hand-label">持驹</span>
-          </div>
-        </section>
-      </div>
-
-      <div class="practice-anime-banner" id="practiceAnimeBanner" hidden>
-        <div class="practice-anime-banner-pic"><img id="practiceAnimeBannerImg" src="" alt=""></div>
-        <div class="practice-anime-banner-body">
-          <div class="practice-anime-banner-name" id="practiceAnimeBannerName"></div>
-          <div class="practice-anime-banner-line" id="practiceAnimeBannerLine"></div>
-        </div>
-      </div>
-
-      <div class="practice-controls" role="group" aria-label="练习操作">
-        <button class="btn btn-ghost btn-sm practice-btn" id="practiceUndo" type="button" disabled>悔棋</button>
-        <button class="btn btn-ghost btn-sm practice-btn" id="practiceRestart" type="button" disabled>重新开始</button>
-        <button class="btn btn-ghost btn-sm practice-btn" id="practiceFlip" type="button" disabled aria-pressed="false">翻转棋盘</button>
-      </div>
-
-      <div class="practice-promote" id="practicePromote" role="group" aria-label="选择是否升变" hidden>
-        <span class="practice-promote-text" id="practicePromoteText">这手可以升变，请选择：</span>
-        <div class="practice-promote-actions">
-          <button class="btn btn-primary btn-sm practice-btn" id="practicePromoteYes" type="button">升变</button>
-          <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteNo" type="button">不升变</button>
-          <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteCancel" type="button">取消</button>
-        </div>
-      </div>
-
-      <div class="practice-result" id="practiceResult" role="alert" hidden>
-        <strong class="practice-result-title" id="practiceResultTitle"></strong>
-        <p class="practice-result-detail" id="practiceResultDetail"></p>
-        <div class="practice-result-actions">
-          <button class="btn btn-primary btn-sm practice-btn" id="practiceAgain" type="button">再来一局</button>
-        </div>
-      </div>
-
-      <div class="practice-status-row">
-        <div class="practice-status" id="practiceStatus" role="status" aria-live="polite">正在准备棋盘…</div>
-        <button class="btn btn-ghost btn-sm practice-btn practice-retry" id="practiceRetry" type="button" hidden>重试加载</button>
-      </div>
-
-      <section class="practice-record" aria-labelledby="practiceMovesTitle">
-        <h2 class="practice-record-title" id="practiceMovesTitle">着法记录</h2>
-        <ol class="practice-moves" id="practiceMoves"></ol>
-      </section>
-
-      <p class="practice-note">同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。</p>
-    </section>
+    </div>
   </main>`;
     },
 
@@ -279,23 +239,23 @@
       // ---------- 棋盘栈（ShogiBoard + FreeBoard） ----------
       function ensureBoard() {
         if (fb) return fb;
-        board = new global.ShogiBoard($('practiceBoard'), {});
+        board = new global.ShogiBoard($('practiceBoard'), { impactSound: () => liveImpact });
         fb = new global.FreeBoard({
           board,
           viewpoint,
           interactive: false,
           mode: 'play',
           hands: {
-            my: $('practiceBottomHand'),
+            my: $('practiceBottomHandPieces'),
             myColor: viewpoint,
-            opp: $('practiceTopHand'),
+            opp: $('practiceTopHandPieces'),
             oppColor: viewpoint === 'b' ? 'w' : 'b',
           },
           onMove: (usi) => { submitMove(usi); },
           onPromoteChoice: ({ usiMove, usiPromote }) => { openPromotion(usiMove, usiPromote); },
         });
         fb.attach();
-        fb.bindHands($('practiceBottomHand'), viewpoint, $('practiceTopHand'), viewpoint === 'b' ? 'w' : 'b');
+        fb.bindHands($('practiceBottomHandPieces'), viewpoint, $('practiceTopHandPieces'), viewpoint === 'b' ? 'w' : 'b');
         return fb;
       }
 
@@ -348,91 +308,30 @@
         if ($('practiceTopLabel')) $('practiceTopLabel').textContent = tr(SIDE_LABEL[topColor]);
         if ($('practiceBottomLabel')) $('practiceBottomLabel').textContent = tr(SIDE_LABEL[bottomColor]);
         const activeColor = state && !state.result ? state.turn : null;
-        if (topEl) topEl.classList.toggle('practice-player--active', activeColor === topColor);
-        if (bottomEl) bottomEl.classList.toggle('practice-player--active', activeColor === bottomColor);
+        if (topEl) {
+          topEl.classList.toggle('practice-player--active', activeColor === topColor);
+          topEl.classList.toggle('is-active', activeColor === topColor);
+        }
+        if (bottomEl) {
+          bottomEl.classList.toggle('practice-player--active', activeColor === bottomColor);
+          bottomEl.classList.toggle('is-active', activeColor === bottomColor);
+        }
         if ($('practiceTopRole')) $('practiceTopRole').hidden = activeColor !== topColor;
         if ($('practiceBottomRole')) $('practiceBottomRole').hidden = activeColor !== bottomColor;
 
-        // 二次元角色立绘与状态台词（受 FEATURE_ANIME 与 Settings.animeMode 控制）
+        // 角色只读一行元数据（character），不再展示旧立绘 / 横幅；头像与角色解耦。
         const A = global.Anime;
-        const animeOn = !!(A && A.isEnabled());
-        const charForColor = (c) => (c === 'b' ? A.activeChar() : A.opponentChar());
-        const pageEl = $('practicePage');
-        const cardEl = $('practiceCard');
-        const railEl = $('practiceAnimeRail');
-        if (pageEl) pageEl.classList.toggle('has-anime', animeOn);
-        if (cardEl) cardEl.classList.toggle('has-anime', animeOn);
-        if (railEl) railEl.hidden = !animeOn;
-        if (topEl) topEl.classList.toggle('practice-player--has-anime', animeOn);
-        if (bottomEl) bottomEl.classList.toggle('practice-player--has-anime', animeOn);
-        const topAv = $('practiceTopAvatar');
-        const botAv = $('practiceBottomAvatar');
-        const topCh = $('practiceTopChar');
-        const botCh = $('practiceBottomChar');
-        const banner = $('practiceAnimeBanner');
-        if (animeOn) {
-          const tc = charForColor(topColor);
-          const bc = charForColor(bottomColor);
-          // 左侧大立绘卡（桌面端主展示）
-          const syncRail = (prefix, ch, color) => {
-            const card = $(prefix);
-            const img = $(prefix + 'Img');
-            const side = $(prefix + 'Side');
-            const name = $(prefix + 'Name');
-            const turn = $(prefix + 'Turn');
-            const isAct = activeColor === color;
-            const isWin = !!(state && state.result && state.result === color);
-            const isLose = !!(state && state.result && state.result !== '-' && state.result !== color);
-            if (card) {
-              card.classList.toggle('is-active', isAct);
-              card.classList.toggle('is-win', isWin);
-              card.classList.toggle('is-lose', isLose);
-            }
-            if (img && img.getAttribute('src') !== ch.portrait) { img.src = ch.portrait; img.alt = ch.name; }
-            if (side) side.textContent = tr(SIDE_LABEL[color]);
-            if (name) name.textContent = ch.name;
-            if (turn) turn.hidden = !isAct;
-          };
-          syncRail('practiceRailTop', tc, topColor);
-          syncRail('practiceRailBottom', bc, bottomColor);
-
-          if (topAv) {
-            topAv.hidden = false;
-            const img = topAv.querySelector('img');
-            if (img && img.getAttribute('src') !== tc.portrait) { img.src = tc.portrait; img.alt = tc.name; }
-          }
-          if (botAv) {
-            botAv.hidden = false;
-            const img = botAv.querySelector('img');
-            if (img && img.getAttribute('src') !== bc.portrait) { img.src = bc.portrait; img.alt = bc.name; }
-          }
-          if (topCh) { topCh.hidden = false; topCh.textContent = tc.name; }
-          if (botCh) { botCh.hidden = false; botCh.textContent = bc.name; }
-          if (banner) {
-            banner.hidden = false;
-            const focusColor = state && state.result
-              ? (state.result === 'w' ? 'w' : 'b')
-              : (activeColor || 'b');
-            const fc = charForColor(focusColor);
-            const bImg = $('practiceAnimeBannerImg');
-            if (bImg && bImg.getAttribute('src') !== fc.portrait) { bImg.src = fc.portrait; bImg.alt = fc.name; }
-            if ($('practiceAnimeBannerName')) $('practiceAnimeBannerName').textContent = fc.name + ' · ' + fc.title;
-            let line = (fc.greets && fc.greets[0]) || '';
-            if (state && state.result) {
-              line = state.result === '-' ? fc.lines.draw : fc.lines.win;
-            } else if (state && state.check) {
-              line = fc.lines.check;
-            } else if (state && state.moveCount > 0) {
-              line = focusColor === 'b' ? '轮到先手行棋，思考下一步好棋吧。' : '轮到后手行棋，看清局势再落子。';
-            }
-            if ($('practiceAnimeBannerLine')) $('practiceAnimeBannerLine').textContent = line;
-          }
-        } else {
-          if (topAv) topAv.hidden = true;
-          if (botAv) botAv.hidden = true;
-          if (topCh) topCh.hidden = true;
-          if (botCh) botCh.hidden = true;
-          if (banner) banner.hidden = true;
+        const S = global.Stage;
+        if (S && A && typeof S.fillCharacter === 'function') {
+          S.fillCharacter($('practiceTopChar'), topColor === 'b' ? A.activeChar() : A.opponentChar());
+          S.fillCharacter($('practiceBottomChar'), bottomColor === 'b' ? A.activeChar() : A.opponentChar());
+        }
+        // 宽屏两侧透明角色：先手在左、后手在右（窄屏由 CSS 隐藏；不遮棋盘）
+        if (S && A && typeof S.setFlanks === 'function') {
+          S.setFlanks($('practicePage'), {
+            b: typeof A.activeChar === 'function' ? A.activeChar() : null,
+            w: typeof A.opponentChar === 'function' ? A.opponentChar() : null,
+          });
         }
         const flipBtn = $('practiceFlip');
         if (flipBtn) flipBtn.setAttribute('aria-pressed', viewpoint === 'w' ? 'true' : 'false');
@@ -478,7 +377,7 @@
         // 着法记录
         const movesEl = $('practiceMoves');
         if (movesEl) {
-          movesEl.innerHTML = state ? movesHtml(state) : '<li class="practice-moves-empty">尚未走子</li>';
+          movesEl.innerHTML = state ? movesHtml(state) : '<li class="practice-moves-empty stage-moves-empty">尚未走子</li>';
           // 记录栏限高（CSS max-height + overflow-y:auto）时，保证最后一步始终滚进视区。
           if (state && state.moveCount) movesEl.scrollTop = movesEl.scrollHeight;
         }
@@ -501,9 +400,11 @@
       }
 
       // ---------- 状态应用 ----------
+      let liveImpact = false;
       function applyState(next, opts) {
         if (!next) return;
         const prevCount = state ? state.moveCount : -1;
+        liveImpact = prevCount >= 0 && next.moveCount === prevCount + 1;
         state = next;
         snapshots.set(next.moveCount, next);
         for (const k of Array.from(snapshots.keys())) {
@@ -689,6 +590,10 @@
       on($('practicePromoteNo'), 'click', () => choosePromotion(false));
       on($('practicePromoteCancel'), 'click', () => cancelPromotion());
 
+      // 统一舞台：绑定模式切换条（练习 / 对弈 / 复盘 / 感想战）
+      const stageCtl = global.Stage ? global.Stage.bind($('practicePage'), { mode: 'practice' }) : null;
+      teardown.push(() => { if (stageCtl) stageCtl.destroy(); });
+
       ensureBoard();
       renderChrome();
       loadInitial();
@@ -703,6 +608,7 @@
       if (global.Settings && typeof global.Settings.subscribe === 'function') {
         teardown.push(global.Settings.subscribe((_s, key) => {
           if (key === 'animeMode' || key === 'animeChar') renderChrome();
+          if (state && (key === 'showCoords' || key === 'highlightLastMove')) paintBoard();
         }));
       }
 
@@ -715,6 +621,7 @@
           try { fb.destroy(); } catch (_) { /* 忽略卸载异常 */ }
           fb = null;
         }
+        if (board) board.destroy();
         board = null;
       });
     },

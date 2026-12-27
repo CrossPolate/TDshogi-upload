@@ -30,6 +30,40 @@ function scenario(name, opts, run) {
   });
 }
 
+scenario('共用棋局：吃子升变、感想战、棋谱复盘与练习', { env: { FEATURE_ANIME: '1' }, page: { width: 1440, height: 900 } }, async ({ black, white }) => {
+  const mode = (id) => black.wait(`!!document.querySelector('[data-stage-mode="${id}"] [data-stage-target="${id}"][aria-current="page"]')`, id);
+  await mode('play');
+  await black.wait('document.querySelectorAll(".stage-flank:not([hidden]) img").length === 2', '宽屏角色图已加载');
+  await black.eval('Settings.set("animeMode", "classic")');
+  await black.wait('!document.querySelector(".stage-flank:not([hidden])")', '传统道场隐藏角色');
+  await black.eval('Settings.set("animeMode", "full")');
+  await black.eval('window.hits = []; document.addEventListener("shogi-impact", e => hits.push(e.detail))');
+  await move(black, '7g7f', [black, white]);
+  await move(white, '3c3d', [black, white]);
+  await move(black, '8h2b+', [black, white]);
+  const hits = await black.eval('hits');
+  assert.strictEqual(hits.length, 3);
+  assert.ok(hits[2].capture && hits[2].promote);
+  await white.click('#btnResign');
+  await mode('demo');
+  await black.click('#btnDemoClaim');
+  await black.wait('document.querySelector("#btnDemoTransfer").checkVisibility() && !document.querySelector("#banner.show")', '领取演示后棋盘不被遮挡');
+  await black.goto('/profile#records');
+  await black.wait('document.querySelectorAll(".record-item[data-href]").length >= 2', '最近与全部棋谱');
+  assert.ok(await black.eval('[...document.querySelectorAll(".record-item[data-href]")].every(e => /3\\s*手/.test(e.innerText))'));
+  await black.click('.record-item[data-href]');
+  await mode('review');
+  await black.click('#btnNext');
+  await black.wait('document.querySelector("#rvCursor").textContent.trim().startsWith("1")', '复盘前进一手');
+  await black.click('#btnPrev');
+  await black.click('[data-stage-target="practice"]');
+  await mode('practice');
+  await black.click('.cell[data-sq="7g"]');
+  await black.click('.cell[data-sq="7f"]');
+  await black.click('#practiceUndo');
+  await black.wait('!!document.querySelector(".cell[data-sq=\\"7g\\"] .piece-img")', '练习悔棋');
+});
+
 scenario('超时：读秒用尽判负，升变选择框一并收起', { timeControl: '10sec' }, async ({ black, white }) => {
   const both = [black, white];
   await move(black, '7g7f', both);
@@ -99,12 +133,12 @@ scenario('手机布局：一屏内能看到棋盘和双方棋钟，且不横向�
     await boardReady(white, '对局页');
     const r = await white.eval(`(() => {
       const box = (id) => document.getElementById(id).getBoundingClientRect();
-      const bar = box('mobilePlayBar');
+      const bar = box('stageDock');
       return {
         overflow: document.documentElement.scrollWidth - innerWidth,
         cell: document.querySelector('.cell').offsetWidth,
         top: document.querySelector('header.nav').getBoundingClientRect().bottom,
-        bottom: bar.height ? bar.top : innerHeight,
+        bottom: bar.height && bar.left < box('boardContainer').right ? Math.min(innerHeight, bar.top) : innerHeight,
         parts: ['topClock', 'boardContainer', 'bottomClock'].map((id) => [id, box(id).top, box(id).bottom]),
       };
     })()`);

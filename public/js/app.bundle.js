@@ -132,7 +132,7 @@
     { group: '显示', key: 'theme', type: 'select', label: '主题',
       options: [['dark', '深色'], ['light', '浅色']] },
     { group: '显示', key: 'animeMode', type: 'select', label: '视觉演出',
-      options: [['full', '完整二次元（立绘+特写）'], ['quiet', '静谧立绘（无特写）'], ['classic', '传统道场（纯棋盘）']],
+      options: [['full', '角色与关键手特写'], ['quiet', '仅角色（无特写）'], ['classic', '传统道场（纯棋盘）']],
       hint: '开启二次元功能时生效；传统道场模式可随时切回经典无角色界面' },
     { group: '显示', key: 'showCoords', type: 'bool', label: '棋盘坐标',
       hint: '棋盘四周显示 1–9 筋、一–九 段' },
@@ -950,8 +950,10 @@
  * sound.js — 音效与 BGM（Web Audio 合成 + 真实音频文件，PLAN §U4）
  *
  * 提供：
- *  - playMove()      行棋落子：默认真实木棋子敲击声（可选合成音/关闭）
- *  - playCapture()   吃子：同一素材降速播放（更沉；可选合成音）
+ *  - playImpact()    统一走子打击音（2026-12-27）：落子/打子/吃子/升变/将军分级。
+ *                    落子顿挫、吃子碎金、升变金属泛音、王手→双王手→詰み逐级加重；
+ *                    只做短促噪声瞬态 + 阻尼共振 + 非谐泛音，**不写旋律**，不循环。
+ *  - playMove()/playCapture()  旧入口，内部转调 playImpact()，保持旧调用方兼容
  *  - playByoyomi()   读秒滴答：高频短「嗒」
  *  - playStart()     对局开始：上扬双音
  *  - playEnd()       对局结束：下行双音
@@ -964,6 +966,8 @@
  *  - `default` 方案由 AudioContext 实时合成（仅当用户明确选择时使用）；
  *  - `file:<名字>` / 后台素材 URL 播放真实音频；
  *    文件缺失或自动播放被拦时**保持静音**，不回退合成音，也绝不抛错。
+ *    （2026-12-27：file 方案的真实木击仍是主体；碎金/升变/将军的装饰层只在
+ *    真实音频确认开播后才叠加，维持“失败即静音、不合成主体”的旧契约。）
  *  代码仓库不内置任何 BGM / 读秒音，素材统一由后台上传。
  *
  * 首次用户交互后 AudioContext 才允许出声（浏览器自动播放策略），
@@ -987,7 +991,12 @@
   function ensureCtx() {
     if (!ctx) {
       const AC = global.AudioContext || global.webkitAudioContext;
-      if (AC) ctx = new AC();
+      if (AC) {
+        // 短促打击优先低延迟；老浏览器不认识 options 时退回无参构造
+        try { ctx = new AC({ latencyHint: 'interactive' }); } catch (_) {
+          try { ctx = new AC(); } catch (_) { ctx = null; }
+        }
+      }
     }
     if (ctx && ctx.state === 'suspended') { try { ctx.resume(); } catch (_) {} }
     return ctx;
@@ -1002,100 +1011,377 @@
     gainNode.gain.exponentialRampToValueAtTime(0.0001, t0 + decay);
   }
 
-  /** 落子：短促噪声冲击 + 中频衰减（木质敲击感） */
-  function playMove() {
-    if (!enabled) return;
-    const v = variant('soundMove');
-    if (v === 'off') return;            // 用户显式关闭
-    if (v === 'default') { synthMove(); return; }
-    // 文件方案失败 → 静音（不再自动回退合成音；合成音只在用户显式选 default 时使用）
-    playMoveFile(1);
+  // ==================================================================
+  // 走子打击音引擎（2026-12-27 统一打击感）
+  // ----------------------------------------------------------------
+  // 目标：落子顿挫 / 吃子碎金 / 升变 / 将军分级（王手 → 双王手 → 詰み）。
+  // 设计原则：
+  //  - 只做“短促打击”：噪声瞬态 + 阻尼共振 + 非谐金属泛音，**不写旋律与和弦进行**，
+  //    单次总时长 ≤ ~0.45s；不循环，不加保持音，不碰 BGM。
+  //  - 音色方案仍由 Settings.soundMove 决定：file:* 用真实木击做主体（保持旧契约：
+  //    文件失败/自动播放被拦时保持静音，不合成主体），default 用本引擎全合成；
+  //    off / Settings.sound=false → 一律不出声。
+  //  - 解锁期不排队：AudioContext 未 running 时只保留“最新一条”，resume 成功且仍在
+  //    RESUME_WAIT_MS 内才补播，避免解锁瞬间把之前积压的落子音一口气重放。
+  //  - 快速走子：CHOKE_WINDOW_MS 内触发越多，主体增益略降、装饰层减量（只留主体）。
+  //  - 重放保护：带 id 的事件（board.js 的 impactSeq）只播一次；无 id 时同形态 30ms 合并。
+  // ==================================================================
+  const RESUME_WAIT_MS = 460;
+  const DEDUPE_MS = 30;
+  const CHOKE_WINDOW_MS = 220;
+  let sfxBus = null;
+  let sfxBusAc = null;
+  let noiseBuf = null;
+  let noiseBufAc = null;
+  let lastImpactId = '';
+  let lastImpactSig = '';
+  let lastImpactAt = -1e9;
+  let impactTimes = [];
+  let pendingImpact = null;
+
+  function nowMs() {
+    try {
+      if (global.performance && typeof global.performance.now === 'function') return global.performance.now();
+    } catch (_) { /* ignore */ }
+    return Date.now();
   }
 
-  /** 落子合成音（真实音频不可用时的回退路径） */
-  function synthMove() {
-    const ac = ensureCtx();
-    if (!ac) return;
-    const t0 = ac.currentTime;
-    const master = ac.createGain();
-    master.gain.value = MASTER;
-    master.connect(ac.destination);
-
-    // 噪声冲击（木击的"啪"）
-    const dur = 0.06;
-    const buffer = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 2);
+  /** 将军级别 → 1/2/3；0 或非法值视为“无”。支持数字与 'check'|'double'|'mate'。 */
+  function tierNumber(v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.min(3, Math.round(v)));
+    if (typeof v === 'string') {
+      const s = v.toLowerCase().trim();
+      if (s === 'check' || s === '王手') return 1;
+      if (s === 'double' || s === 'double-check' || s === 'doublecheck' || s === '双王手') return 2;
+      if (s === 'mate' || s === 'checkmate' || s === '詰み') return 3;
+      const n = Number(s);
+      if (Number.isFinite(n)) return Math.max(0, Math.min(3, Math.round(n)));
     }
-    const noise = ac.createBufferSource();
-    noise.buffer = buffer;
-    const nFilter = ac.createBiquadFilter();
-    nFilter.type = 'bandpass';
-    nFilter.frequency.value = 1800;
-    nFilter.Q.value = 0.8;
-    const nGain = ac.createGain();
-    env(nGain, t0, 1, 0.07);
-    noise.connect(nFilter).connect(nGain).connect(master);
-    noise.start(t0);
-
-    // 中频体感（木头的"咚"）
-    const osc = ac.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(420, t0);
-    osc.frequency.exponentialRampToValueAtTime(160, t0 + 0.09);
-    const oGain = ac.createGain();
-    env(oGain, t0, 0.9, 0.1);
-    osc.connect(oGain).connect(master);
-    osc.start(t0);
-    osc.stop(t0 + 0.12);
+    return v === true ? 1 : 0;
   }
 
-  /** 吃子：落子 + 更重的低频（厚度感） */
-  function playCapture() {
-    if (!enabled) return;
+  /**
+   * 规范化事件（纯函数，便于测试/多入口复用）。
+   * 入参可为字符串（'move'|'drop'|'capture'|'promote'）或对象：
+   *   { kind, drop, capture, promote, check/checkTier: 0..3, captureLevel: 1..3, id }
+   * board.js 的 impact 事件可直接传入。
+   */
+  function normalizeImpact(ev) {
+    let e = ev;
+    if (typeof e === 'string') e = { kind: e };
+    if (!e || typeof e !== 'object') e = {};
+    const kind0 = String(e.kind || e.type || '').toLowerCase();
+    const capture = !!(e.capture || kind0 === 'capture');
+    const promote = !!(e.promote || e.promotion || kind0 === 'promote' || kind0 === 'promotion');
+    const drop = !!(e.drop || kind0 === 'drop');
+    const check = tierNumber(e.checkTier != null ? e.checkTier : e.check);
+    let level = Number(e.captureLevel);
+    if (!Number.isFinite(level) || level <= 0) level = capture ? 1 : 0;
+    level = Math.max(0, Math.min(3, Math.round(level)));
+    return {
+      id: e.id != null ? String(e.id) : '',
+      kind: drop ? 'drop' : (capture ? 'capture' : 'move'),
+      capture, promote, drop, check, captureLevel: level,
+    };
+  }
+
+  /** 当前是否允许出打击音（总开关 + soundMove 方案；BGM 开关不影响音效） */
+  function impactAudible() {
+    if (!enabled) return false;
     const v = variant('soundMove');
-    if (v === 'off') return;
-    if (v === 'default') { synthCapture(); return; }
-    // 文件方案：降一点速高（0.82）= 更沉；失败静音
-    playMoveFile(0.82);
+    return typeof v === 'string' && v !== 'off';
   }
 
-  /** 吃子合成音（真实音频不可用时的回退路径） */
-  function synthCapture() {
-    const ac = ensureCtx();
-    if (!ac) return;
-    const t0 = ac.currentTime;
-    const master = ac.createGain();
-    master.gain.value = MASTER;
-    master.connect(ac.destination);
-
-    const dur = 0.08;
-    const buffer = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 1.5);
+  /** 合成总线：MASTER 增益 + 限幅压缩，连续触发也不削波 */
+  function ensureSfxBus(ac) {
+    if (sfxBus && sfxBusAc === ac) return sfxBus;
+    const bus = ac.createGain();
+    bus.gain.value = MASTER;
+    let linked = false;
+    if (typeof ac.createDynamicsCompressor === 'function') {
+      try {
+        const comp = ac.createDynamicsCompressor();
+        comp.threshold.value = -16;
+        comp.knee.value = 14;
+        comp.ratio.value = 5;
+        comp.attack.value = 0.002;
+        comp.release.value = 0.12;
+        bus.connect(comp);
+        comp.connect(ac.destination);
+        linked = true;
+      } catch (_) { linked = false; }
     }
-    const noise = ac.createBufferSource();
-    noise.buffer = buffer;
-    const nFilter = ac.createBiquadFilter();
-    nFilter.type = 'lowpass';
-    nFilter.frequency.value = 900;
-    const nGain = ac.createGain();
-    env(nGain, t0, 1.1, 0.1);
-    noise.connect(nFilter).connect(nGain).connect(master);
-    noise.start(t0);
-
-    const osc = ac.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(300, t0);
-    osc.frequency.exponentialRampToValueAtTime(110, t0 + 0.12);
-    const oGain = ac.createGain();
-    env(oGain, t0, 1.0, 0.13);
-    osc.connect(oGain).connect(master);
-    osc.start(t0);
-    osc.stop(t0 + 0.15);
+    if (!linked) bus.connect(ac.destination);
+    sfxBus = bus;
+    sfxBusAc = ac;
+    return bus;
   }
+
+  /** 0.6s 白噪声素材（每个 AudioContext 只生成一次，短音从随机偏移截取） */
+  function noiseFor(ac) {
+    if (noiseBuf && noiseBufAc === ac) return noiseBuf;
+    const rate = Number(ac.sampleRate) || 44100;
+    const buf = ac.createBuffer(1, Math.max(1, Math.floor(rate * 0.6)), rate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    noiseBuf = buf;
+    noiseBufAc = ac;
+    return buf;
+  }
+
+  /** 可选声像（浏览器不支持 StereoPanner 时直连） */
+  function connectVoice(ac, node, out, pan) {
+    if (pan && typeof ac.createStereoPanner === 'function') {
+      try {
+        const p = ac.createStereoPanner();
+        p.pan.value = Math.max(-1, Math.min(1, pan));
+        node.connect(p);
+        p.connect(out);
+        return;
+      } catch (_) { /* 回退直连 */ }
+    }
+    node.connect(out);
+  }
+
+  /** 阻尼共振：快速起音 + 指数衰减；可带音高下滑（木头/皮革的体感） */
+  function tone(ac, out, o) {
+    const t = o.t;
+    const dur = Math.max(0.012, o.dur);
+    const f0 = Math.max(20, o.f0);
+    const f1 = Math.max(20, o.f1 == null ? f0 : o.f1);
+    const osc = ac.createOscillator();
+    osc.type = o.type || 'sine';
+    osc.frequency.setValueAtTime(f0, t);
+    if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(f1, t + (o.glide || dur));
+    const g = ac.createGain();
+    const atk = Math.max(0.0008, o.attack == null ? 0.002 : o.attack);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, o.peak), t + Math.min(atk, dur * 0.5));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g);
+    connectVoice(ac, g, out, o.pan);
+    osc.start(t);
+    osc.stop(t + dur + 0.03);
+  }
+
+  /** 滤波噪声瞬态（击打“啪/嚓”），可选扫频 */
+  function noiseHit(ac, out, o) {
+    const t = o.t;
+    const dur = Math.max(0.012, o.dur);
+    const buf = noiseFor(ac);
+    const src = ac.createBufferSource();
+    src.buffer = buf;
+    let node = src;
+    if (o.filterType !== 'none') {
+      const f = ac.createBiquadFilter();
+      f.type = o.filterType || 'bandpass';
+      f.frequency.setValueAtTime(Math.max(30, o.freq || 2000), t);
+      if (o.freqEnd) f.frequency.exponentialRampToValueAtTime(Math.max(30, o.freqEnd), t + dur);
+      f.Q.value = o.q == null ? 0.8 : o.q;
+      node.connect(f);
+      node = f;
+    }
+    const g = ac.createGain();
+    const atk = Math.max(0.0008, o.attack == null ? 0.0015 : o.attack);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, o.peak), t + Math.min(atk, dur * 0.5));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    node.connect(g);
+    connectVoice(ac, g, out, o.pan);
+    const total = Number(buf.duration) || 0.6;
+    const offset = Math.random() * Math.max(0, total - dur - 0.05);
+    src.start(t, offset, dur + 0.02);
+  }
+
+  /** 落子/打子/吃子的主体：木质敲击（噪声瞬态 + 下滑共振 + 低体感） */
+  function baseMove(ac, bus, t, spec, vel) {
+    const drop = !!spec.drop;
+    const capture = !!spec.capture;
+    noiseHit(ac, bus, { t, dur: drop ? 0.03 : 0.02, peak: (drop ? 0.5 : 0.54) * vel, freq: drop ? 1450 : 2500, q: 0.85 });
+    tone(ac, bus, { t, f0: drop ? 232 : 315, f1: drop ? 102 : 160, dur: drop ? 0.14 : 0.085, peak: (drop ? 0.7 : 0.6) * vel, type: 'sine', attack: 0.0015 });
+    tone(ac, bus, { t: t + 0.002, f0: drop ? 430 : 570, f1: drop ? 210 : 300, dur: 0.045, peak: 0.2 * vel, type: 'triangle', attack: 0.001 });
+    tone(ac, bus, { t, f0: drop ? 92 : 110, f1: drop ? 50 : 72, dur: drop ? 0.13 : 0.075, peak: (drop ? 0.42 : 0.25) * vel, type: 'sine', attack: 0.004 });
+    if (capture) {
+      // 吃子主体更沉：与上方的碎金层形成“重落 + 碎响”
+      tone(ac, bus, { t, f0: 250, f1: 96, dur: 0.12, peak: 0.46 * vel, type: 'sine', attack: 0.002 });
+      noiseHit(ac, bus, { t, dur: 0.03, peak: 0.3 * vel, freq: 1200, q: 0.7 });
+    }
+  }
+
+  /** 吃子碎金：随机错落的非谐金属小片 + 高频噪声 */
+  function captureLayers(ac, bus, t, level, vel) {
+    noiseHit(ac, bus, { t: t + 0.004, dur: 0.05, peak: 0.26 * vel, freq: 5200, q: 0.7 });
+    noiseHit(ac, bus, { t: t + 0.006, dur: 0.035, peak: 0.14 * vel, freq: 7600, q: 0.9, filterType: 'highpass' });
+    const n = 4 + level * 2;   // 6 / 8 / 10 片
+    for (let i = 0; i < n; i++) {
+      const f = 2300 + Math.random() * (level >= 3 ? 5200 : 4200);
+      const dt = 0.004 + Math.random() * 0.048;
+      tone(ac, bus, {
+        t: t + dt,
+        f0: f * (0.97 + Math.random() * 0.06),
+        f1: f * (0.78 + Math.random() * 0.16),
+        dur: 0.035 + Math.random() * 0.085,
+        peak: (0.1 + Math.random() * 0.1) * vel,
+        type: i % 2 ? 'triangle' : 'sine',
+        attack: 0.001,
+        pan: (Math.random() * 2 - 1) * 0.5,
+      });
+    }
+    if (level >= 2) {
+      // 大子被吃：多一口金属余振（非谐双音，不构成旋律）
+      tone(ac, bus, { t: t + 0.02, f0: 1620, f1: 1480, dur: 0.16, peak: 0.07 * vel, type: 'sine' });
+    }
+  }
+
+  /** 升变：气流上扫 + 非谐金属泛音（比例取自 1/1.59/2.17…，不是音阶） */
+  function promotionLayers(ac, bus, t, vel) {
+    noiseHit(ac, bus, { t: t + 0.015, dur: 0.24, peak: 0.22 * vel, freq: 1100, freqEnd: 6200, q: 1.8, attack: 0.02 });
+    const base = 1380;
+    const ratios = [1, 1.59, 2.17, 2.91, 3.67];
+    const pans = [-0.35, 0.3, -0.15, 0.4, 0];
+    for (let i = 0; i < ratios.length; i++) {
+      const f = base * ratios[i] * (0.985 + Math.random() * 0.03);
+      tone(ac, bus, {
+        t: t + 0.025 + i * 0.012,
+        f0: f,
+        f1: f * 1.025,
+        dur: 0.16 + i * 0.035,
+        peak: (0.13 - i * 0.018) * vel,
+        type: i % 2 ? 'sine' : 'triangle',
+        attack: 0.004,
+        pan: pans[i],
+      });
+    }
+    noiseHit(ac, bus, { t: t + 0.06, dur: 0.025, peak: 0.12 * vel, freq: 6200, q: 0.9 });
+  }
+
+  /** 将军分级：低「咚」+ 不协和金属警示泛音；双王手两击，詰み重击 + 封印金属声 */
+  function checkLayers(ac, bus, t, tier, vel) {
+    const hit = (tt, strength, baseF) => {
+      tone(ac, bus, { t: tt, f0: baseF, f1: baseF * 0.46, dur: tier >= 3 ? 0.34 : 0.18, peak: 0.62 * strength * vel, type: 'sine', attack: 0.006 });
+      tone(ac, bus, { t: tt, f0: baseF * 1.8, f1: baseF * 0.72, dur: 0.08, peak: 0.34 * strength * vel, type: 'triangle', attack: 0.003 });
+      noiseHit(ac, bus, { t: tt, dur: 0.028, peak: 0.3 * strength * vel, freq: 720, q: 0.7, filterType: 'lowpass' });
+      tone(ac, bus, { t: tt + 0.005, f0: 1183, f1: 1110, dur: 0.07, peak: 0.05 * strength * vel, type: 'triangle', pan: -0.25 });
+      tone(ac, bus, { t: tt + 0.005, f0: 1657, f1: 1573, dur: 0.06, peak: 0.045 * strength * vel, type: 'sine', pan: 0.25 });
+    };
+    if (tier <= 1) { hit(t, 1, 120); return; }
+    if (tier === 2) { hit(t, 1, 126); hit(t + 0.075, 0.92, 108); return; }
+    hit(t, 1.25, 104);
+    hit(t + 0.1, 0.95, 84);
+    const seal = [412, 683, 1067, 1651];   // 近似 1 / 1.66 / 2.59 / 4.0，刻意不协和
+    const pans = [-0.3, 0.25, 0.1, -0.15];
+    for (let i = 0; i < seal.length; i++) {
+      tone(ac, bus, { t: t + 0.02 + i * 0.006, f0: seal[i], f1: seal[i] * 0.985, dur: 0.2 + 0.04 * i, peak: (0.12 - 0.022 * i) * vel, type: i % 2 ? 'triangle' : 'sine', attack: 0.002, pan: pans[i] });
+    }
+  }
+
+  function impactAccents(ac, bus, t, spec, vel) {
+    if (spec.capture) captureLayers(ac, bus, t, Math.max(1, spec.captureLevel), vel);
+    if (spec.promote) promotionLayers(ac, bus, t, vel);
+    if (spec.check > 0) checkLayers(ac, bus, t, spec.check, vel);
+  }
+
+  /**
+   * 真实音频主体（file 方案）。只在 play() 确认开播后回调 onStarted，
+   * 让装饰层跟随真实主体；失败/被拦 → 什么都不合成（保持旧契约）。
+   */
+  function playImpactFile(path, rate, volume, onStarted) {
+    let a;
+    try { a = new global.Audio(encodeURI(path)); } catch (_) { return false; }
+    a._tdSfx = true;
+    try {
+      a.volume = volume;
+      if (rate) a.playbackRate = rate;
+    } catch (_) { /* ignore */ }
+    let settled = false;
+    const fail = () => { settled = true; };
+    a.onerror = fail;
+    let p;
+    try { p = a.play(); } catch (_) { settled = true; return false; }
+    const started = () => {
+      if (settled) return;
+      settled = true;
+      try { if (typeof onStarted === 'function') onStarted(); } catch (_) { /* ignore */ }
+    };
+    if (p && typeof p.then === 'function') {
+      p.then(started).catch(fail);
+    } else {
+      if (settled) return false;
+      started();
+      return true;
+    }
+    return true;
+  }
+
+  function scheduleImpact(ac, spec) {
+    if (!ac || ac.state !== 'running' || !impactAudible()) return false;
+    const bus = ensureSfxBus(ac);
+    const now = nowMs();
+    impactTimes = impactTimes.filter((x) => now - x < CHOKE_WINDOW_MS);
+    const pressure = impactTimes.length;
+    const vel = pressure >= 5 ? 0.64 : pressure >= 2 ? 0.84 : 1;   // 快速走子时整体略收
+    const sparse = pressure >= 7;                                  // 极密时只留主体，避免糊成噪音墙
+    impactTimes.push(now);
+    const t = (ac.currentTime || 0) + 0.006;
+    const v = variant('soundMove');
+    if (typeof v === 'string' && v.indexOf('file:') === 0) {
+      const rate = spec.drop ? 0.94 : spec.capture ? 0.88 : spec.promote ? 1.06 : 1;
+      playImpactFile('sound/' + v.slice(5) + '.mp3', rate, 0.85, () => {
+        if (sparse || ac.state !== 'running') return;
+        // 真实主体开播后 ~4ms 再叠装饰层：贴合但不拖后
+        impactAccents(ac, bus, (ac.currentTime || 0) + 0.004, spec, vel);
+      });
+      return true;
+    }
+    baseMove(ac, bus, t, spec, vel);
+    if (!sparse) impactAccents(ac, bus, t, spec, vel);
+    return true;
+  }
+
+  /**
+   * 统一走子打击音入口。
+   * @param {string|object} event 见 normalizeImpact；board.js 可直接传 impact 事件对象
+   * @returns {boolean} true=本次已计入并（立即或解锁后）发声；false=静音/被去重/被拦
+   */
+  function playImpact(event) {
+    const spec = normalizeImpact(event);
+    if (!impactAudible()) return false;
+    const at = nowMs();
+    const sig = spec.kind + '|' + (spec.capture ? 1 : 0) + '|' + (spec.promote ? 1 : 0) + '|' + spec.check + '|' + spec.captureLevel;
+    if (spec.id) {
+      if (spec.id === lastImpactId) return false;          // 同一个 board 事件的重放
+      lastImpactId = spec.id;
+    } else if (sig === lastImpactSig && at - lastImpactAt < DEDUPE_MS) {
+      return false;                                        // 同形态的贴脸重复（UI 反馈 + 自动触发撞车）
+    }
+    lastImpactSig = sig;
+    lastImpactAt = at;
+
+    const ac = ensureCtx();
+    if (!ac) return false;
+    if (ac.state === 'running') return scheduleImpact(ac, spec);
+
+    // 上下文未解锁：只保留最新一条，resume 后仍在 RESUME_WAIT_MS 内才播；不排队补放旧声
+    const ticket = { ac, spec, at };
+    pendingImpact = ticket;
+    try {
+      const p = ac.resume();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (pendingImpact !== ticket) return;
+          pendingImpact = null;
+          if (nowMs() - ticket.at <= RESUME_WAIT_MS && ac.state === 'running') scheduleImpact(ac, spec);
+        }).catch(() => { if (pendingImpact === ticket) pendingImpact = null; });
+      }
+    } catch (_) { /* 解锁失败：保持静音 */ }
+    return false;
+  }
+
+  /** 旧入口：落子（新引擎的纯移动形态） */
+  function playMove() { return playImpact('move'); }
+
+  /** 旧入口：吃子（新引擎的吃子形态，带碎金层） */
+  function playCapture() { return playImpact({ kind: 'capture', capture: true }); }
 
   /**
    * 读秒音方案（2026-10-21：默认**无**）。
@@ -1353,7 +1639,7 @@
    * ⚠️ 契约（Bug5 修）：**必须真的具备降级能力**——文件缺失（404）、格式不支持、
    * 自动播放被拦时，要让调用方回退合成音，而不是"装作播了"。
    * 旧实现的 `const p = a.play(); return true;` 破坏了这个契约：`.catch(()=>{})` 把
-   * reject 吞掉又无条件返回 true，调用方 `if (playMoveFile(...)) return;` 于是**永不回退**，
+   * reject 吞掉又无条件返回 true，调用方 `if (playFileSound(...)) return;` 于是**永不回退**，
    * 结果完全没声音（静默失败，最难查）。
    *
    * 回退触发（两条都要覆盖，不同浏览器走的不一样）：
@@ -1392,18 +1678,6 @@
     }
     if (p && typeof p.catch === 'function') p.catch(fallback);
     return true;
-  }
-
-  /**
-   * 落子/吃子的真实音频方案：`file:<名字>` → `sound/<名字>.mp3`。
-   * @param {number} rate 播放速率（吃子 <1 = 更沉）
-   * @param {Function} [onFail] 真实音频失败时的回退（合成音）
-   * @returns {boolean} 是否已用真实音频顶上（false 时调用方需立刻回退合成音）
-   */
-  function playMoveFile(rate, onFail) {
-    const v = variant('soundMove');
-    if (typeof v !== 'string' || v.indexOf('file:') !== 0) return false;
-    return playFileSound('sound/' + v.slice(5) + '.mp3', { volume: 0.9, rate: rate || 1 }, onFail);
   }
 
   // ==================================================================
@@ -1827,6 +2101,7 @@
   function setEnabled(on) {
     if (global.Settings) { global.Settings.set('sound', !!on); return; }
     enabled = !!on;
+    if (!enabled) pendingImpact = null;
     try { localStorage.setItem(SOUND_KEY, enabled ? 'on' : 'off'); } catch (_) {}
   }
 
@@ -1837,6 +2112,7 @@
    */
   function applyEnabled(on) {
     enabled = !!on;
+    if (!enabled) pendingImpact = null;   // 静音：丢弃尚未解锁补播的那一条
   }
 
   function isEnabled() { return enabled; }
@@ -1965,6 +2241,8 @@
 
   global.Sound = {
     playMove, playCapture, playByoyomi, playStart, playEnd,
+    // 统一打击音（2026-12-27）：落子/打子/吃子/升变/将军分级
+    playImpact, normalizeImpact, impactAudible,
     playMinuteWarning, playByoyomiMark,
     variant, setByoyomiVariant, setBoardSkin,
     // 读秒语音包（2026-10-12）：报时决策 + 播报 + manifest 加载
@@ -6435,6 +6713,16 @@
  *  - 升变使用图集中对应的成駒 cell
  *
  * 棋盘：9x9，格内用 USI 坐标定位。支持渲染由服务端下发的 state.board。
+ *
+ * 统一打击感（2026-12-27）：
+ *  - 每次真实走子（diff 出恰好一手）在微任务里结算一次 impact 事件：
+ *      { id, kind:'move'|'drop', drop, capture, promote, captureLevel, check:0..3, checkSquares }
+ *  - 事件出口：new ShogiBoard(el, { onImpact(ev) })、棋盘元素冒泡 CustomEvent('shogi-impact')、
+ *    或 { impactSound: true | (ev)=>boolean } 自动调 Sound.playImpact(ev)；
+ *  - 将军分级：王手/双王手按盘面几何自动识别；詰み(3 级) 需页面提示——
+ *    extra.checkTier=3 / extra.mate / extra.check={ tier, mate }，或先调 board.setCheckTier(3)（一次性）；
+ *  - 演出：impact.css 的新顿挫/碎金/升变/将军层；低动态(off)时只发事件不建装饰节点；
+ *    首帧/同盘重绘/多格变更不发声、不重播；impactSound 自动播不适用于会回放/自由编辑同一棋盘的页面。
  */
 (function (global) {
   // 棋子中文名 → kind（来自服务端 KIND_NAME）
@@ -6484,7 +6772,7 @@
    *
    * @param {Array} prev 上一帧 board（9×9，服务端坐标系）
    * @param {Array} cur  本帧 board
-   * @returns {{to:object, from:(object|null), isDrop:boolean, captured:boolean, promoted:boolean}|null}
+   * @returns {{to:object, from:(object|null), isDrop:boolean, captured:boolean, capturedPiece:(object|null), promoted:boolean}|null}
    */
   function diffBoard(prev, cur) {
     if (!prev || !cur) return null;
@@ -6505,12 +6793,15 @@
     const mine = removed.filter((x) => x.piece.color === to.piece.color);
     if (mine.length > 1) return null;            // 同色两处变化：说不清，不播
     const from = mine.length ? mine[0] : null;
+    const capturedPiece = removed.find((x) => x.piece.color !== to.piece.color) || null;
     return {
       to: { r: to.r, c: to.c, piece: to.piece },
       from: from ? { r: from.r, c: from.c, piece: from.piece } : null,
       isDrop: !from,
       // 除"出发格"外还有棋子消失 → 那是被吃的敌子
-      captured: removed.length > (from ? 1 : 0),
+      captured: !!capturedPiece || removed.length > (from ? 1 : 0),
+      // 被吃子的身份（2026-12-27）：给吃子音/碎金层分重量（歩/香/桂 vs 大駒）
+      capturedPiece: capturedPiece ? { piece: capturedPiece.piece.piece, color: capturedPiece.piece.color, promoted: !!capturedPiece.piece.promoted } : null,
       // 升变：出发未成駒、落点已成駒（同一枚子，piece 名也变了，如 歩→と）
       promoted: !!to.piece.promoted && !!from && !from.piece.promoted,
     };
@@ -6548,6 +6839,170 @@
     return out;
   }
 
+  // ==================================================================
+  // 统一打击感（2026-12-27）：将军分级 / 吃子重量 / 动效档位
+  // ----------------------------------------------------------------
+  // 这一组纯函数只做盘面几何判断（不依赖规则引擎），供 board.js 事件与
+  // Sound.playImpact 使用：
+  //  - 双王手：数一下被将的玉同时被几枚敌子攻击（>=2 即双王手）；
+  //  - 詰み：需要调用方给提示（extra.checkTier=3 / extra.mate / setCheckTier(3)），
+  //    因为“无合法应手”要枚举规则，前端棋盘不重造规则引擎；
+  //  - 吃子重量：按被吃棋种给 1..3 级，决定碎金层的密度（Sound 也只当强度用）。
+  // ==================================================================
+  const GOLD_LIKE = {
+    '金': 1, 'と': 1, '成香': 1, '成桂': 1, '成銀': 1, '杏': 1, '圭': 1, '全': 1,
+  };
+  const CAPTURE_LEVEL = {
+    '歩': 1, '香': 1, '桂': 1,
+    '銀': 2, '金': 2, '角': 2, '飛': 2, 'と': 2, '成香': 2, '成桂': 2, '成銀': 2, '杏': 2, '圭': 2, '全': 2,
+    '馬': 3, '龍': 3, '玉': 3, '王': 3,
+  };
+
+  /** check 既可能是旧的方格数组，也可能是 { squares, tier, mate } 对象 */
+  function checkSquaresOf(extra) {
+    const c = extra && extra.check;
+    const list = Array.isArray(c) ? c : (c && typeof c === 'object' && Array.isArray(c.squares) ? c.squares : []);
+    return list.filter((sq) => typeof sq === 'string' && sq.length >= 2);
+  }
+
+  function tierNumber(v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.min(3, Math.round(v)));
+    if (typeof v === 'string') {
+      const s = v.toLowerCase().trim();
+      if (s === 'check' || s === '王手') return 1;
+      if (s === 'double' || s === 'double-check' || s === 'doublecheck' || s === '双王手') return 2;
+      if (s === 'mate' || s === 'checkmate' || s === '詰み') return 3;
+      const n = Number(s);
+      if (Number.isFinite(n)) return Math.max(0, Math.min(3, Math.round(n)));
+    }
+    return v === true ? 1 : 0;
+  }
+
+  /** 找某方玉将（返回方格名；没有则 null） */
+  function findKingSq(board, color) {
+    if (!board || !color) return null;
+    for (let r = 0; r < 9; r++) {
+      for (let c = 0; c < 9; c++) {
+        const p = board[r] && board[r][c];
+        if (!p || !p.piece || p.color !== color) continue;
+        if (p.piece === '玉' || p.piece === '王') {
+          return p.sq || ((c + 1) + String.fromCharCode(97 + r));
+        }
+      }
+    }
+    return null;
+  }
+
+  /** 两格之间的路径是否全空（不含起点与终点；用于飛/角/香/龍/馬的滑动） */
+  function pathClear(board, r, c, kr, kc) {
+    const dr = Math.sign(kr - r);
+    const dc = Math.sign(kc - c);
+    let rr = r + dr;
+    let cc = c + dc;
+    while (rr !== kr || cc !== kc) {
+      const cell = board[rr] && board[rr][cc];
+      if (cell && cell.piece) return false;
+      rr += dr;
+      cc += dc;
+    }
+    return true;
+  }
+
+  /**
+   * 盘面某格上的棋子是否攻击 (kr, kc)。
+   * 坐标：r=0 为一段（顶部），c=0 为 1 筋。先手(b) 向 r 减小方向前进，后手(w) 向 r 增大方向。
+   */
+  function attacksKing(p, r, c, kr, kc, board) {
+    const name = String(p.piece);
+    const s = p.color === 'b' ? -1 : 1;         // 前进方向
+    const drow = kr - r;
+    const dcol = kc - c;
+    const adr = Math.abs(drow);
+    const adc = Math.abs(dcol);
+    const adjacent = adr <= 1 && adc <= 1 && (adr + adc > 0);
+    if (name === '玉' || name === '王') return adjacent;
+    if (GOLD_LIKE[name]) {
+      return (adc === 0 && (drow === s || drow === -s))
+        || (adc === 1 && (drow === s || drow === 0));
+    }
+    if (name === '銀') return adc === 1 && (drow === s || drow === -s);
+    if (name === '桂') return adc === 1 && drow === 2 * s;
+    if (name === '歩') return adc === 0 && drow === s;
+    if (name === '香') return adc === 0 && drow * s > 0 && pathClear(board, r, c, kr, kc);
+    if (name === '角') return adr === adc && adr > 0 && pathClear(board, r, c, kr, kc);
+    if (name === '飛') return (adr === 0 || adc === 0) && (adr + adc > 0) && pathClear(board, r, c, kr, kc);
+    if (name === '馬') {
+      return (adr === adc && adr > 0 && pathClear(board, r, c, kr, kc))
+        || (adr + adc === 1);
+    }
+    if (name === '龍') {
+      return ((adr === 0 || adc === 0) && (adr + adc > 0) && pathClear(board, r, c, kr, kc))
+        || (adr === 1 && adc === 1);
+    }
+    return false;
+  }
+
+  /** 某方格（通常是玉将格）同时被多少枚敌子攻击；>=2 即双王手 */
+  function countCheckers(board, sq) {
+    if (!board || typeof sq !== 'string' || sq.length < 2) return 0;
+    const file = parseInt(sq[0], 10);
+    const rank = sq.charCodeAt(1) - 97;
+    if (!(file >= 1 && file <= 9) || !(rank >= 0 && rank <= 8)) return 0;
+    const kr = rank;
+    const kc = file - 1;
+    const king = board[kr] && board[kr][kc];
+    if (!king || !king.piece || !king.color) return 0;
+    let n = 0;
+    for (let r = 0; r < 9; r++) {
+      for (let c = 0; c < 9; c++) {
+        const p = board[r] && board[r][c];
+        if (!p || !p.piece || p.color === king.color) continue;
+        if (attacksKing(p, r, c, kr, kc, board)) n++;
+      }
+    }
+    return n;
+  }
+
+  /** 本次走子后的将军级别：0 无 / 1 王手 / 2 双王手 / 3 詰み（需显式提示） */
+  function resolveCheckTier(board, extra, squares, hint) {
+    if (!squares || !squares.length) return 0;
+    const c = extra && extra.check;
+    let explicit = null;
+    if (extra && extra.checkTier != null) explicit = extra.checkTier;
+    else if (extra && (extra.checkMate || extra.mate)) explicit = 3;
+    else if (c && typeof c === 'object') {
+      if (c.tier != null) explicit = c.tier;
+      else if (c.mate === true || c.checkmate === true) explicit = 3;
+    }
+    if (explicit == null && hint) explicit = hint;
+    const n = tierNumber(explicit);
+    if (n > 0) return n;
+    let max = 0;
+    for (let i = 0; i < squares.length; i++) max = Math.max(max, countCheckers(board, squares[i]));
+    return max >= 2 ? 2 : 1;
+  }
+
+  function captureLevelOf(piece) {
+    if (!piece) return 1;
+    const name = String(piece.piece || piece);
+    return CAPTURE_LEVEL[name] || 1;
+  }
+
+  /** 当前动效档位：off（关闭/减少动态）/ lite（少量 DOM 层）/ full（完整 DOM 层） */
+  function motionTier() {
+    if (global.FX && typeof global.FX.tier === 'function') {
+      try { return global.FX.tier(); } catch (_) { /* 回退手动判断 */ }
+    }
+    if (global.Settings && global.Settings.get('animateMoves') === false) return 'off';
+    try {
+      if (global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches) return 'off';
+    } catch (_) { /* ignore */ }
+    if (global.Settings && global.Settings.get('fxQuality') === 'lite') return 'lite';
+    return 'full';
+  }
+
+  let boardUid = 0;
+
   /** 当前格尺寸（px），由 CSS 变量 --cell-size 驱动，窄屏响应式缩小。
    *  boardEl 上若有内联 --cell-size 覆盖（对局页立绘让位用，见 play.js renderSprites），
    *  优先于全局值——只影响这一块棋盘，复盘/自由摆棋不受牵连。 */
@@ -6555,7 +7010,14 @@
     const scoped = boardEl && boardEl.style && boardEl.style.getPropertyValue('--cell-size');
     const v = scoped || getComputedStyle(document.documentElement).getPropertyValue('--cell-size');
     const n = parseInt(v, 10);
-    if (Number.isFinite(n) && n > 0 && /^\s*[\d.]+px/.test(v)) return n;
+    if (Number.isFinite(n) && n > 0 && /^\s*[\d.]+px/.test(v)) {
+      const main = boardEl && boardEl.closest && boardEl.closest('.stage-main');
+      if (!main || !main.clientWidth || window.innerHeight <= 520) return n;
+      const coords = global.Settings && global.Settings.get('showCoords');
+      const reserve = 362 + (main.querySelector('#demoBar')?.offsetHeight || 0) + (coords ? 22 : 0);
+      const cap = Math.floor(Math.min(main.clientWidth - (coords ? 228 : 206), window.innerHeight - reserve) / 9);
+      return Math.min(n, Math.max(38, cap));
+    }
     // 移动端自适应（PLAN §N）：--cell-size 为 'auto' 时按视口宽度推导。
     // 注意：CSS 自定义属性不解析 vw/min()（getComputedStyle 拿到的是原始 token），
     // 因此手机端媒体查询里 --cell-size 设为 auto，由这里按视口算出像素值。
@@ -6629,6 +7091,15 @@
       this.targets = [];        // 合法目标
       this.interactive = false; // 是否可交互（走子方）
       this.readonly = false;    // 完全只读（回放）
+      // ---- 统一打击感（2026-12-27）----
+      this.checkTierHint = 0;   // 一次性的将军级别提示（setCheckTier）；0=按盘面自动
+      this.lastImpact = null;   // 最近一次已调度的事件（调试/页面可读）
+      this._impactUid = ++boardUid;
+      this._impactSeq = 0;
+      this._impactToken = 0;
+      this._pendingImpact = null;
+      this._impactTimers = [];
+      this._destroyed = false;
       this.build();
     }
 
@@ -6645,11 +7116,27 @@
       if (global.FX) global.FX.attach(this.boardEl);
     }
 
-    /** 视图卸载时调用：解绑 canvas 特效层，释放 rAF / ResizeObserver */
+    /** 视图卸载时调用：解绑 canvas 特效层，释放 rAF / ResizeObserver，清掉打击层与定时器 */
     destroy() {
+      this._destroyed = true;
+      this._impactToken += 1;            // 让尚未执行的微任务失效
+      this._pendingImpact = null;
+      this._clearImpactVisuals();
       if (global.FX && this.boardEl) global.FX.detach(this.boardEl);
       this.boardEl = null;
       this.cells = [];
+    }
+
+    /**
+     * 将军级别提示（2026-12-27）：1 王手 / 2 双王手 / 3 詰み；0 = 按盘面自动推断。
+     * 一次性：下一次真正改盘面的 render 把它锁进该手事件，结算时消费。页面在进入
+     * 「詰み」局面的那次渲染之前调用即可（也容忍 render 后、微任务结算前才调用）；
+     * 没赶上改盘面渲染的提示会在同盘重绘/首帧时作废，不会污染下一局。
+     * 不调用也能自动识别王手/双王手，只是 3 级（詰み）必须由调用方给规则信号。
+     */
+    setCheckTier(tier) {
+      this.checkTierHint = tierNumber(tier);
+      return this;
     }
 
     /**
@@ -6804,17 +7291,28 @@
     }
 
     /**
-     * 走子动效：给「本帧刚落下的那一格」打上动画类（CSS 负责演出，见 board.css）。
+     * 走子事件调度（2026-12-27 统一打击感；取代旧的「同步只挂 CSS 类」）。
      *
-     * 触发条件刻意收紧：
-     *  - 首次渲染（prev 为 null）→ 不播；
+     * 触发条件仍刻意收紧：
+     *  - 首次渲染（prev 为 null）→ 不播、不发事件（进房/重连首帧不重放旧手）；
      *  - **本帧局面与上一帧完全相同**（选中/取消选中、切视角、resize、同帧内的后续重绘）
-     *    → 直接返回，**既不清也不挂**：动画类与 `.piece-anim` 包裹保持原样，动画不被打断、
-     *    也不会重播（增量渲染保证这些格子不会被重建）；
-     *  - 只有「本轮 diff 出恰好一枚新棋子」才播；装载新盘面/悔棋（一次变多枚）不播。
+     *    → 直接返回，**既不清也不挂**：动画与事件都不打断、不重播；
+     *  - 只有「本轮 diff 出恰好一枚新棋子」才结算；装载新盘面/悔棋（一次变多枚）→
+     *    清掉上一手残留后不播。
+     *
+     * 为什么用微任务延后一拍结算：对局页同一帧内先 `setModel`（新盘面 + 上一步的
+     * check 状态）再 `setCheck`（新 check）——若在第一次 render 就结算，会拿到**上一步**
+     * 的将军格而误报。压到微任务里读最终 extra，既拿到正确的 check，又保证一手只触发一次。
+     *
+     * 事件字段（Sound.playImpact 可直接消费）：
+     *   { id, kind:'move'|'drop', drop, capture, promote, captureLevel:0..3, check:0..3, checkSquares }
+     *  - check 0 无 / 1 王手 / 2 双王手（盘面几何数出 >=2 个攻击子）/ 3 詰み（需显式提示）；
+     *  - 页面接法：opts.onImpact(ev) / boardEl 上的 `shogi-impact` CustomEvent / opts.impactSound。
+     *    注意 impactSound 自动播只适合「只有真实行棋会改盘面」的页面；对局页含感想战/自由摆棋，
+     *    请用 onImpact 按真实对局状态门控（详见交付说明）。
      *
      * 动画挂在包裹层 `.piece-anim` 上（不是棋子本身）：棋子自带 180° 方向旋转
-     * （内联 transform，后手棋子朝下），落子/翻转的 transform 若直接压在棋子上会把
+     * （内联 transform，后手棋子朝下），位移/翻转的 transform 若直接压在棋子上会把
      * 方向旋掉——包一层就互不干扰（外层做位移/翻转，内层保留朝向）。
      *
      * @param {Array|null} prevBoard 上一帧局面的快照
@@ -6822,42 +7320,296 @@
      * @param {string} viewpoint 'b' | 'w'
      */
     animateMove(prevBoard, curBoard, viewpoint) {
-      if (!prevBoard) return;                                // 首次渲染不播
-      if (boardEquals(prevBoard, curBoard)) return;           // 同一局面的重绘：保留已挂动画
-      this.clearAnimClasses();                               // 新的一手 / 新盘面：先清上一帧标记
-      if (window.Settings && window.Settings.get('animateMoves') === false) return;
-      const d = diffBoard(prevBoard, curBoard);
-      if (!d) return;
-      const flipRow = viewpoint === 'w';
-      // ⚠️ `d.to/d.from` 用的是**服务端**行列（diff 直接比较服务端 board），
-      // 必须按视角反解成**显示**格：先手列镜像（服务端 col=6 → 显示 col=2），后手不镜像。
-      const cellAt = (rc) => this.cells[flipRow ? (8 - rc.r) : rc.r][flipRow ? rc.c : (8 - rc.c)];
-      const cell = cellAt(d.to);
-      if (!cell) return;
-      cell.classList.add('anim-enter');
-      if (d.isDrop) cell.classList.add('anim-drop');             // 打子：落得更高更沉
-      if (d.captured) cell.classList.add('anim-capture');        // 吃子：落点红环
-      if (d.promoted) cell.classList.add('anim-promote');        // 升变：再翻一下
-      this.wrapForAnimation(cell);
-      if (d.from) {
-        const fc = cellAt(d.from);
-        if (fc) fc.classList.add('anim-vacate');                 // 出发格：暖光淡出
+      if (!prevBoard) { this.checkTierHint = 0; return; }      // 首次渲染：不播、不发声，丢弃未用提示
+      if (boardEquals(prevBoard, curBoard)) {                  // 同一局面的重绘：保留动画与事件现场
+        // 有待结算的一手时，后续同盘重绘期间的提示仍归这一手；否则说明提示没赶上改盘面渲染，作废（防泄漏）
+        if (!this._pendingImpact) this.checkTierHint = 0;
+        return;
       }
-      // 完整档：CSS 演出之上叠加 canvas 粒子（fx.js；lite/off 档 emit 内部直接返回）
-      if (global.FX && global.FX.tier() === 'full') {
-        const sz = cellSize(this.boardEl);
-        const pt = global.FX.centerOf(this.boardEl, cell);
-        global.FX.emit(this.boardEl, 'ripple', pt.x, pt.y, { size: sz, drop: d.isDrop });
-        if (d.captured) global.FX.emit(this.boardEl, 'sparks', pt.x, pt.y, { size: sz });
-        if (d.promoted) global.FX.emit(this.boardEl, 'glow', pt.x, pt.y, { size: sz });
+      const d = diffBoard(prevBoard, curBoard);
+      this._impactToken += 1;
+      // 提示在“改盘面”的这一刻就随 pending 定格：同帧后续重绘（boardEquals）不能把它清掉
+      const hint = this.checkTierHint;
+      this.checkTierHint = 0;
+      if (!d) {
+        // 一手说不清（整盘装载/悔棋/多格编辑）：撤销上一手残留，不播也不发声
+        this._pendingImpact = null;
+        this._clearImpactVisuals();
+        return;
+      }
+      const token = this._impactToken;
+      this._pendingImpact = { token, d, viewpoint, hint };
+      const run = () => this._flushImpact(token);
+      if (typeof queueMicrotask === 'function') queueMicrotask(run);
+      else if (typeof Promise === 'function') Promise.resolve().then(run);
+      else setTimeout(run, 0);
+    }
+
+    /** 微任务结算：读最终 extra/盘面，发事件一次，再按动效档位决定是否演出 */
+    _flushImpact(token) {
+      if (this._destroyed || token !== this._impactToken || !this.boardEl) return;
+      const pending = this._pendingImpact;
+      if (!pending) return;
+      this._pendingImpact = null;
+      const d = pending.d;
+      const extra = this.extra || {};
+      const board = (this.state && this.state.board) || null;
+      // 被将方 = 刚走子那一方的对手。优先用页面给的 check 格；页面没接 check 时
+      // 用盘面几何补一个（puzzles/correspondence 从未 setCheck，也能得到王手/双王手）。
+      let squares = checkSquaresOf(extra);
+      const mover = d.to && d.to.piece ? d.to.piece.color : null;
+      const opp = mover === 'b' ? 'w' : (mover === 'w' ? 'b' : null);
+      const kingSq = opp ? findKingSq(board, opp) : null;
+      const attackers = kingSq ? countCheckers(board, kingSq) : 0;
+      if (!squares.length && attackers > 0 && kingSq) squares = [kingSq];
+      // setCheckTier 的一次性提示：优先用渲染时锁进 pending 的；兼容 render 之后、结算之前才设的情况
+      const hint = pending.hint || this.checkTierHint;
+      this.checkTierHint = 0;
+      let check = resolveCheckTier(board, extra, squares, hint);
+      if (check === 1 && attackers >= 2) check = 2;
+      const ev = {
+        id: this._impactUid + ':' + (++this._impactSeq),
+        kind: d.isDrop ? 'drop' : 'move',
+        drop: !!d.isDrop,
+        capture: !!d.captured,
+        promote: !!d.promoted,
+        captureLevel: d.captured ? captureLevelOf(d.capturedPiece) : 0,
+        check,
+        checkSquares: squares.slice(),
+      };
+      this.lastImpact = ev;
+      this._renderImpactVisual(pending, ev);
+      this._emitImpactEvent(ev);
+    }
+
+    /** 事件出口：opts.onImpact → 棋盘元素冒泡 CustomEvent → （可选）opts.impactSound（true 或门控函数）自动播 */
+    _emitImpactEvent(ev) {
+      if (typeof this.opts.onImpact === 'function') {
+        try { this.opts.onImpact(ev); } catch (_) { /* 页面回调异常不影响动画 */ }
+      }
+      try {
+        if (this.boardEl && typeof global.CustomEvent === 'function' && this.boardEl.dispatchEvent) {
+          this.boardEl.dispatchEvent(new global.CustomEvent('shogi-impact', { detail: ev, bubbles: true }));
+        }
+      } catch (_) { /* ignore */ }
+      const snd = this.opts.impactSound;
+      if (snd && global.Sound && typeof global.Sound.playImpact === 'function') {
+        // impactSound 支持 true 或 (ev) => boolean：对局页可用函数按「是否真实行棋」门控
+        let ok = true;
+        if (typeof snd === 'function') {
+          try { ok = snd(ev) !== false; } catch (_) { ok = false; }
+        }
+        if (ok) {
+          try { global.Sound.playImpact(ev); } catch (_) { /* 静音失败不影响棋盘 */ }
+        }
       }
     }
 
-    /** 清掉全部格子的走子动效标记（只在"新的一手到来"时调用） */
+    /**
+     * 演出：棋子本体沿用 board.css 的 `.anim-*` 类触发；impact.css 覆盖成新的
+     * 「落定顿挫」并把出发格位移写进 `--td-dx/--td-dy`。碎金/升变/将军的层用
+     * 绝对定位的 `.impact-layer`（pointer-events:none，不参与布局 → 不重排、不挡点击）。
+     */
+    _renderImpactVisual(pending, ev) {
+      this._clearImpactVisuals();
+      const tier = motionTier();
+      if (tier === 'off' || !this.boardEl) return;          // 关闭动效 / 减少动态：仍保留事件与声音
+      const rich = tier === 'full';
+      const d = pending.d;
+      const viewpoint = this.viewpoint || pending.viewpoint || 'b';
+      const flip = viewpoint === 'w';
+      // ⚠️ `d.to/d.from` 是**服务端**行列；按当前视角反解成显示格（先手列镜像、后手行列同向）。
+      const cellAt = (rc) => this.cells[flip ? (8 - rc.r) : rc.r][flip ? rc.c : (8 - rc.c)];
+      const dest = cellAt(d.to);
+      if (!dest) return;
+      const sz = Number(dest._size) || cellSize(this.boardEl) || 40;
+      dest.classList.add('anim-enter');
+      if (d.isDrop) dest.classList.add('anim-drop');
+      if (d.captured) dest.classList.add('anim-capture');
+      if (d.promoted) dest.classList.add('anim-promote');
+      let dx = 0;
+      let dy = 0;
+      if (d.from) {
+        // 出发格 → 落点格的屏幕位移：翻转后依然指向真实的出发格（不在翻转时反向飞）
+        const dcol = (c) => (flip ? c : (8 - c));
+        const drow = (r) => (flip ? (8 - r) : r);
+        dx = (dcol(d.from.c) - dcol(d.to.c)) * sz;
+        dy = (drow(d.from.r) - drow(d.to.r)) * sz;
+      } else if (d.isDrop) {
+        dy = -Math.round(sz * 0.42);                      // 打子：从更高处压下来
+      }
+      dest.style.setProperty('--td-size', sz + 'px');
+      dest.style.setProperty('--td-dx', dx + 'px');
+      dest.style.setProperty('--td-dy', dy + 'px');
+      this.wrapForAnimation(dest);
+      this._focusCell(dest, d.promoted ? 640 : d.captured ? 480 : d.isDrop ? 420 : 360);
+      const kind = d.promoted ? 'promote' : (d.captured ? 'capture' : (d.isDrop ? 'drop' : 'move'));
+      this._mountLayer(dest, kind, { size: sz, rich, captureLevel: ev.captureLevel });
+      let life = d.promoted ? 580 : d.captured ? 480 : d.isDrop ? 400 : 350;
+      if (d.from) {
+        const src = cellAt(d.from);
+        if (src && src !== dest) {
+          src.classList.add('anim-vacate');
+          this._mountLayer(src, 'vacate', { size: Number(src._size) || sz, rich });
+          this._focusCell(src, 250);
+          this._scheduleImpact(() => src.classList.remove('anim-vacate'), 250);
+        }
+      }
+      if (ev.check > 0) {
+        const seen = {};
+        (ev.checkSquares || []).forEach((sq) => {
+          if (!sq || seen[sq]) return;
+          seen[sq] = true;
+          const kc = this._findCell(sq);
+          if (!kc) return;
+          const ks = Number(kc._size) || sz;
+          this._focusCell(kc, ev.check >= 3 ? 700 : ev.check === 2 ? 560 : 440);
+          this._mountLayer(kc, ev.check >= 3 ? 'mate' : ev.check === 2 ? 'check2' : 'check', { size: ks, rich });
+          life = Math.max(life, ev.check >= 3 ? 720 : ev.check === 2 ? 580 : 480);
+        });
+      }
+      // 收尾：解除落点动画类与焦点提升（层各自按寿命清理；新的一手到来时会整体提前清掉）
+      this._scheduleImpact(() => {
+        dest.classList.remove('anim-enter', 'anim-drop', 'anim-capture', 'anim-promote');
+      }, life);
+    }
+
+    /**
+     * 往格子里挂一层打击演出节点（纯装饰、绝对定位、aria-hidden）。
+     * 关键定位用内联样式写死：即使 impact.css 尚未载入也不会变成 flex 子项把棋盘挤动。
+     * @returns {HTMLElement|null}
+     */
+    _mountLayer(cell, kind, opt) {
+      if (!cell || !cell.appendChild || !global.document) return null;
+      const o = opt || {};
+      const size = Math.max(18, Number(o.size) || 40);
+      const rich = o.rich !== false;
+      const layer = global.document.createElement('div');
+      layer.className = 'impact-layer';
+      layer.setAttribute('data-impact', kind);
+      layer.setAttribute('aria-hidden', 'true');
+      layer.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;overflow:visible;z-index:8;';
+      layer.style.setProperty('--td-size', size + 'px');
+      const add = (cls, vars) => {
+        const el = global.document.createElement('i');
+        el.className = cls;
+        el.setAttribute('aria-hidden', 'true');
+        if (vars) { for (const k in vars) el.style.setProperty(k, vars[k]); }
+        layer.appendChild(el);
+        return el;
+      };
+      const dur = (a, b) => (a + Math.random() * (b - a)).toFixed(0) + 'ms';
+      if (kind === 'move' || kind === 'drop') {
+        add('impact-ring');
+        if (kind === 'drop') add('impact-ring is-late');
+      } else if (kind === 'vacate') {
+        add('impact-ring is-soft');
+      } else if (kind === 'capture') {
+        add('impact-flash');
+        add('impact-ring');
+        const level = Math.max(1, Math.min(3, Number(o.captureLevel) || 1));
+        let n = level >= 3 ? 10 : level >= 2 ? 8 : 6;       // 吃大子：碎金更多
+        if (!rich) n = Math.max(3, Math.ceil(n / 2));         // 轻量档：减量，仍保留“碎金”识别
+        for (let i = 0; i < n; i++) {
+          const a = (Math.PI * 2 * i) / n + (Math.random() - 0.5) * 0.6;
+          const dist = size * (0.3 + Math.random() * 0.4);
+          add('impact-shard' + (i % 3 === 1 ? ' is-amber' : i % 3 === 2 ? ' is-pale' : ''), {
+            '--td-tx': (Math.cos(a) * dist).toFixed(1) + 'px',
+            '--td-ty': (Math.sin(a) * dist - size * 0.06).toFixed(1) + 'px',
+            '--td-rot': Math.round((Math.random() * 2 - 1) * 180) + 'deg',
+            '--td-delay': Math.round(Math.random() * 24) + 'ms',
+            '--td-dur': dur(240, 400),
+            '--td-scale': (0.55 + Math.random() * 0.45).toFixed(2),
+          });
+        }
+      } else if (kind === 'promote') {
+        add('impact-sheen');
+        add('impact-ring');
+        if (rich) add('impact-ring is-late');
+        const n = rich ? 6 : 3;
+        for (let i = 0; i < n; i++) {
+          const a = -Math.PI / 2 + (Math.random() - 0.5) * 2.2;
+          const dist = size * (0.28 + Math.random() * 0.34);
+          add('impact-mote', {
+            '--td-tx': (Math.cos(a) * dist).toFixed(1) + 'px',
+            '--td-ty': (Math.sin(a) * dist).toFixed(1) + 'px',
+            '--td-delay': dur(20, 140),
+            '--td-dur': dur(320, 460),
+            '--td-w': (2.5 + Math.random() * 2).toFixed(1) + 'px',
+          });
+        }
+      } else if (kind === 'check' || kind === 'check2' || kind === 'mate') {
+        add('impact-flash');
+        add('impact-ring');
+        if (kind !== 'check') add('impact-ring is-late');
+        if (kind === 'mate') {
+          const corners = ['c1', 'c2', 'c3', 'c4'];
+          for (let i = 0; i < corners.length; i++) {
+            const sx = i % 2 === 0 ? -1 : 1;
+            const sy = i < 2 ? -1 : 1;
+            add('impact-corner ' + corners[i], {
+              '--td-cx': (sx * size * 0.05).toFixed(1) + 'px',
+              '--td-cy': (sy * size * 0.05).toFixed(1) + 'px',
+            });
+          }
+        }
+      }
+      cell.appendChild(layer);
+      const life = kind === 'mate' ? 720 : kind === 'promote' ? 600 : kind === 'check2' ? 580
+        : kind === 'check' ? 480 : kind === 'capture' ? 480 : kind === 'vacate' ? 290
+          : kind === 'drop' ? 400 : 350;
+      // 定时兜底：即使页面在后台导致 animationend 不触发/CSS 未载入，也不留下装饰节点
+      this._scheduleImpact(() => {
+        if (layer.parentNode) layer.parentNode.removeChild(layer);
+      }, life);
+      return layer;
+    }
+
+    /** 短暂提升格子层级，让位移中的棋子/装饰层盖过相邻格，结束后自动复位（不改布局） */
+    _focusCell(cell, ms) {
+      if (!cell) return;
+      cell.classList.add('impact-focus');
+      this._scheduleImpact(() => cell.classList.remove('impact-focus'), ms);
+    }
+
+    /** 统一管理打击层定时器（下一手/销毁时全部撤销，杜绝旧定时器误删新节点） */
+    _scheduleImpact(fn, ms) {
+      const id = setTimeout(() => {
+        const i = this._impactTimers.indexOf(id);
+        if (i >= 0) this._impactTimers.splice(i, 1);
+        try { fn(); } catch (_) { /* ignore */ }
+      }, ms);
+      this._impactTimers.push(id);
+    }
+
+    /** 清掉当前打击演出（层节点、动画类、层级提升、定时器），不动棋盘结构 */
+    _clearImpactVisuals() {
+      this._impactTimers.forEach((id) => clearTimeout(id));
+      this._impactTimers = [];
+      if (this.boardEl && this.boardEl.querySelectorAll) {
+        const layers = this.boardEl.querySelectorAll('.impact-layer');
+        for (let i = layers.length - 1; i >= 0; i--) {
+          const n = layers[i];
+          if (n.parentNode) n.parentNode.removeChild(n);
+        }
+      }
+      this.clearAnimClasses();
+    }
+
+    /** 清掉全部格子的走子动效标记与位移变量（新的一手/新盘面/销毁时调用） */
     clearAnimClasses() {
-      const CLS = ['anim-enter', 'anim-drop', 'anim-capture', 'anim-promote', 'anim-vacate'];
+      const CLS = ['anim-enter', 'anim-drop', 'anim-capture', 'anim-promote', 'anim-vacate', 'impact-focus'];
       for (let r = 0; r < 9; r++) {
-        for (let c = 0; c < 9; c++) this.cells[r][c].classList.remove(...CLS);
+        for (let c = 0; c < 9; c++) {
+          const cell = this.cells[r] && this.cells[r][c];
+          if (!cell) continue;
+          cell.classList.remove(...CLS);
+          if (cell.style && cell.style.removeProperty) {
+            cell.style.removeProperty('--td-dx');
+            cell.style.removeProperty('--td-dy');
+            cell.style.removeProperty('--td-size');
+          }
+        }
       }
     }
 
@@ -6897,8 +7649,8 @@
         const lastTo = lm.length >= 4 ? lm.slice(2, 4) : lm;
         this.highlightSq(lastTo, 'last');
       }
-      // 王手红格
-      (extra.check || []).forEach((sq) => this.highlightSq(sq, 'check'));
+      // 王手红格（extra.check 兼容旧方格数组与 { squares, tier, mate } 对象）
+      checkSquaresOf(extra).forEach((sq) => this.highlightSq(sq, 'check'));
       // 选中
       if (this.selected) {
         this.highlightSq(this.selected, 'sel');
@@ -6982,6 +7734,11 @@
       container.appendChild(wrap);
     });
   }
+
+  // 纯盘面工具挂到类上，便于无浏览器单测（不新增全局名字）
+  ShogiBoard.checkAttackers = countCheckers;      // (board, sq) => 攻击该格的敌子数（>=2 双王手）
+  ShogiBoard.captureLevelOf = captureLevelOf;     // (piece) => 1..3
+  ShogiBoard.findKingSq = findKingSq;             // (board, 'b'|'w') => 方格名|null
 
   global.ShogiBoard = ShogiBoard;
   global.diffBoard = diffBoard;          // 纯函数，供测试直接验证走子识别
@@ -8206,7 +8963,7 @@
       owned: true,
       locked: false,
       equipped: true,
-      asset: { kind: 'image', value: '/img/anime/koharu.jpg' },
+      asset: { kind: 'image', value: '/img/anime/koharu.webp' },
       character: {
         title: '天锻道场见习生',
         subtitle: '温柔元气 · 道场向导',
@@ -8239,7 +8996,7 @@
       owned: true,
       locked: false,
       equipped: false,
-      asset: { kind: 'image', value: '/img/anime/rin.jpg' },
+      asset: { kind: 'image', value: '/img/anime/rin.webp' },
       character: {
         title: '苍穹居飞车棋士',
         subtitle: '冷峻凌厉 · 速攻派',
@@ -8268,13 +9025,13 @@
   const MODE_ORDER = ['full', 'quiet', 'classic'];
   const MODE_LABELS = {
     full: '完整演出',
-    quiet: '静谧立绘',
+    quiet: '仅角色',
     classic: '传统道场',
   };
 
   function normalizeChar(raw) {
     const ch = (raw && raw.character && typeof raw.character === 'object') ? raw.character : {};
-    const portrait = (raw && raw.asset && raw.asset.value) || raw.portrait || '/img/anime/koharu.jpg';
+    const portrait = (raw && raw.asset && raw.asset.value) || raw.portrait || '/img/anime/koharu.webp';
     const lines = Object.assign({
       check: '王手！',
       promote: '成駒！',
@@ -8417,19 +9174,20 @@
   }
 
   /** 从服务端拉取最新角色图鉴、持有态与钱包 */
+  let rosterRequest = 0;
   async function syncRoster() {
+    const request = ++rosterRequest;
+    const identity = accountToken();
     try {
       const res = await fetch('/api/characters', { headers: authHeaders() });
       const data = await res.json().catch(() => null);
+      if (request !== rosterRequest || identity !== accountToken()) return getRoster();
       if (res.ok && data && data.ok && Array.isArray(data.characters) && data.characters.length) {
         rosterState.loggedIn = !!data.loggedIn;
         rosterState.wallet = data.wallet || { coin: 0 };
         rosterState.equippedId = normalizeId(data.equippedId) || data.characters[0].id;
         rosterState.list = data.characters.map(normalizeChar);
         rosterState.loaded = true;
-        if (rosterState.loggedIn && rosterState.equippedId && global.Settings) {
-          global.Settings.set('animeChar', rosterState.equippedId);
-        }
         emitRoster();
         return getRoster();
       }
@@ -8446,13 +9204,6 @@
     const target = rosterState.list.find((c) => c.id === nid);
     if (!target) return { ok: false, error: '角色不存在' };
     if (!target.owned) return { ok: false, error: '尚未持有该角色，请先购买解锁' };
-
-    rosterState.equippedId = target.id;
-    rosterState.list = rosterState.list.map((c) => Object.assign({}, c, { equipped: c.id === target.id }));
-    if (global.Settings && typeof global.Settings.set === 'function') {
-      global.Settings.set('animeChar', target.id);
-    }
-    emitRoster();
 
     const tok = accountToken();
     if (tok) {
@@ -8471,6 +9222,12 @@
         return { ok: false, error: '网络异常，未能同步到服务器' };
       }
     }
+    if (tok !== accountToken()) return { ok: false, error: '身份已切换' };
+    rosterRequest += 1;
+    rosterState.equippedId = target.id;
+    rosterState.list = rosterState.list.map((c) => Object.assign({}, c, { equipped: c.id === target.id }));
+    if (!tok && global.Settings) global.Settings.set('animeChar', target.id);
+    emitRoster();
     return { ok: true, character: target };
   }
 
@@ -8665,6 +9422,503 @@
     isPromoteUsi,
   };
 })(window);
+
+/* ==== js/stage.js ==== */
+/**
+ * stage.js — 四种棋局界面的统一舞台（练习 / 对弈 / 复盘 / 感想战）
+ *
+ * 设计目标：只统一「外壳」——页面头部、模式标识与切换、棋手栏、棋盘区、走子记录、
+ * 操作区与手机端布局；各模式原有的规则、状态同步与专属面板一律保留。
+ *
+ * 使用方式（各 View 的 render 返回字符串，mount 时绑定）：
+ *   Stage.head({ mode:'practice', title:'练习棋盘', subtitle:'…', extra:'<…>' })
+ *   Stage.modeSwitch('practice')                  // 已包含在 head 内
+ *   Stage.playerBar({ … }) / Stage.handRow({ … }) / Stage.boardArea({ … })
+ *   Stage.scene({ … })                            // 棋盘 + 上下棋手栏
+ *   Stage.panelHead('着法记录', { id:'…' })
+ *   const stage = Stage.bind(root, { mode:'play', onSwitch })   // 绑定模式切换
+ *   stage.setMode('demo'); stage.destroy();
+ *
+ * 角色：只读取 `character` 元数据（名称 / 称号 / 徽记）做一行只读小字，
+ *      绝不渲染旧立绘、头像或横幅；头像由调用方通过 `avatarId` 独立填充。
+ *      兼容 char.character.* 与 anime.js 归一化后的扁平字段。
+ *
+ * 样式全部在 css/stage.css；加载顺序：stage.js 在 practice.js 之前，
+ * stage.css 在 app.html 所有样式之后（覆盖旧布局）。
+ * 纯函数（modeSwitch / playerBar / characterText …）挂在 window.Stage，
+ * 供 node:test 直接验证。
+ */
+(function (global) {
+  'use strict';
+
+  /** 动态文案查词典（I18N 未加载时原样返回） */
+  function tr(text) {
+    try {
+      if (global.I18N && typeof global.I18N.t === 'function') return global.I18N.t(text);
+    } catch (_) { /* 翻译失败不影响舞台 */ }
+    return text;
+  }
+
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+
+  // ==================================================================
+  // 模式配置
+  // ==================================================================
+  const MODES = {
+    practice: {
+      id: 'practice', label: '练习', seal: '練', en: 'PRACTICE', href: '/practice',
+      title: '练习棋盘', sub: '同屏双人 · 标准将棋 · 不记战绩',
+    },
+    play: {
+      id: 'play', label: '对战', seal: '対', en: 'ONLINE MATCH', href: '/lobby',
+      title: '对局', sub: '在线对局 · 实时同步',
+    },
+    review: {
+      id: 'review', label: '复盘', seal: '譜', en: 'REVIEW', href: '/profile.html#records',
+      title: '棋谱复盘', sub: '打谱 · 研究 · 分享',
+    },
+    demo: {
+      id: 'demo', label: '感想战', seal: '感', en: 'POST-GAME', href: '',
+      title: '感想战', sub: '终局推演 · 按规则演示，不入正式棋谱',
+    },
+  };
+  /** 切换条的展示顺序 */
+  const MODE_ORDER = ['practice', 'play', 'review', 'demo'];
+  /** 需要切换模式时（练习/对弈/复盘）的落地页：对弈入口去大厅，其余直达 */
+  const MODE_HREF = {
+    practice: '/practice',
+    play: '/lobby',
+    review: '/profile.html#records',
+    demo: '',
+  };
+
+  function modeConfig(id) {
+    return MODES[id] || MODES.play;
+  }
+
+  /** 模式切换条（纯函数）。当前模式高亮；感想战只能由终局自动进入，因此非当前时锁定。 */
+  function modeSwitch(activeId) {
+    const items = MODE_ORDER.map((id) => {
+      const m = MODES[id];
+      const active = id === activeId;
+      const cls = 'stage-switch-item' + (active ? ' is-active' : '') + (id === 'demo' && !active ? ' is-locked' : '');
+      const inner = `<span class="stage-switch-glyph" aria-hidden="true">${m.seal}</span>`
+        + `<span class="stage-switch-label">${esc(tr(m.label))}</span>`
+        + `<span class="stage-switch-en">${m.en}</span>`;
+      if (id === 'demo') {
+        if (active) return `<span class="${cls}" data-stage-target="${id}" aria-current="page">${inner}</span>`;
+        const attrs = ' aria-disabled="true" title="' + esc(tr('终局后自动进入感想战')) + '"';
+        return `<button class="${cls}" type="button" data-stage-target="${id}"${attrs}>${inner}</button>`;
+      }
+      // 当前模式用 <span>：即使绑定脚本尚未执行，误点当前页签也不会触发导航（对局中不会误退）
+      if (active) return `<span class="${cls}" data-stage-target="${id}" aria-current="page">${inner}</span>`;
+      return `<a class="${cls}" data-stage-target="${id}" href="${MODE_HREF[id]}">${inner}</a>`;
+    }).join('');
+    return `<nav class="stage-switch" aria-label="${esc(tr('棋局模式'))}" data-stage-switch>${items}</nav>`;
+  }
+
+  // ==================================================================
+  // 头部
+  // ==================================================================
+  /**
+   * 统一页面头部：模式印章 + 标题 / 副标题 + 右侧扩展区（房间信息、回合、操作）+ 模式切换条。
+   * @param {{mode:string,title?:string,subtitle?:string,titleId?:string,id?:string,extra?:string,className?:string}} opts
+   */
+  function head(opts) {
+    const o = opts || {};
+    const m = modeConfig(o.mode);
+    const titles = Object.keys(MODES)
+      .map((id) => ` data-stage-title-${id}="${esc(tr(MODES[id].title))}"`).join('');
+    const subs = Object.keys(MODES)
+      .map((id) => ` data-stage-sub-${id}="${esc(tr(MODES[id].sub))}"`).join('');
+    const title = o.title != null ? esc(tr(o.title)) : esc(tr(m.title));
+    const subtitle = o.subtitle != null ? esc(tr(o.subtitle)) : esc(tr(m.sub));
+    return `<header class="stage-head${o.className ? ' ' + o.className : ''}"${o.id ? ` id="${esc(o.id)}"` : ''} data-stage-head>
+  <div class="stage-head-top">
+    <div class="stage-head-copy">
+      <div class="stage-kicker">
+        <span class="stage-seal" aria-hidden="true" data-stage-mode-seal>${m.seal}</span>
+        <span class="stage-mode-name" data-stage-mode-name>${esc(tr(m.label))}</span>
+        <span class="stage-mode-en" data-stage-mode-en>${m.en}</span>
+      </div>
+      <h1 class="stage-title"${o.titleId ? ` id="${esc(o.titleId)}"` : ''} data-stage-title${titles}>${title}</h1>
+      <p class="stage-sub" data-stage-sub${subs}>${subtitle}</p>
+    </div>
+    ${o.extra ? `<div class="stage-head-extra">${o.extra}</div>` : ''}
+  </div>
+  ${modeSwitch(o.mode)}
+</header>`;
+  }
+
+  // ==================================================================
+  // 棋手栏 / 持驹 / 棋盘区 / 棋局场景
+  // ==================================================================
+  /**
+   * 统一棋手栏。
+   *  头像：avatarId（由调用方填 state.players[].avatar 等，独立于角色）；seatGlyph 为无头像时的座位徽记。
+   *  角色：characterId 生成只读文本位（Stage.fillCharacter 填充），不渲染任何立绘。
+   * @param {object} o
+   */
+  function playerBar(o) {
+    o = o || {};
+    const pos = o.position === 'top' ? 'top' : 'bottom';
+    const color = o.color || '';
+    const seatLabel = o.label != null ? o.label : (color === 'w' ? '後手' : '先手');
+    const classes = ['stage-player', 'player-bar', 'stage-player--' + pos];
+    if (o.className) classes.push(o.className);
+    const aria = o.ariaLabel || (pos === 'top' ? '上方玩家' : '下方玩家');
+    let avatar = '';
+    if (o.avatarId) {
+      avatar = `<span class="player-avatar stage-avatar" id="${esc(o.avatarId)}" aria-hidden="true">${o.avatarGlyph || ''}</span>`;
+    } else if (o.seatGlyph) {
+      avatar = `<span class="stage-avatar stage-avatar--seat" aria-hidden="true">${esc(o.seatGlyph)}</span>`;
+    }
+    const seat = o.labelId
+      ? `<span class="stage-player-seat" id="${esc(o.labelId)}">${esc(tr(seatLabel))}</span>`
+      : (o.showSeat ? `<span class="stage-player-seat">${esc(tr(seatLabel))}</span>` : '');
+    const name = o.name === false ? '' : `<strong class="name"${o.nameId ? ` id="${esc(o.nameId)}"` : ''}>${o.name != null ? esc(o.name) : '—'}</strong>`;
+    const role = o.roleId
+      ? `<span class="stage-player-role stage-role" id="${esc(o.roleId)}" hidden>${esc(tr(o.roleLabel || '行棋中'))}</span>`
+      : '';
+    const sub = `<div class="rating stage-player-sub"${o.ratingId ? ` id="${esc(o.ratingId)}"` : ''}>${o.rating || ''}</div>`;
+    const character = o.characterId
+      ? `<div class="stage-character-line" id="${esc(o.characterId)}" hidden></div>`
+      : '';
+    const clock = o.clockId
+      ? `<div class="player-clock stage-clock" id="${esc(o.clockId)}">${o.clock != null ? esc(o.clock) : '—'}</div>`
+      : '';
+    return `<section class="${classes.join(' ')}"${o.id ? ` id="${esc(o.id)}"` : ''}${color ? ` data-color="${esc(color)}"` : ''} aria-label="${esc(tr(aria))}">
+      ${avatar}
+      <div class="stage-player-body">
+        <div class="stage-player-line">${seat}${name}${role}</div>
+        ${sub}
+        ${character}
+      </div>
+      ${clock}
+    </section>`;
+  }
+
+  /** 持驹行：外层 hand-row 绑定样式，内层 hand-pieces 由 FreeBoard/ShogiBoard 填充棋子 */
+  function handRow(o) {
+    o = o || {};
+    const label = o.label != null ? o.label : '持驹';
+    return `<div class="hand-row stage-hand${o.className ? ' ' + o.className : ''}"${o.id ? ` id="${esc(o.id)}"` : ''}>
+      <span class="hand-label">${esc(tr(label))}</span>
+      <div class="hand-pieces"${o.piecesId ? ` id="${esc(o.piecesId)}"` : ''}></div>
+    </div>`;
+  }
+
+  /** 棋盘区：上持驹（对手/上方）/ 棋盘 / 可选附加节点（如复盘自由摆放面板）/ 下持驹（自己/下方） */
+  function boardArea(o) {
+    o = o || {};
+    const cls = ['board-area', 'stage-board-area'];
+    if (o.className) cls.push(o.className);
+    return `<div class="${cls.join(' ')}"${o.id ? ` id="${esc(o.id)}"` : ''}>
+      ${o.topHand || ''}
+      <div class="board-wrap${o.boardClass ? ' ' + o.boardClass : ''}"${o.boardId ? ` id="${esc(o.boardId)}"` : ''}></div>
+      ${o.afterBoard || ''}
+      ${o.bottomHand || ''}
+    </div>`;
+  }
+
+  /**
+   * 棋局场景：上棋手栏 → 棋盘区 → 下棋手栏。
+   * @param {{id?:string,className?:string,viewpoint?:string,topPlayer?:string,board?:string,bottomPlayer?:string,after?:string}} o
+   */
+  function scene(o) {
+    o = o || {};
+    const cls = ['stage-arena'];
+    if (o.className) cls.push(o.className);
+    return `<div class="${cls.join(' ')}"${o.id ? ` id="${esc(o.id)}"` : ''}${o.viewpoint ? ` data-viewpoint="${esc(o.viewpoint)}"` : ''}>
+      ${o.topPlayer || ''}
+      ${o.board || ''}
+      ${o.bottomPlayer || ''}
+      ${o.flanks === false ? '' : flank('left') + flank('right')}
+      ${o.after || ''}
+    </div>`;
+  }
+
+  /**
+   * 两侧透明角色（宽屏显示、窄屏由 CSS 隐藏）。放在棋盘区两侧的独立网格列内，
+   * 结构上不覆盖棋盘、持驹与操作区；不接收指针事件。
+   */
+  function flank(side) {
+    return `<div class="stage-flank stage-flank--${side}" aria-hidden="true" hidden>`
+      + '<img class="stage-character-art" alt="" decoding="async"></div>';
+  }
+
+  /**
+   * 取透明角色素材地址：优先 character.portrait，其次 sprite.value（仅 image），
+   * 只接受站内绝对路径，避免把外部/非法内容注入 img.src。
+   * 兼容 Anime.activeChar() 的扁平对象（自带 portrait）与 players[seat] 形状。
+   */
+  function characterPortrait(raw) {
+    if (!raw) return '';
+    if (typeof raw === 'string') raw = { portrait: raw };
+    const meta = (raw.character && typeof raw.character === 'object') ? raw.character : raw;
+    let url = '';
+    if (meta.portrait) url = meta.portrait;
+    else if (raw.portrait) url = raw.portrait;
+    else if (raw.sprite && raw.sprite.kind === 'image' && raw.sprite.value) url = raw.sprite.value;
+    return (typeof url === 'string' && /^\/(?:img|uploads)\/[^\\\s"'<>]+$/.test(url)) ? url : '';
+  }
+
+  /**
+   * 填充两侧透明角色。左 = 先手（b），右 = 后手（w）；传入 null / 无素材则隐藏该侧。
+   * @param {Element|string} [root] 省略时取当前舞台根节点
+   * @param {{b?:any,w?:any,left?:any,right?:any}} src
+   */
+  function setFlanks(root, src) {
+    let el = null;
+    if (root && root.nodeType === 1) el = root;
+    else if (typeof root === 'string') el = document.getElementById(root);
+    if (!el) el = currentRoot();
+    if (!el) return;
+    const s = charactersEnabled() && src ? src : {};
+    const pairs = [
+      ['left', s.b != null ? s.b : s.left],
+      ['right', s.w != null ? s.w : s.right],
+    ];
+    pairs.forEach(([side, raw]) => {
+      const box = el.querySelector('.stage-flank--' + side);
+      if (!box) return;
+      const img = box.querySelector('img');
+      const url = characterPortrait(raw);
+      if (!img || !url) {
+        if (img) img.removeAttribute('src');
+        box.hidden = true;
+        return;
+      }
+      if (!img.__stageBound) {
+        img.__stageBound = true;
+        // 素材缺失时隐藏该侧，避免出现破图图标；素材到达后再显示（不遮挡棋盘）。
+        img.addEventListener('error', () => { box.hidden = true; });
+        img.addEventListener('load', () => { if (img.getAttribute('src')) box.hidden = false; });
+      }
+      if (img.getAttribute('src') !== url) {
+        box.hidden = true;   // 等 load 事件再显示；error 则保持隐藏
+        img.src = url;
+      }
+      if (img.complete && img.naturalWidth > 0) box.hidden = false;
+    });
+  }
+
+  // ==================================================================
+  // 面板 / 走子记录 / 操作区
+  // ==================================================================
+  /** 面板标题行（标题 + 右侧小工具/提示） */
+  function panelHead(title, o) {
+    o = o || {};
+    const level = o.level === 2 ? 2 : 3;
+    return `<div class="stage-panel-head">
+      <h${level} class="stage-panel-title"${o.id ? ` id="${esc(o.id)}"` : ''}>${esc(tr(title))}</h${level}>
+      ${o.extra || ''}
+    </div>`;
+  }
+
+  /** 走子记录面板（练习 / 对弈 / 复盘共用外壳；列表内容由各模式生成） */
+  function recordPanel(o) {
+    o = o || {};
+    const level = o.level === 2 ? 2 : 3;
+    const tag = o.tag || 'div';
+    return `<section class="stage-panel stage-panel--record${o.className ? ' ' + o.className : ''}"${o.id ? ` id="${esc(o.id)}"` : ''}${o.labelledBy ? ` aria-labelledby="${esc(o.labelledBy)}"` : (o.ariaLabel ? ` aria-label="${esc(tr(o.ariaLabel))}"` : '')}>
+      ${panelHead(o.title, { id: o.titleId, level, extra: o.headExtra || '' })}
+      <${tag} class="stage-moves${o.listClass ? ' ' + o.listClass : ''}"${o.listId ? ` id="${esc(o.listId)}"` : ''}></${tag}>
+      ${o.foot || ''}
+    </section>`;
+  }
+
+  /** 操作区外壳（按钮组 + 可选说明）；hidden 由调用方控制 */
+  function dock(inner, o) {
+    o = o || {};
+    return `<div class="stage-dock${o.className ? ' ' + o.className : ''}"${o.id ? ` id="${esc(o.id)}"` : ''}${o.hidden ? ' hidden' : ''}${o.ariaLabel ? ` role="group" aria-label="${esc(tr(o.ariaLabel))}"` : ''}>
+      ${o.label ? `<span class="stage-dock-label">${esc(tr(o.label))}</span>` : ''}
+      ${inner}
+    </div>`;
+  }
+
+  // ==================================================================
+  // 角色只读文本（不渲染立绘 / 头像）
+  // ==================================================================
+  /**
+   * 读取角色元数据为只读文本：优先 `character` 字段（仅名称 / 称号 / 徽记），
+   * 兼容 anime.js 归一化后的扁平对象与纯字符串。绝不读取 portrait/asset 等图片字段。
+   * @returns {string} 形如「小春 · 天锻道场见习生」，无可用字段时返回 ''
+   */
+  function characterText(raw) {
+    if (!raw) return '';
+    if (typeof raw === 'string') return raw;
+    const meta = (raw.character && typeof raw.character === 'object') ? raw.character : raw;
+    const name = raw.name || meta.name || '';
+    const title = meta.title || meta.badge || '';
+    if (name && title) return name + ' · ' + title;
+    return name || title || '';
+  }
+
+  /** 把角色只读文本写入文本位；无数据 / 关闭角色系统时隐藏该行 */
+  function fillCharacter(el, raw) {
+    if (!el) return;
+    const text = charactersEnabled() && raw ? characterText(raw) : '';
+    if (el.textContent !== text) el.textContent = text;
+    el.hidden = !text;
+  }
+
+  /** 角色系统是否处于启用态（遵循 FEATURE_ANIME + Settings.animeMode，经 anime.js 判断） */
+  function charactersEnabled() {
+    try {
+      return !!(global.Anime && typeof global.Anime.isEnabled === 'function' && global.Anime.isEnabled());
+    } catch (_) { return false; }
+  }
+
+  // ==================================================================
+  // 模式切换绑定 / 运行时切换模式
+  // ==================================================================
+  /**
+   * 绑定模式切换条。点击当前模式不动；点击「感想战」时若不在感想战 → 阻止跳转并调用 onSwitch，
+   * 未提供 onSwitch 时提示「终局后自动进入」。
+   * @returns {{mode:string,setMode:Function,destroy:Function}}
+   */
+  function bind(root, opts) {
+    const o = opts || {};
+    const el = root && root.nodeType === 1 ? root : (root && root[0]) || null;
+    const state = {
+      mode: o.mode || (el && el.getAttribute('data-stage-mode')) || 'play',
+      onSwitch: typeof o.onSwitch === 'function' ? o.onSwitch : null,
+      destroyed: false,
+    };
+    if (!el) return { get mode() { return state.mode; }, setMode() {}, destroy() {} };
+
+    function setMode(mode) {
+      const m = modeConfig(mode);
+      state.mode = m.id;
+      const nav = el.querySelector('[data-stage-switch]');
+      if (nav && el.getAttribute('data-stage-mode') !== m.id) nav.outerHTML = modeSwitch(m.id);
+      el.setAttribute('data-stage-mode', m.id);
+      const seal = el.querySelector('[data-stage-mode-seal]');
+      if (seal) seal.textContent = m.seal;
+      const name = el.querySelector('[data-stage-mode-name]');
+      if (name) name.textContent = tr(m.label);
+      const en = el.querySelector('[data-stage-mode-en]');
+      if (en) en.textContent = m.en;
+      const title = el.querySelector('[data-stage-title]');
+      if (title) {
+        const t = title.getAttribute('data-stage-title-' + m.id);
+        title.textContent = t || tr(m.title);
+      }
+      const sub = el.querySelector('[data-stage-sub]');
+      if (sub) {
+        const t = sub.getAttribute('data-stage-sub-' + m.id);
+        sub.textContent = t || tr(m.sub);
+      }
+      el.querySelectorAll('[data-stage-target]').forEach((item) => {
+        const id = item.getAttribute('data-stage-target');
+        const active = id === m.id;
+        item.classList.toggle('is-active', active);
+        item.classList.toggle('is-locked', id === 'demo' && !active);
+        if (active) item.setAttribute('aria-current', 'page');
+        else item.removeAttribute('aria-current');
+        if (id === 'demo') {
+          if (active) {
+            item.removeAttribute('aria-disabled');
+            item.removeAttribute('title');
+          } else {
+            item.setAttribute('aria-disabled', 'true');
+            item.setAttribute('title', tr('终局后自动进入感想战'));
+          }
+        }
+      });
+      try {
+        el.dispatchEvent(new global.CustomEvent('stage-mode', { detail: { mode: m.id } }));
+      } catch (_) { /* 老浏览器忽略 */ }
+    }
+
+    function onClick(ev) {
+      const item = ev.target && ev.target.closest ? ev.target.closest('[data-stage-target]') : null;
+      if (!item || !el.contains(item)) return;
+      const target = item.getAttribute('data-stage-target');
+      if (target === state.mode) { ev.preventDefault(); return; }
+      if (target === 'demo') {
+        ev.preventDefault();
+        if (state.onSwitch && state.onSwitch('demo') === true) return;
+        if (global.UI && typeof global.UI.toast === 'function') {
+          global.UI.toast(tr('感想战在对局终局后自动进入；当前没有已结束的对局。'));
+        }
+        return;
+      }
+      if (state.onSwitch && state.onSwitch(target, ev) === false) ev.preventDefault();
+    }
+
+    el.addEventListener('click', onClick);
+    // 初始同步：把模板里的 active 状态与 state.mode 对齐
+    setMode(state.mode);
+
+    const controller = {
+      get mode() { return state.mode; },
+      setMode,
+      destroy() {
+        if (state.destroyed) return;
+        state.destroyed = true;
+        if (el.__stageCtl === controller) { try { delete el.__stageCtl; } catch (_) { el.__stageCtl = null; } }
+        try { el.removeEventListener('click', onClick); } catch (_) { /* 忽略 */ }
+      },
+    };
+    // 供模块（如 play-demo.js 终局进入感想战）在不重复绑定监听的前提下切换模式
+    el.__stageCtl = controller;
+    return controller;
+  }
+
+  /**
+   * 运行时切换当前已绑定舞台的模式（供 play-demo.js 等模块调用）。
+   * @param {string} mode
+   * @param {Element|string} [root] 省略时取文档中第一个已绑定舞台
+   */
+  function setMode(mode, root) {
+    let el = null;
+    if (root && root.nodeType === 1) el = root;
+    else if (typeof root === 'string') el = document.getElementById(root);
+    if (!el) el = currentRoot();
+    if (!el) return false;
+    const ctl = el.__stageCtl;
+    if (!ctl) return false;
+    ctl.setMode(mode);
+    return true;
+  }
+
+  /** 查找当前舞台根节点（document 中第一个 [data-stage-mode]） */
+  function currentRoot() {
+    try { return document.querySelector('[data-stage-mode]'); } catch (_) { return null; }
+  }
+
+  global.Stage = {
+    MODES,
+    MODE_ORDER,
+    MODE_HREF,
+    tr,
+    esc,
+    modeConfig,
+    modeSwitch,
+    head,
+    playerBar,
+    handRow,
+    boardArea,
+    scene,
+    panelHead,
+    recordPanel,
+    dock,
+    characterText,
+    characterPortrait,
+    fillCharacter,
+    charactersEnabled,
+    setFlanks,
+    bind,
+    setMode,
+    currentRoot,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
 
 /* ==== js/router.js ==== */
 /**
@@ -9120,7 +10374,7 @@
       </div>
 
       <div class="anime-stage" id="animeStage" role="button" tabindex="0" aria-label="点击与看板娘对话">
-        <img class="anime-stage-img" id="animeStageImg" src="/img/anime/koharu.jpg" alt="看板娘立绘">
+        <img class="anime-stage-img" id="animeStageImg" src="/img/anime/koharu.webp" alt="小春">
         <div class="anime-stage-vignette"></div>
         <div class="anime-stage-top">
           <div class="anime-char-tag">
@@ -9129,13 +10383,13 @@
           </div>
           <div class="anime-stage-actions">
             <button type="button" class="anime-chip-btn" id="animeSwitchChar">切换角色</button>
-            <button type="button" class="anime-chip-btn" id="animeZenBtn" aria-pressed="false">纯享立绘</button>
+            <button type="button" class="anime-chip-btn" id="animeZenBtn" aria-pressed="false">欣赏角色</button>
           </div>
         </div>
         <div class="anime-dialogue" id="animeDialogue">
           <div class="anime-dialogue-head">
             <span id="animeCharTitle">天锻道场见习生</span>
-            <span class="anime-dialogue-hint">点击立绘对话</span>
+            <span class="anime-dialogue-hint">点击角色对话</span>
           </div>
           <p class="anime-dialogue-text" id="animeDialogueText">欢迎回到天锻道场！今天也一起下一盘好棋吧。</p>
         </div>
@@ -9345,7 +10599,7 @@
         const img = $('animeStageImg');
         if (img && img.getAttribute('src') !== ch.portrait) {
           img.setAttribute('src', ch.portrait);
-          img.alt = ch.name + '立绘';
+          img.alt = ch.name;
         }
         if ($('animeCharName')) $('animeCharName').textContent = ch.name;
         if ($('animeCharBadge')) $('animeCharBadge').textContent = ch.badge;
@@ -9383,7 +10637,7 @@
         if (!animeLobby || !animeZenBtn) return;
         const zen = animeLobby.classList.toggle('is-zen');
         animeZenBtn.setAttribute('aria-pressed', zen ? 'true' : 'false');
-        animeZenBtn.textContent = zen ? '恢复面板' : '纯享立绘';
+        animeZenBtn.textContent = zen ? '恢复面板' : '欣赏角色';
       };
       const onModeCycle = () => {
         if (global.Anime) global.Anime.cycleMode();
@@ -13176,6 +14430,139 @@
 (function (global) {
   'use strict';
 
+  // ==================================================================
+  // 棋盘 / 棋子皮肤属性（2026-12-27）
+  //
+  // 约定：`html[data-board-skin="kaya|sumi|<物品 skin 键>"]`、
+  //       `html[data-piece-skin="kinki|ryoko|<物品 skin 键>"]`；
+  //       未装备 / 卸下 / 失效时**移除属性**（不写空串），CSS 回退基础样式。
+  // 皮肤键来自服务端 appearance / 快照的 `skin` 字段，前端不自行发明业务规则；
+  // 启动时由本模块兜底拉一次 `/api/items/bgm-roles`，保证任意页面刷新后也生效
+  // （实时换装由 applyAppearanceFromEquipped 写入，不依赖重新加载）。
+  // ==================================================================
+  const SKIN_ATTRS = [['boardSkin', 'data-board-skin'], ['pieceSkin', 'data-piece-skin']];
+
+  function normalizeSkinToken(value) {
+    const s = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) ? s : '';
+  }
+
+  /** 把皮肤键写入/移除 html 属性；非法或空值一律视为“未装备”。 */
+  function writeSkinAttr(attr, value) {
+    const doc = global.document;
+    const root = doc && doc.documentElement;
+    if (!root || typeof root.setAttribute !== 'function') return;
+    const token = normalizeSkinToken(value);
+    try {
+      if (token) root.setAttribute(attr, token);
+      else root.removeAttribute(attr);
+    } catch (_) { /* 老浏览器忽略 */ }
+  }
+
+  /** 个人名片背景：把当前装备的站内图片 URL 写到 #profileHead 的 CSS 变量（换下/卸下即清除）。 */
+  function writeNamecard(url) {
+    const doc = global.document;
+    const head = doc && typeof doc.getElementById === 'function' ? doc.getElementById('profileHead') : null;
+    if (!head || !head.style) return;
+    const v = typeof url === 'string' ? url.trim() : '';
+    const safe = (v.charAt(0) === '/' && v.charAt(1) !== '/' && v.length > 1)
+      ? v.replace(/["\\\n\r)]/g, '')
+      : '';
+    try {
+      if (safe) {
+        head.classList.add('has-namecard');
+        head.style.setProperty('--namecard-bg', `url("${safe}")`);
+        head.setAttribute('data-namecard', 'on');
+      } else {
+        head.classList.remove('has-namecard');
+        head.style.removeProperty('--namecard-bg');
+        head.removeAttribute('data-namecard');
+      }
+    } catch (_) { /* 老浏览器忽略 */ }
+  }
+
+  /** 应用服务端 appearance 的皮肤键（只处理 data-*；图集/纹理/音频仍由 Sound 负责）。 */
+  function applySkinAppearance(ap) {
+    if (!ap || typeof ap !== 'object') return;
+    for (const [key, attr] of SKIN_ATTRS) {
+      if (key in ap) writeSkinAttr(attr, ap[key]);
+    }
+  }
+
+  /** 从快照里的目录项推导皮肤键：优先服务端 `skin`，旧数据按素材值兜底。 */
+  function itemSkinToken(it) {
+    if (!it || (it.type !== 'board' && it.type !== 'pieces')) return '';
+    const explicit = normalizeSkinToken(it.skin);
+    if (explicit) return explicit;
+    const a = it.asset && typeof it.asset === 'object' ? it.asset : {};
+    if (typeof a.value !== 'string') return '';
+    if (a.kind === 'glyph') return normalizeSkinToken('item-' + a.value);
+    const file = a.value.split(/[?#]/)[0].split('/').pop() || '';
+    const base = file.replace(/\.[a-z0-9]+$/i, '').replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    return normalizeSkinToken('item-' + base);
+  }
+
+  /** 当前登录身份（账号 id）——与 Sound.initFromServer 读取同一来源。 */
+  function currentAccountToken() {
+    try {
+      const g = JSON.parse(global.localStorage.getItem('tdshogi_guest') || 'null');
+      if (g && g.id && String(g.id).includes('.')) return String(g.id);
+    } catch (_) { /* 隐私模式 / 无存储 */ }
+    return null;
+  }
+
+  /** 页面加载兜底：拉一次当前外观并写入皮肤属性（失败静默，保留现有属性）。 */
+  function bootSkinAttributes() {
+    if (typeof global.fetch !== 'function') return;
+    const token = currentAccountToken();
+    const headers = { Accept: 'application/json' };
+    if (token) headers['x-account-token'] = token;
+    try {
+      global.fetch('/api/items/bgm-roles', { headers, credentials: 'same-origin' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (token === currentAccountToken() && d && d.ok && d.appearance) applySkinAppearance(d.appearance);
+        })
+        .catch(() => {});
+    } catch (_) { /* 离线 / 老浏览器 */ }
+  }
+
+  /**
+   * 身份切换（登录 / 登出 / 其它标签页换号）后立即刷新外观：
+   *  - 先清掉上一个身份的皮肤属性与名片背景，避免旧账号皮肤残留；
+   *  - 再按 localStorage 里的当前身份重新拉服务端外观（游客得到 null → 保持已清除）。
+   */
+  function refreshSkinAppearance() {
+    global.PIECE_ATLAS_DEFAULT = 'pieces/kinki.png';
+    if (global.Anime) global.Anime.syncRoster();
+    writeSkinAttr('data-board-skin', '');
+    writeSkinAttr('data-piece-skin', '');
+    writeNamecard(null);
+    try {
+      if (global.Sound && typeof global.Sound.setBoardSkin === 'function') global.Sound.setBoardSkin(null);
+      if (global.Sound && typeof global.Sound.setByoyomiVariant === 'function') global.Sound.setByoyomiVariant(null);
+    } catch (_) { /* Sound 未就绪 */ }
+    bootSkinAttributes();
+  }
+
+  /**
+   * 确保 wardrobe.css 已加载（名片背景 / 装扮缩略图样式）。
+   * 正式入口由 app.html 引入；这里兜底：如果页面尚未登记该样式表，动态补一个，
+   * 避免 SPA 首次进入个人页/装扮页时名片背景没有样式。
+   */
+  function ensureWardrobeStylesheet() {
+    const doc = global.document;
+    if (!doc || !doc.head || typeof doc.createElement !== 'function' || typeof doc.querySelector !== 'function') return;
+    try {
+      if (doc.querySelector('link[href*="wardrobe.css"]')) return;
+      const link = doc.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'css/wardrobe.css';
+      link.setAttribute('data-wardrobe-css', '');
+      doc.head.appendChild(link);
+    } catch (_) { /* 老浏览器忽略 */ }
+  }
+
   function init(ctx) {
     const { $, esc, sessionToken, toast, container, td, on, isLoggedIn } = ctx;
 
@@ -13201,16 +14588,16 @@
         const SLOT_LABELS = {
           character: '角色',
           avatar: '头像',
+          namecard: '名片背景',
           'bgm-menu': '菜单BGM',
           'bgm-game': '开局BGM',
           'bgm-endgame': '终盘BGM',
-          sprite: '立绘',
           pieces: '棋子',
           board: '棋盘',
           byoyomi: '读秒音',
         };
         // 与 src/items/catalog.js 的 SLOTS 顺序一致
-        const SLOTS = ['character', 'avatar', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'sprite', 'pieces', 'board', 'byoyomi'];
+        const SLOTS = ['character', 'avatar', 'namecard', 'board', 'pieces', 'bgm-menu', 'bgm-game', 'bgm-endgame', 'byoyomi'];
         // BGM 可自由装配到任意一栏（菜单/开局/终盘），顺序与 SLOTS 中 BGM 槽一致
         const BGM_SLOTS = [['bgm-menu', '菜单'], ['bgm-game', '开局'], ['bgm-endgame', '终盘']];
         const el = (id) => $(id);
@@ -13234,6 +14621,13 @@
             return `<div class="piece-img shop-piece-cell" style="width:${size}px;height:${size}px;`
               + `background-image:url('${esc(a.value)}');background-position:0 0;`
               + `background-size:${8 * size}px auto;vertical-align:middle;"></div>`;
+          }
+          // 内置棋盘皮肤是无图片的 CSS 皮肤：缩略图用色块 + 名称，避免把皮肤键当文字/坏图
+          if (it.type === 'board' && a.kind === 'glyph' && a.value) {
+            const size = thumb || 64;
+            return `<div class="skin-swatch" data-skin="${esc(it.skin || a.value)}" title="${esc(it.name || '')}"`
+              + ` style="width:${size}px;height:${size}px;display:inline-flex;align-items:center;justify-content:center;`
+              + `border-radius:6px;font-size:${thumb ? 10 : 12}px;background:linear-gradient(145deg,#d9b272,#8a5a2b);color:#fff;">${esc(it.name || '')}</div>`;
           }
           if (a.kind === 'image' && a.value) {
             const dim = thumb
@@ -13341,7 +14735,7 @@
               ? `<span class="shop-price owned">已拥有</span>`
               : `<span class="shop-price">💰 ${esc(String(it.price))}</span>`;
           const fullDesc = (it.desc || SLOT_LABELS[it.type] || it.type) + (unlocked ? ' · ' + unlocked : '');
-          return `<div class="shop-card rarity-${esc(rarity)}${equippedSlot ? ' equipped' : ''}">`
+          return `<div class="shop-card rarity-${esc(rarity)}${equippedSlot ? ' equipped' : ''}" data-kind="${esc(it.type)}">`
             + `<div class="shop-card-badge rarity-${esc(rarity)}">${esc(rarity)}</div>`
             + (equippedSlot
               ? `<div class="shop-card-badge equipped-tag">装备中</div>`
@@ -13399,6 +14793,7 @@
               // ⚠️ 2026-10-08 修复：res.equipped 是原始 store 数据（不含 DEFAULT_EQUIP 回落），
               // 直接覆盖会丢掉默认装备 → 改用 loadSnapshot 重刷完整快照。
               await loadSnapshot();
+              if (slot === 'character' && global.Anime) await global.Anime.syncRoster();
               if (slot.indexOf('bgm-') === 0 && window.Sound && window.Sound.initFromServer) {
                 window.Sound.initFromServer();
               }
@@ -13419,12 +14814,20 @@
           const eq = snap.equipped || {};
           const cat = (id) => (id ? catById(id) : null);
           const pieces = cat(eq.pieces);
+          const board = cat(eq.board);
+          const namecard = cat(eq.namecard);
+          // 棋盘 / 棋子皮肤：实时写 html 属性（CSS 按 data-board-skin / data-piece-skin 换肤）
+          writeSkinAttr('data-board-skin', itemSkinToken(board));
+          writeSkinAttr('data-piece-skin', itemSkinToken(pieces));
+          // 个人名片背景：实时换到个人页身份卡（卸下时清除，回到普通名片）
+          writeNamecard(namecard && namecard.asset && namecard.asset.kind === 'image' ? namecard.asset.value : null);
           // 未装备 → 回到游戏基础图集（不是商品默认装扮）
           window.PIECE_ATLAS_DEFAULT = (pieces && pieces.asset && pieces.asset.value) || 'pieces/kinki.png';
           // 棋盘纹理：与 Sound 启动时同一入口（CSS 变量），棋盘已渲染也会即时换肤
-          const board = cat(eq.board);
           if (window.Sound && window.Sound.setBoardSkin) {
-            window.Sound.setBoardSkin((board && board.asset && board.asset.value) || null);
+            // 内置 glyph 棋盘皮肤没有图片 URL → 传 null 清掉旧纹理，交给 data-board-skin + CSS
+            const boardUrl = board && board.asset && board.asset.kind === 'image' ? board.asset.value : null;
+            window.Sound.setBoardSkin(boardUrl);
           }
           try { document.dispatchEvent(new CustomEvent('tdshogi-appearance')); } catch (_) {}
           const byo = cat(eq.byoyomi);
@@ -13559,6 +14962,8 @@
 
         // ---- 初始化：按登录态分流 ----
         if (!isLoggedIn(ctx.guest.id)) {
+          // 登出 / 切换为游客：清掉上一个身份的皮肤属性与名片背景（旧头像/皮肤不能残留）
+          refreshSkinAppearance();
           el('itemsGuest').style.display = 'block';
           el('itemsBody').style.display = 'none';
           return; // 游客：不发请求
@@ -13574,7 +14979,30 @@
     };
   }
 
-  global.ProfileItems = { init };
+  global.ProfileItems = {
+    init, applySkinAppearance, itemSkinToken, writeSkinAttr, writeNamecard,
+    refreshSkinAppearance,
+  };
+
+  // 放在脚本末尾：bundle 在 </body> 前加载，DOM 已就绪；页面刷新后无需进入个人页也生效。
+  if (global.document) {
+    ensureWardrobeStylesheet();
+    if (global.document.readyState === 'loading') {
+      global.document.addEventListener('DOMContentLoaded', bootSkinAttributes, { once: true });
+    } else {
+      bootSkinAttributes();
+    }
+  }
+  // 跨标签页身份切换（boot.js 的 storage 监听会重连+重挂当前 View；这里同步刷新皮肤属性）
+  try {
+    global.addEventListener('storage', (e) => {
+      if (!e || e.key !== 'tdshogi_guest') return;
+      refreshSkinAppearance();
+      if (global.Sound && typeof global.Sound.initFromServer === 'function') {
+        try { global.Sound.initFromServer(); } catch (_) { /* BGM 刷新失败不影响装扮 */ }
+      }
+    });
+  } catch (_) { /* 老浏览器忽略 */ }
 })(window);
 
 /* ==== js/profile.js ==== */
@@ -13683,7 +15111,7 @@
       </div>
 
       <!-- 身份卡 -->
-      <div class="card profile-head">
+      <div class="card profile-head" id="profileHead">
         <div class="profile-avatar" id="avatar" title="点击更换头像" style="cursor:pointer;">棋</div>
         <div style="flex:1;">
           <div style="font-size:24px;font-weight:800;font-family:var(--font-serif);" id="pName">无名棋士</div>
@@ -13825,7 +15253,7 @@
 
         <!-- 未登录：引导（不发任何请求） -->
         <div id="itemsGuest" style="display:none;padding:28px 24px;font-size:13px;color:var(--text-dim);line-height:1.9;">
-          登录后可用道具 / 装扮：头像、BGM、对战立绘、棋子与棋盘皮肤。
+          登录后可用道具 / 装扮：角色、头像、名片背景、BGM、棋子与棋盘皮肤。
           请在上方「🔐 账号」处注册或登录（游客无道具）。
         </div>
 
@@ -13866,7 +15294,7 @@
                 <button class="shop-tab" data-cat="character" type="button">角色</button>
                 <button class="shop-tab" data-cat="avatar" type="button">头像</button>
                 <button class="shop-tab" data-cat="bgm" type="button">BGM</button>
-                <button class="shop-tab" data-cat="sprite" type="button">立绘</button>
+                <button class="shop-tab" data-cat="namecard" type="button">名片背景</button>
                 <button class="shop-tab" data-cat="pieces" type="button">棋子</button>
                 <button class="shop-tab" data-cat="board" type="button">棋盘</button>
                 <button class="shop-tab" data-cat="byoyomi" type="button">读秒音</button>
@@ -14053,10 +15481,20 @@
         }
       });
 
+      // 登录 / 登出 / 换号：视觉装扮（皮肤属性、名片背景）与 BGM 三轨都按新身份重新加载
+      function refreshIdentityAppearance() {
+        if (global.ProfileItems && typeof global.ProfileItems.refreshSkinAppearance === 'function') {
+          global.ProfileItems.refreshSkinAppearance();
+        }
+        if (global.Sound && typeof global.Sound.initFromServer === 'function') global.Sound.initFromServer();
+      }
+
       function applySession(token, name, flash) {
         localStorage.setItem(SESSION_KEY, token);
         guest = { id: token, name };
         global.NAV.saveGuest(guest);
+        // 登录 / 换号后立即刷新棋盘棋子皮肤属性与名片背景（跨页面 SPA 切换也生效）
+        refreshIdentityAppearance();
         renderAccountUI();
         // ⚠️ 2026-10-02 体验修复：成功提示改为 reload 后展示（此前先 toast 再 reload，
         // 消息被刷新立刻吞掉，用户以为没成功）。用 sessionStorage 跨越重挂传递。
@@ -14134,6 +15572,7 @@
         // 重置为新的游客身份（**新 id** 才会让 nav.js 的 storage 同步判定为"身份变更"）
         const fresh = { id: global.NAV.genId(), name: global.NAV.randomName() };
         global.NAV.saveGuest(fresh);
+        refreshIdentityAppearance();
         // ⚠️ 登出提示同样跨重挂保留（否则「已退出登录」永远看不到）；文案点明已切回游客身份
         window.sessionStorage.setItem('tdshogi_flash', '已退出登录，已切换为游客身份');
         // SPA：同 applySession——以新游客身份重连 WS 后重挂当前 View，不整页 reload
@@ -14169,6 +15608,7 @@
         localStorage.removeItem(SESSION_KEY);
         const fresh = { id: global.NAV.genId(), name: global.NAV.randomName() };
         global.NAV.saveGuest(fresh);
+        refreshIdentityAppearance();
         window.sessionStorage.setItem('tdshogi_flash', '已退出所有设备');
         guest = fresh;
         if (api.reconnectAs) api.reconnectAs(fresh.id);
@@ -14364,6 +15804,10 @@
           renderEloChart(p.history || []);
           renderRecords(data.records || []);
           renderHonors(data.honors);
+          // 个人名片背景（独立装扮槽 namecard）：本人与他人视图都用服务端下发的 URL 实际渲染
+          if (global.ProfileItems && typeof global.ProfileItems.writeNamecard === 'function') {
+            global.ProfileItems.writeNamecard(data.namecard);
+          }
           if (!isSelf) {
             // 看别人时，头部显示的必须是被查看者的名字（页面初始渲染的是"我"的名字）
             const name = data.name || '无名棋士';
@@ -14484,14 +15928,33 @@
           const result = r.result === 'b' ? '先手胜' : r.result === 'w' ? '后手胜' : (r.resultDetail || '和棋');
           const iWon = mineIsB ? r.result === 'b' : r.result === 'w';
           const cls = iWon ? 'result-win' : 'result-lose';
+          // 概览接口返回的是轻量摘要（含 moveCount，不含完整 moves 数组）；
+          // 旧调用可能只带 moves，故两者兜底，避免最近对局恒显示“0 手”。
+          const moveCount = typeof r.moveCount === 'number'
+            ? r.moveCount
+            : (Array.isArray(r.moves) ? r.moves.length : 0);
           return `
-        <div class="record-item"${r.id ? ` data-href="review.html?id=${encodeURIComponent(r.id)}"` : ''}>
+        <div class="record-item"${r.id ? ` role="link" tabindex="0" data-href="review.html?id=${encodeURIComponent(r.id)}"` : ''}>
           <div style="font-size:13px;">${esc(names[0])} vs ${esc(names[1])} <span style="color:var(--text-dim);font-size:11px;">（${isSelf ? '我执' : '执'}${mineIsB ? '先' : '后'}手）</span></div>
           <div class="r-result ${cls}">${iWon ? '胜' : (r.result === '-' ? '和' : '负')} · ${esc(result)}</div>
-          <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">${(r.moves || []).length} 手 · ${I18N.fmt(r.createdAt)}</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">${moveCount} 手 · ${I18N.fmt(r.createdAt)}</div>
         </div>
       `;
         }).join('');
+      }
+
+      // 最近对局条目可 Tab 聚焦：回车 / 空格进入复盘（复用 data-href 的点击委托，导航只走一条路）。
+      // 中文输入法组合中的回车/空格不触发（与 records-console.js / gallery.js 同口径）。
+      const recentBox = $('recentRecords');
+      if (recentBox) {
+        on(recentBox, 'keydown', (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          const item = e.target && e.target.closest && e.target.closest('.record-item[data-href]');
+          if (!item) return;
+          e.preventDefault();
+          item.click();
+        });
       }
 
       // ⚠️ 这里曾**重复声明**了一个 `esc()`（文件上方已有）。函数声明在同一作用域里
@@ -16043,8 +17506,8 @@
   /** 着法记录 HTML（纯函数；USI 已由服务端正则校验，仍做转义兜底） */
   function movesHtml(state) {
     const rows = moveRows(state);
-    if (!rows.length) return '<li class="practice-moves-empty">尚未走子</li>';
-    return rows.map((row) => '<li class="practice-move" data-ply="' + row.ply + '" data-side="' + row.side + '">'
+    if (!rows.length) return '<li class="practice-moves-empty stage-moves-empty">尚未走子</li>';
+    return rows.map((row) => '<li class="practice-move stage-move" data-ply="' + row.ply + '" data-side="' + row.side + '">'
       + '<span class="practice-move-no">' + row.no + '.</span>'
       + '<span class="practice-move-side">' + escapeHtml(tr(SIDE_LABEL[row.side])) + '</span>'
       + '<span class="practice-move-usi">' + escapeHtml(row.usi) + '</span>'
@@ -16058,109 +17521,69 @@
     title: '练习棋盘 · TDShogi',
 
     render() {
+      const S = global.Stage;
+      const topHand = S.handRow({ id: 'practiceTopHand', piecesId: 'practiceTopHandPieces', label: '持驹' });
+      const bottomHand = S.handRow({ id: 'practiceBottomHand', piecesId: 'practiceBottomHandPieces', label: '持驹' });
       return `
-  <main class="container practice-page" id="practicePage">
-    <section class="card practice-card" id="practiceCard" aria-labelledby="practiceTitle">
-      <aside class="practice-anime-rail" id="practiceAnimeRail" hidden aria-label="对局角色立绘">
-        <div class="practice-rail-card" id="practiceRailTop">
-          <img class="practice-rail-img" id="practiceRailTopImg" src="" alt="">
-          <div class="practice-rail-vignette"></div>
-          <div class="practice-rail-meta">
-            <span class="practice-rail-side" id="practiceRailTopSide">后手</span>
-            <strong class="practice-rail-name" id="practiceRailTopName">雾岛 凛</strong>
-            <span class="practice-rail-turn" id="practiceRailTopTurn" hidden>行棋中</span>
+  <main class="container stage-page practice-page" id="practicePage" data-stage-mode="practice">
+    ${S.head({
+      mode: 'practice',
+      title: '练习棋盘',
+      subtitle: '同屏双人 · 标准将棋 · 不登录、不记战绩、不计分',
+      extra: '<div class="practice-turn" id="practiceTurn" role="status" aria-live="polite" data-turn="">正在准备棋盘…</div>',
+    })}
+    <div class="stage-layout">
+      <div class="stage-main">
+        ${S.scene({
+          id: 'practiceStage', className: 'practice-stage', viewpoint: 'b',
+          topPlayer: S.playerBar({
+            id: 'practiceTop', position: 'top', color: 'w', labelId: 'practiceTopLabel', name: false,
+            roleId: 'practiceTopRole', characterId: 'practiceTopChar', seatGlyph: '△', ariaLabel: '上方玩家',
+          }),
+          board: S.boardArea({
+            className: 'practice-board-area', topHand, boardId: 'practiceBoard', boardClass: 'practice-board', bottomHand,
+          }),
+          bottomPlayer: S.playerBar({
+            id: 'practiceBottom', position: 'bottom', color: 'b', labelId: 'practiceBottomLabel', name: false,
+            roleId: 'practiceBottomRole', characterId: 'practiceBottomChar', seatGlyph: '▲', ariaLabel: '下方玩家',
+          }),
+        })}
+        ${S.dock(`
+          <div class="stage-actions practice-controls" role="group" aria-label="练习操作">
+            <button class="btn btn-ghost btn-sm practice-btn" id="practiceUndo" type="button" disabled>悔棋</button>
+            <button class="btn btn-ghost btn-sm practice-btn" id="practiceRestart" type="button" disabled>重新开始</button>
+            <button class="btn btn-ghost btn-sm practice-btn" id="practiceFlip" type="button" disabled aria-pressed="false">翻转棋盘</button>
           </div>
-        </div>
-        <div class="practice-rail-card" id="practiceRailBottom">
-          <img class="practice-rail-img" id="practiceRailBottomImg" src="" alt="">
-          <div class="practice-rail-vignette"></div>
-          <div class="practice-rail-meta">
-            <span class="practice-rail-side" id="practiceRailBottomSide">先手</span>
-            <strong class="practice-rail-name" id="practiceRailBottomName">小春</strong>
-            <span class="practice-rail-turn" id="practiceRailBottomTurn" hidden>行棋中</span>
+          <div class="practice-promote" id="practicePromote" role="group" aria-label="选择是否升变" hidden>
+            <span class="practice-promote-text" id="practicePromoteText">这手可以升变，请选择：</span>
+            <div class="practice-promote-actions">
+              <button class="btn btn-primary btn-sm practice-btn" id="practicePromoteYes" type="button">升变</button>
+              <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteNo" type="button">不升变</button>
+              <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteCancel" type="button">取消</button>
+            </div>
           </div>
-        </div>
+          <div class="practice-result" id="practiceResult" role="alert" hidden>
+            <strong class="practice-result-title" id="practiceResultTitle"></strong>
+            <p class="practice-result-detail" id="practiceResultDetail"></p>
+            <div class="practice-result-actions">
+              <button class="btn btn-primary btn-sm practice-btn" id="practiceAgain" type="button">再来一局</button>
+            </div>
+          </div>
+          <div class="practice-status-row stage-status">
+            <div class="practice-status" id="practiceStatus" role="status" aria-live="polite">正在准备棋盘…</div>
+            <button class="btn btn-ghost btn-sm practice-btn practice-retry" id="practiceRetry" type="button" hidden>重试加载</button>
+          </div>
+        `, { className: 'stage-dock--stack', ariaLabel: '练习操作' })}
+      </div>
+      <aside class="stage-side">
+        ${S.recordPanel({
+          title: '着法记录', titleId: 'practiceMovesTitle', level: 2, tag: 'ol', listId: 'practiceMoves',
+          listClass: 'practice-moves', className: 'practice-record', labelledBy: 'practiceMovesTitle',
+          headExtra: '<span class="stage-panel-hint">USI</span>',
+        })}
+        <p class="stage-note">同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。</p>
       </aside>
-
-      <header class="practice-head">
-        <div class="practice-head-text">
-          <h1 class="practice-title" id="practiceTitle">练习棋盘</h1>
-          <p class="practice-sub">同屏双人 · 标准将棋 · 不登录、不记战绩、不计分</p>
-        </div>
-        <div class="practice-turn" id="practiceTurn" role="status" aria-live="polite" data-turn="">正在准备棋盘…</div>
-      </header>
-
-      <div class="practice-stage" id="practiceStage" data-viewpoint="b">
-        <section class="practice-player practice-player--top" id="practiceTop" data-color="w" aria-label="上方玩家">
-          <div class="practice-anime-avatar" id="practiceTopAvatar" hidden><img src="" alt=""></div>
-          <div class="practice-player-meta">
-            <span class="practice-player-label" id="practiceTopLabel">后手</span>
-            <span class="practice-anime-name" id="practiceTopChar" hidden></span>
-            <span class="practice-player-role" id="practiceTopRole" hidden>行棋中</span>
-          </div>
-          <div class="practice-hand" id="practiceTopHand" role="group" aria-label="持驹">
-            <span class="practice-hand-label">持驹</span>
-          </div>
-        </section>
-
-        <div class="board-wrap practice-board" id="practiceBoard"></div>
-
-        <section class="practice-player practice-player--bottom" id="practiceBottom" data-color="b" aria-label="下方玩家">
-          <div class="practice-anime-avatar" id="practiceBottomAvatar" hidden><img src="" alt=""></div>
-          <div class="practice-player-meta">
-            <span class="practice-player-label" id="practiceBottomLabel">先手</span>
-            <span class="practice-anime-name" id="practiceBottomChar" hidden></span>
-            <span class="practice-player-role" id="practiceBottomRole" hidden>行棋中</span>
-          </div>
-          <div class="practice-hand" id="practiceBottomHand" role="group" aria-label="持驹">
-            <span class="practice-hand-label">持驹</span>
-          </div>
-        </section>
-      </div>
-
-      <div class="practice-anime-banner" id="practiceAnimeBanner" hidden>
-        <div class="practice-anime-banner-pic"><img id="practiceAnimeBannerImg" src="" alt=""></div>
-        <div class="practice-anime-banner-body">
-          <div class="practice-anime-banner-name" id="practiceAnimeBannerName"></div>
-          <div class="practice-anime-banner-line" id="practiceAnimeBannerLine"></div>
-        </div>
-      </div>
-
-      <div class="practice-controls" role="group" aria-label="练习操作">
-        <button class="btn btn-ghost btn-sm practice-btn" id="practiceUndo" type="button" disabled>悔棋</button>
-        <button class="btn btn-ghost btn-sm practice-btn" id="practiceRestart" type="button" disabled>重新开始</button>
-        <button class="btn btn-ghost btn-sm practice-btn" id="practiceFlip" type="button" disabled aria-pressed="false">翻转棋盘</button>
-      </div>
-
-      <div class="practice-promote" id="practicePromote" role="group" aria-label="选择是否升变" hidden>
-        <span class="practice-promote-text" id="practicePromoteText">这手可以升变，请选择：</span>
-        <div class="practice-promote-actions">
-          <button class="btn btn-primary btn-sm practice-btn" id="practicePromoteYes" type="button">升变</button>
-          <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteNo" type="button">不升变</button>
-          <button class="btn btn-ghost btn-sm practice-btn" id="practicePromoteCancel" type="button">取消</button>
-        </div>
-      </div>
-
-      <div class="practice-result" id="practiceResult" role="alert" hidden>
-        <strong class="practice-result-title" id="practiceResultTitle"></strong>
-        <p class="practice-result-detail" id="practiceResultDetail"></p>
-        <div class="practice-result-actions">
-          <button class="btn btn-primary btn-sm practice-btn" id="practiceAgain" type="button">再来一局</button>
-        </div>
-      </div>
-
-      <div class="practice-status-row">
-        <div class="practice-status" id="practiceStatus" role="status" aria-live="polite">正在准备棋盘…</div>
-        <button class="btn btn-ghost btn-sm practice-btn practice-retry" id="practiceRetry" type="button" hidden>重试加载</button>
-      </div>
-
-      <section class="practice-record" aria-labelledby="practiceMovesTitle">
-        <h2 class="practice-record-title" id="practiceMovesTitle">着法记录</h2>
-        <ol class="practice-moves" id="practiceMoves"></ol>
-      </section>
-
-      <p class="practice-note">同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。</p>
-    </section>
+    </div>
   </main>`;
     },
 
@@ -16235,23 +17658,23 @@
       // ---------- 棋盘栈（ShogiBoard + FreeBoard） ----------
       function ensureBoard() {
         if (fb) return fb;
-        board = new global.ShogiBoard($('practiceBoard'), {});
+        board = new global.ShogiBoard($('practiceBoard'), { impactSound: () => liveImpact });
         fb = new global.FreeBoard({
           board,
           viewpoint,
           interactive: false,
           mode: 'play',
           hands: {
-            my: $('practiceBottomHand'),
+            my: $('practiceBottomHandPieces'),
             myColor: viewpoint,
-            opp: $('practiceTopHand'),
+            opp: $('practiceTopHandPieces'),
             oppColor: viewpoint === 'b' ? 'w' : 'b',
           },
           onMove: (usi) => { submitMove(usi); },
           onPromoteChoice: ({ usiMove, usiPromote }) => { openPromotion(usiMove, usiPromote); },
         });
         fb.attach();
-        fb.bindHands($('practiceBottomHand'), viewpoint, $('practiceTopHand'), viewpoint === 'b' ? 'w' : 'b');
+        fb.bindHands($('practiceBottomHandPieces'), viewpoint, $('practiceTopHandPieces'), viewpoint === 'b' ? 'w' : 'b');
         return fb;
       }
 
@@ -16304,91 +17727,30 @@
         if ($('practiceTopLabel')) $('practiceTopLabel').textContent = tr(SIDE_LABEL[topColor]);
         if ($('practiceBottomLabel')) $('practiceBottomLabel').textContent = tr(SIDE_LABEL[bottomColor]);
         const activeColor = state && !state.result ? state.turn : null;
-        if (topEl) topEl.classList.toggle('practice-player--active', activeColor === topColor);
-        if (bottomEl) bottomEl.classList.toggle('practice-player--active', activeColor === bottomColor);
+        if (topEl) {
+          topEl.classList.toggle('practice-player--active', activeColor === topColor);
+          topEl.classList.toggle('is-active', activeColor === topColor);
+        }
+        if (bottomEl) {
+          bottomEl.classList.toggle('practice-player--active', activeColor === bottomColor);
+          bottomEl.classList.toggle('is-active', activeColor === bottomColor);
+        }
         if ($('practiceTopRole')) $('practiceTopRole').hidden = activeColor !== topColor;
         if ($('practiceBottomRole')) $('practiceBottomRole').hidden = activeColor !== bottomColor;
 
-        // 二次元角色立绘与状态台词（受 FEATURE_ANIME 与 Settings.animeMode 控制）
+        // 角色只读一行元数据（character），不再展示旧立绘 / 横幅；头像与角色解耦。
         const A = global.Anime;
-        const animeOn = !!(A && A.isEnabled());
-        const charForColor = (c) => (c === 'b' ? A.activeChar() : A.opponentChar());
-        const pageEl = $('practicePage');
-        const cardEl = $('practiceCard');
-        const railEl = $('practiceAnimeRail');
-        if (pageEl) pageEl.classList.toggle('has-anime', animeOn);
-        if (cardEl) cardEl.classList.toggle('has-anime', animeOn);
-        if (railEl) railEl.hidden = !animeOn;
-        if (topEl) topEl.classList.toggle('practice-player--has-anime', animeOn);
-        if (bottomEl) bottomEl.classList.toggle('practice-player--has-anime', animeOn);
-        const topAv = $('practiceTopAvatar');
-        const botAv = $('practiceBottomAvatar');
-        const topCh = $('practiceTopChar');
-        const botCh = $('practiceBottomChar');
-        const banner = $('practiceAnimeBanner');
-        if (animeOn) {
-          const tc = charForColor(topColor);
-          const bc = charForColor(bottomColor);
-          // 左侧大立绘卡（桌面端主展示）
-          const syncRail = (prefix, ch, color) => {
-            const card = $(prefix);
-            const img = $(prefix + 'Img');
-            const side = $(prefix + 'Side');
-            const name = $(prefix + 'Name');
-            const turn = $(prefix + 'Turn');
-            const isAct = activeColor === color;
-            const isWin = !!(state && state.result && state.result === color);
-            const isLose = !!(state && state.result && state.result !== '-' && state.result !== color);
-            if (card) {
-              card.classList.toggle('is-active', isAct);
-              card.classList.toggle('is-win', isWin);
-              card.classList.toggle('is-lose', isLose);
-            }
-            if (img && img.getAttribute('src') !== ch.portrait) { img.src = ch.portrait; img.alt = ch.name; }
-            if (side) side.textContent = tr(SIDE_LABEL[color]);
-            if (name) name.textContent = ch.name;
-            if (turn) turn.hidden = !isAct;
-          };
-          syncRail('practiceRailTop', tc, topColor);
-          syncRail('practiceRailBottom', bc, bottomColor);
-
-          if (topAv) {
-            topAv.hidden = false;
-            const img = topAv.querySelector('img');
-            if (img && img.getAttribute('src') !== tc.portrait) { img.src = tc.portrait; img.alt = tc.name; }
-          }
-          if (botAv) {
-            botAv.hidden = false;
-            const img = botAv.querySelector('img');
-            if (img && img.getAttribute('src') !== bc.portrait) { img.src = bc.portrait; img.alt = bc.name; }
-          }
-          if (topCh) { topCh.hidden = false; topCh.textContent = tc.name; }
-          if (botCh) { botCh.hidden = false; botCh.textContent = bc.name; }
-          if (banner) {
-            banner.hidden = false;
-            const focusColor = state && state.result
-              ? (state.result === 'w' ? 'w' : 'b')
-              : (activeColor || 'b');
-            const fc = charForColor(focusColor);
-            const bImg = $('practiceAnimeBannerImg');
-            if (bImg && bImg.getAttribute('src') !== fc.portrait) { bImg.src = fc.portrait; bImg.alt = fc.name; }
-            if ($('practiceAnimeBannerName')) $('practiceAnimeBannerName').textContent = fc.name + ' · ' + fc.title;
-            let line = (fc.greets && fc.greets[0]) || '';
-            if (state && state.result) {
-              line = state.result === '-' ? fc.lines.draw : fc.lines.win;
-            } else if (state && state.check) {
-              line = fc.lines.check;
-            } else if (state && state.moveCount > 0) {
-              line = focusColor === 'b' ? '轮到先手行棋，思考下一步好棋吧。' : '轮到后手行棋，看清局势再落子。';
-            }
-            if ($('practiceAnimeBannerLine')) $('practiceAnimeBannerLine').textContent = line;
-          }
-        } else {
-          if (topAv) topAv.hidden = true;
-          if (botAv) botAv.hidden = true;
-          if (topCh) topCh.hidden = true;
-          if (botCh) botCh.hidden = true;
-          if (banner) banner.hidden = true;
+        const S = global.Stage;
+        if (S && A && typeof S.fillCharacter === 'function') {
+          S.fillCharacter($('practiceTopChar'), topColor === 'b' ? A.activeChar() : A.opponentChar());
+          S.fillCharacter($('practiceBottomChar'), bottomColor === 'b' ? A.activeChar() : A.opponentChar());
+        }
+        // 宽屏两侧透明角色：先手在左、后手在右（窄屏由 CSS 隐藏；不遮棋盘）
+        if (S && A && typeof S.setFlanks === 'function') {
+          S.setFlanks($('practicePage'), {
+            b: typeof A.activeChar === 'function' ? A.activeChar() : null,
+            w: typeof A.opponentChar === 'function' ? A.opponentChar() : null,
+          });
         }
         const flipBtn = $('practiceFlip');
         if (flipBtn) flipBtn.setAttribute('aria-pressed', viewpoint === 'w' ? 'true' : 'false');
@@ -16434,7 +17796,7 @@
         // 着法记录
         const movesEl = $('practiceMoves');
         if (movesEl) {
-          movesEl.innerHTML = state ? movesHtml(state) : '<li class="practice-moves-empty">尚未走子</li>';
+          movesEl.innerHTML = state ? movesHtml(state) : '<li class="practice-moves-empty stage-moves-empty">尚未走子</li>';
           // 记录栏限高（CSS max-height + overflow-y:auto）时，保证最后一步始终滚进视区。
           if (state && state.moveCount) movesEl.scrollTop = movesEl.scrollHeight;
         }
@@ -16457,9 +17819,11 @@
       }
 
       // ---------- 状态应用 ----------
+      let liveImpact = false;
       function applyState(next, opts) {
         if (!next) return;
         const prevCount = state ? state.moveCount : -1;
+        liveImpact = prevCount >= 0 && next.moveCount === prevCount + 1;
         state = next;
         snapshots.set(next.moveCount, next);
         for (const k of Array.from(snapshots.keys())) {
@@ -16645,6 +18009,10 @@
       on($('practicePromoteNo'), 'click', () => choosePromotion(false));
       on($('practicePromoteCancel'), 'click', () => cancelPromotion());
 
+      // 统一舞台：绑定模式切换条（练习 / 对弈 / 复盘 / 感想战）
+      const stageCtl = global.Stage ? global.Stage.bind($('practicePage'), { mode: 'practice' }) : null;
+      teardown.push(() => { if (stageCtl) stageCtl.destroy(); });
+
       ensureBoard();
       renderChrome();
       loadInitial();
@@ -16659,6 +18027,7 @@
       if (global.Settings && typeof global.Settings.subscribe === 'function') {
         teardown.push(global.Settings.subscribe((_s, key) => {
           if (key === 'animeMode' || key === 'animeChar') renderChrome();
+          if (state && (key === 'showCoords' || key === 'highlightLastMove')) paintBoard();
         }));
       }
 
@@ -16671,6 +18040,7 @@
           try { fb.destroy(); } catch (_) { /* 忽略卸载异常 */ }
           fb = null;
         }
+        if (board) board.destroy();
         board = null;
       });
     },
@@ -16722,7 +18092,7 @@
       <div>
         <div class="anime-panel-kicker" aria-hidden="true">CHARACTER DORM &nbsp; / &nbsp; 寮舎</div>
         <h1 class="char-dorm-title">角色寮</h1>
-        <p class="char-dorm-sub">切换大厅看板娘与对局出战角色；新上架角色可在此预览并解锁。</p>
+        <p class="char-dorm-sub">选择陪伴你进入大厅与棋局的角色。头像、名片和棋具可在<a href="profile.html#items">个人装扮</a>中单独更换。</p>
       </div>
       <div class="char-dorm-wallet" id="charDormWallet">
         <span class="char-wallet-pill" id="charWalletPill">加载中…</span>
@@ -16745,7 +18115,7 @@
 
       <aside class="char-detail card" id="charDetail">
         <div class="char-detail-art">
-          <img id="charDetailImg" src="/img/anime/koharu.jpg" alt="角色立绘">
+          <img id="charDetailImg" src="/img/anime/koharu.webp" alt="角色立绘">
           <div class="char-detail-vignette"></div>
           <div class="char-detail-badges">
             <span class="char-rarity-tag" id="charDetailRarity">R</span>
@@ -16896,7 +18266,7 @@
           if (isEq) {
             actions.innerHTML = '<button type="button" class="btn btn-ghost btn-lg char-act-btn" disabled>✓ 当前看板娘 / 出战中</button>';
           } else if (cur.owned) {
-            actions.innerHTML = `<button type="button" class="btn btn-primary btn-lg char-act-btn" data-act="equip" ${busy ? 'disabled' : ''}>设为看板娘并出战</button>`;
+            actions.innerHTML = `<button type="button" class="btn btn-primary btn-lg char-act-btn" data-act="equip" ${busy ? 'disabled' : ''}>设为当前角色并出战</button>`;
           } else if (cur.limited) {
             actions.innerHTML = '<button type="button" class="btn btn-ghost btn-lg char-act-btn" disabled>限定角色 · 活动或兑换码获取</button>';
           } else if (!roster.loggedIn) {
@@ -18066,50 +19436,51 @@
     title: '复盘 · TDShogi',
 
     render() {
+      const S = global.Stage;
       // —— 原 review.html 的 <main class="container"> … </main> 主体，逐字保留 ——
       return `
-  <main class="container review-page">
+    <main class="container stage-page review-page" id="reviewPage" data-stage-mode="review">
     <!-- 加载中 -->
-    <div id="loading" class="card" style="padding:40px;text-align:center;">
+    <div id="loading" class="card stage-loading" style="padding:40px;text-align:center;">
       加载棋谱中…
     </div>
 
     <!-- 无权限/未找到 -->
-    <div id="error" class="card" style="padding:40px;text-align:center;display:none;color:var(--red-light);">
+    <div id="error" class="card stage-loading" style="padding:40px;text-align:center;display:none;color:var(--st-danger);">
       <div id="errorText"></div>
       <button class="btn btn-ghost" style="margin-top:16px;" data-href="profile.html#records">返回棋谱列表</button>
     </div>
 
     <!-- 复盘器主体 -->
     <div id="review" style="display:none;">
-      <!-- 顶部元信息 -->
-      <div class="card" style="padding:18px;margin-bottom:16px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
-          <div>
-            <div style="font-size:18px;font-weight:800;">
+      ${S.head({
+        mode: 'review',
+        title: '棋谱复盘',
+        titleId: 'rvStageTitle',
+        subtitle: '打谱 · 研究 · 分享',
+        extra: `
+          <div class="stage-versus">
+            <div class="stage-versus-names">
               <span id="rvNameB">先手</span>
-              <span style="margin:0 10px;color:var(--text-dim);font-weight:400;">vs</span>
+              <span class="stage-versus-vs">対</span>
               <span id="rvNameW">後手</span>
             </div>
-            <div style="font-size:12px;color:var(--text-dim);margin-top:4px;">
+            <div class="stage-versus-meta">
               <span id="rvResult"></span>
-              <span style="margin:0 8px;">·</span>
+              <span class="stage-versus-dot">·</span>
               <span id="rvMoves"></span>
-              <span style="margin:0 8px;">·</span>
+              <span class="stage-versus-dot">·</span>
               <span id="rvDate"></span>
             </div>
           </div>
-          <!-- 按钮组样式在 review.css 的 \`.rv-meta-actions\`（手机端要等分两列，
-               所以不能写 inline 的 display/gap——inline 会盖掉媒体查询） -->
           <div class="rv-meta-actions">
             <button class="btn btn-ghost btn-sm" id="btnFlipView" title="切换先手 / 后手视角">🔄 翻转视角</button>
             <button class="btn btn-ghost btn-sm" id="btnSaveStudy" style="display:none;">📚 收藏到研究</button>
             <button class="btn btn-ghost btn-sm" id="btnExportKif">导出 KIF</button>
             <button class="btn btn-ghost btn-sm" id="btnExportCsa">导出 CSA</button>
             <button class="btn btn-ghost btn-sm" data-href="profile.html#records">返回</button>
-          </div>
-        </div>
-      </div>
+          </div>`,
+      })}
 
       <!-- 管理员：对局信息与展示设置（PLAN §L5） -->
       <div class="card" id="adminPanel" style="padding:18px;margin-bottom:16px;display:none;">
@@ -18175,87 +19546,71 @@
         </div>
       </div>
 
-      <div class="review-layout">
-        <!-- 中央棋盘（对战页同款布局：玩家栏 + 棋盘区含持驹） -->
-        <div>
-          <div class="card" style="padding:18px;">
-            <div class="play-main">
-              <!-- 上方玩家栏（对面，复盘默认先手视角） -->
-              <div class="player-bar" id="topPlayerBar">
-                <div>
-                  <div class="name" id="topName">—</div>
-                  <div class="rating" id="topRating"></div>
-                </div>
-                <div class="player-clock" id="topClock">—</div>
-              </div>
-              <div class="board-area">
-                <div class="hand-row" id="oppHand">
-                  <span class="hand-label">持驹</span>
-                  <div class="hand-pieces" id="oppHandPieces"></div>
-                </div>
-                <div class="board-wrap" id="boardContainer"></div>
-                <!-- ⚠️ 2026-10-04 新功能：自由摆放棋子编辑面板 —— 空容器（真按钮由 review.js
-                     动态创建后填充；样式一律 inline，不改 CSS 文件）。仅在自由摆放且棋盘上
-                     选中了某格时由 review.js 显示，其余时刻 display:none。 -->
-                <div id="freePalette" style="display:none;"></div>
-                <div class="hand-row" id="myHand">
-                  <span class="hand-label">持驹</span>
-                  <div class="hand-pieces" id="myHandPieces"></div>
-                </div>
-              </div>
-              <!-- 下方玩家栏 -->
-              <div class="player-bar" id="bottomPlayerBar">
-                <div>
-                  <div class="name" id="bottomName">—</div>
-                  <div class="rating" id="bottomRating"></div>
-                </div>
-                <div class="player-clock" id="bottomClock">—</div>
-              </div>
-            </div>
-          </div>
+      <div class="stage-layout review-layout">
+        <!-- 中央棋盘（与对局 / 练习同一套棋手栏 + 棋盘区） -->
+        <div class="stage-main play-main" id="reviewMain">
+          ${S.scene({
+            id: 'reviewStage', className: 'stage-arena--review',
+            topPlayer: S.playerBar({
+              id: 'topPlayerBar', position: 'top', seatGlyph: '△', labelId: 'topSeat',
+              nameId: 'topName', ratingId: 'topRating', clockId: 'topClock', clock: '—', ariaLabel: '上方玩家',
+            }),
+            board: S.boardArea({
+              id: 'reviewBoardArea',
+              topHand: S.handRow({ id: 'oppHand', piecesId: 'oppHandPieces', label: '持驹' }),
+              boardId: 'boardContainer',
+              afterBoard: '<div id="freePalette" style="display:none;"></div>',
+              bottomHand: S.handRow({ id: 'myHand', piecesId: 'myHandPieces', label: '持驹' }),
+            }),
+            bottomPlayer: S.playerBar({
+              id: 'bottomPlayerBar', position: 'bottom', seatGlyph: '▲', labelId: 'bottomSeat',
+              nameId: 'bottomName', ratingId: 'bottomRating', clockId: 'bottomClock', clock: '—', ariaLabel: '下方玩家',
+            }),
+          })}
+          ${S.dock(`
+            <div class="stage-actions rv-nav-actions" role="group" aria-label="打谱操作">
+              <button class="btn btn-ghost btn-sm" id="btnFirst">⏮ 首手</button>
+              <button class="btn btn-ghost btn-sm" id="btnPrev">◀ 上一手</button>
+              <button class="btn btn-primary btn-sm" id="btnNext">下一手 ▶</button>
+              <button class="btn btn-ghost btn-sm" id="btnLast">末手 ⏭</button>
+              <button class="btn btn-ghost btn-sm" id="btnFreePlace" title="在当前局面上自由摆放棋子（草稿，不入谱）">自由摆放</button>
+              <button class="btn btn-ghost btn-sm" id="btnUndoFree" style="display:none;">撤销摆放</button>
+            </div>`, { id: 'rvDock', className: 'stage-dock--review', ariaLabel: '打谱操作' })}
         </div>
 
-        <!-- 右侧：棋谱 + 操作（手机端用 tabs 分段显示） -->
-        <div class="review-side">
+        <!-- 右侧：棋谱 + 当前手（手机端用 tabs 分段显示） -->
+        <aside class="stage-side stage-side--tabs review-side">
           <div class="mobile-side-tabs rv-mobile-tabs" id="rvMobileTabs">
             <button class="active" type="button" data-rv-tab="moves">棋谱</button>
             <button type="button" data-rv-tab="current">当前手</button>
           </div>
           <!-- 棋谱面板 -->
-          <div class="card rv-panel-moves mobile-active" style="padding:18px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-              <h3 style="margin:0;font-size:15px;color:var(--gold-light);">走子记录</h3>
-              <div style="display:flex;gap:8px;align-items:center;">
-                <label style="font-size:12px;color:var(--text-dim);">显示：</label>
-                <select class="select" id="rvDisplayMode" style="font-size:12px;padding:4px 8px;">
+          <section class="card stage-panel rv-panel-moves mobile-active" aria-label="走子记录">
+            <div class="stage-panel-head">
+              <h3 class="stage-panel-title">走子记录</h3>
+              <div class="stage-panel-tool">
+                <label for="rvDisplayMode" class="stage-panel-hint">显示</label>
+                <select class="select" id="rvDisplayMode">
                   <option value="jp" selected>日式</option>
                   <option value="usi">USI</option>
                 </select>
               </div>
             </div>
-            <div class="rv-nav-actions">
-              <button class="btn btn-ghost btn-sm" id="btnFirst">⏮ 首手</button>
-              <button class="btn btn-ghost btn-sm" id="btnPrev">◀ 上一手</button>
-              <button class="btn btn-ghost btn-sm" id="btnNext">下一手 ▶</button>
-              <button class="btn btn-ghost btn-sm" id="btnLast">末手 ⏭</button>
-              <button class="btn btn-ghost btn-sm" id="btnFreePlace" title="在当前局面上自由摆放棋子（草稿，不入谱）">✋ 自由摆放</button>
-              <button class="btn btn-ghost btn-sm" id="btnUndoFree" style="display:none;">↩️ 撤销摆放</button>
-            </div>
-            <div id="rvMoveList" class="rv-move-list"></div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap;">
-              <div style="display:flex;align-items:center;gap:6px;">
-                <label for="rvJumpInput" style="font-size:12px;color:var(--text-dim);">跳转到</label>
-                <input class="input" id="rvJumpInput" type="number" inputmode="numeric" min="0" step="1" placeholder="手数" style="width:82px;padding:5px 8px;font-size:12px;">
+            <div id="rvMoveList" class="rv-move-list stage-moves"></div>
+            <div class="stage-panel-foot">
+              <div class="stage-jump">
+                <label for="rvJumpInput">跳转到</label>
+                <input class="input" id="rvJumpInput" type="number" inputmode="numeric" min="0" step="1" placeholder="手数">
                 <button class="btn btn-ghost btn-sm" id="btnJump" type="button">跳转</button>
               </div>
-              <div style="font-size:12px;color:var(--text-dim);" id="rvCursor">0 / 0</div>
+              <div class="stage-pancursor" id="rvCursor">0 / 0</div>
             </div>
-          </div>
+          </section>
 
           <!-- 当前手详情 -->
-          <div class="card rv-panel-current" style="padding:18px;">
-            <h3 style="margin:0 0 10px;font-size:15px;color:var(--gold-light);">当前手</h3>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <section class="card stage-panel rv-panel-current" aria-label="当前手">
+            ${S.panelHead('当前手')}
+            <div class="stage-actions">
               <button class="btn btn-ghost btn-sm" id="btnBookmark">🔖 书签</button>
               <button class="btn btn-ghost btn-sm" id="btnComment">💬 评论</button>
               <button class="btn btn-ghost btn-sm" id="btnVariation">↪ 添加变着</button>
@@ -18280,16 +19635,9 @@
             <div id="rvHasVariation" style="margin-top:8px;font-size:12px;color:var(--text-dim);display:none;">
               本手已存在变着
             </div>
-          </div>
-        </div>
+          </section>
+        </aside>
       </div>
-    </div>
-    <!-- 手机端底部翻页条：不必滚到棋谱面板找上一手/下一手 -->
-    <div class="mobile-play-bar rv-mobile-nav" id="rvMobileNav">
-      <button class="btn btn-ghost btn-sm" type="button" data-rv-mirror="btnFirst">⏮ 首</button>
-      <button class="btn btn-ghost btn-sm" type="button" data-rv-mirror="btnPrev">◀ 上</button>
-      <button class="btn btn-primary btn-sm" type="button" data-rv-mirror="btnNext">下 ▶</button>
-      <button class="btn btn-ghost btn-sm" type="button" data-rv-mirror="btnLast">末 ⏭</button>
     </div>
 
     <!-- 收藏到研究（1.9）：从复盘页直接选研究，不再要求用户手输棋谱 ID -->
@@ -18397,10 +19745,9 @@
           if (b) setRvTab(b.getAttribute('data-rv-tab'));
         });
       }
-      document.querySelectorAll('[data-rv-mirror]').forEach((m) => {
-        const src = $(m.getAttribute('data-rv-mirror'));
-        if (src) on(m, 'click', () => src.click());
-      });
+      // 统一舞台：模式切换条（复盘为当前模式；对战入口去大厅，不会误退对局）
+      const stageCtl = global.Stage ? global.Stage.bind($('reviewPage'), { mode: 'review' }) : null;
+      if (stageCtl) teardown.push(() => stageCtl.destroy());
 
       // document / window 级监听：必须在 unmount 解绑（SPA 文档不销毁，不解就泄漏到别的页面）
       const onDoc = (ev, fn) => {
@@ -18428,6 +19775,27 @@
       let freeMode = false;
       // 复盘视角（PLAN §S6）：默认先手，可翻转。与对局页观战视角共用 FreeBoard.setViewpoint
       let viewpoint = 'b';
+
+      /** 宽屏两侧透明角色：优先棋谱数据里的 players[seat].character，缺省用本地角色元数据 */
+      function refreshStageFlanks() {
+        const S = global.Stage;
+        if (!S || typeof S.setFlanks !== 'function') return;
+        const A = global.Anime;
+        const local = {
+          b: A && typeof A.activeChar === 'function' ? A.activeChar() : null,
+          w: A && typeof A.opponentChar === 'function' ? A.opponentChar() : null,
+        };
+        const ps = review && review.players ? review.players : null;
+        const seatSrc = (p, fallback) => ((p && (p.character || p.sprite)) ? p : fallback);
+        S.setFlanks($('reviewPage'), ps
+          ? { b: seatSrc(ps.b, local.b), w: seatSrc(ps.w, local.w) }
+          : local);
+      }
+      const onStageCharacters = () => { if (alive && review) refreshStageFlanks(); };
+      for (const event of ['tdshogi-characters', 'tdshogi-features']) {
+        global.addEventListener(event, onStageCharacters);
+        teardown.push(() => global.removeEventListener(event, onStageCharacters));
+      }
 
       const reviewAnalysis = global.ReviewAnalysis.init({
         $,
@@ -18550,15 +19918,15 @@
         if (varBtn) varBtn.style.display = ''; // 变着入口任何情况下都可用（本地草稿）
         // ⚠️ 2026-10-02 体验修复：只读时给出明确标识（此前按钮凭空消失，用户分不清"没权限"还是"加载失败"）
         if (readonly) {
-          // 挂在 .play-main 之前（整宽横条）。若插进 .board-area 会成为横向 flex 的
-          // 一列，把棋盘挤去右边。
-          const anchor = $('boardContainer').closest('.play-main');
-          if (anchor && anchor.parentNode && !$('readonlyTag')) {
+          // 作为主列的第一项插入（整宽横条）。不能再插到 .play-main 之前——它在
+          // .stage-layout 网格里是直接子项，插到前面会多占一个网格单元。
+          const anchor = $('reviewMain') || $('boardContainer').closest('.play-main');
+          if (anchor && !$('readonlyTag')) {
             const tag = document.createElement('div');
             tag.id = 'readonlyTag';
-            tag.style.cssText = 'margin:0 0 12px;padding:6px 10px;border-radius:8px;background:rgba(201,162,39,0.12);color:var(--gold-light);font-size:12px;';
+            tag.style.cssText = 'width:100%;margin:0 0 2px;padding:7px 11px;border:1px solid var(--st-line, rgba(201,162,39,.35));border-radius:10px;background:color-mix(in srgb,var(--gold) 10%,transparent);color:var(--st-gold-bright,var(--gold-light));font-size:12px;line-height:1.6;';
             tag.textContent = '🔒 只读浏览（非谱主）——可回放 / 导出 / 添加本地变着（仅自己可见），但不能评论或修改棋谱';
-            anchor.parentNode.insertBefore(tag, anchor);
+            anchor.insertBefore(tag, anchor.firstChild);
           }
         }
         if (isAdmin) {
@@ -18683,6 +20051,7 @@
         $('rvMoves').textContent = `${review.moves.length} 手`;
         $('rvDate').textContent = [extra, global.I18N.fmt(review.createdAt)].filter(Boolean).join(' · ');
         document.title = title ? `${title} · 复盘 · TDShogi` : '复盘 · TDShogi';
+        if ($('rvStageTitle')) $('rvStageTitle').textContent = title || '棋谱复盘';
         $('rvCursor').textContent = `${cursor} / ${review.moves.length}`;
         // 手数跳转框始终显示当前手（0 手留空以显示 placeholder 提示）；同时同步地址栏 ?ply=
         const jumpInput = $('rvJumpInput');
@@ -18702,12 +20071,15 @@
         const bottomIdx = viewpoint === 'b' ? 0 : 1;  // 先手视角：下方 = 先手
         $('topName').textContent = names[topIdx] || (topIdx === 0 ? '先手' : '後手');
         $('topName').setAttribute('data-player-id', (topIdx === 0 ? pids.b : pids.w) || '');
+        if ($('topSeat')) $('topSeat').textContent = topIdx === 0 ? '先手' : '後手';
         $('topRating').textContent = '';
         $('bottomName').textContent = names[bottomIdx] || (bottomIdx === 0 ? '先手' : '後手');
         $('bottomName').setAttribute('data-player-id', (bottomIdx === 0 ? pids.b : pids.w) || '');
+        if ($('bottomSeat')) $('bottomSeat').textContent = bottomIdx === 0 ? '先手' : '後手';
         $('bottomRating').textContent = '';
         $('topClock').textContent = '';
         $('bottomClock').textContent = '';
+        refreshStageFlanks();
 
         // 棋盘：§M6 —— 浏览与自由摆放都走 FreeBoard，
         // 浏览用 review 只读模式（自动带上一步高亮与统一持驹渲染），不再走裸 board.render。
@@ -19253,6 +20625,7 @@
       // 设置变更 → 重渲染棋盘（坐标 §S4；图集 2026-10-08 迁入装扮，走 tdshogi-appearance）
       if (window.Settings) {
         teardown.push(window.Settings.subscribe((all, key) => {
+          if (key === 'animeMode' || key === 'animeChar') onStageCharacters();
           if (['showCoords', 'highlightLastMove'].indexOf(key) < 0) return;
           if (alive && review) render();
         }));
@@ -19978,6 +21351,13 @@
     return index + ':' + (demoInfo ? demoInfo.moves.length : 0) + ':' + (demoInfo ? demoInfo.baseIndex : 0);
   }
 
+  /** 同步舞台模式标识：进入感想战 → 'demo'，退出 → 'play'（未加载 stage.js 时静默跳过） */
+  function setStageMode(mode) {
+    try {
+      if (window.Stage && typeof window.Stage.setMode === 'function') window.Stage.setMode(mode);
+    } catch (_) { /* 舞台只是外壳，失败不影响推演 */ }
+  }
+
   function enterDemo(st) {
     // 终局分支会在 api.on('state') 里 enterDemo 后直接 return（不跑 render），
     // 所以玩家栏必须在这里补渲染一次，否则重进者永远看不到双方名字与 id
@@ -20001,6 +21381,7 @@
     demoInfo = st.demo || { moves: [], kif: [], baseIndex: (getState().moves || []).length, baseCount: (getState().moves || []).length, legalTargetsBySq: {}, legalMoves: [], turn: 'b', demonstratorSeat: null, demonstratorName: null };
     demoCursor = demoEdge();
     if ($('demoBar')) $('demoBar').style.display = 'flex';
+    setStageMode('demo');
     applyDemoMode();
     // 进入终局时 views.render() 在感想战分支直接 return，不会调用普通 renderMoveList；
     // 此前这里漏了 renderDemoMoveList()，导致终局后的棋谱列表停留在旧内容（甚至为空），
@@ -20021,6 +21402,7 @@
     demoLegalCache = {};
     demoLegalReqKeys = {};
     if ($('demoBar')) $('demoBar').style.display = 'none';
+    setStageMode('play');
   }
 
   function ensureOriginalPositions() {
@@ -20098,16 +21480,16 @@
       const timeTxt = (spent || cum) ? ' (' + Math.floor(spent / 60) + ':' + String(spent % 60).padStart(2, '0') + '/' + Math.floor(cum / 3600) + ':' + Math.floor((cum % 3600) / 60) + ':' + String(cum % 60).padStart(2, '0') + ')' : '';
       // ⚠️ 2026-10-02 审查 P3：div 不能把整段属性串 style="…" 拼进已有 style 里（会产出畸形
       // style="…" style="…"）；这里只拼「值」。span 那处本就是独立属性、可继续用 style 串。
-      html.push('<div class="move-row' + cur + '" data-no="' + no + '" style="cursor:pointer;' + (off ? 'color:var(--text-dim);opacity:.55;' : '') + '"><span class="no">' + no + '</span><span' + (off ? style : '') + '>' + mark + ' ' + escHtml(kifAll[no - 1] || (state.moves || [])[no - 1] || '') + timeTxt + '</span></div>');
+      html.push('<div class="move-row stage-move' + cur + '" data-no="' + no + '" style="cursor:pointer;' + (off ? 'color:var(--text-dim);opacity:.55;' : '') + '"><span class="no">' + no + '</span><span' + (off ? style : '') + '>' + mark + ' ' + escHtml(kifAll[no - 1] || (state.moves || [])[no - 1] || '') + timeTxt + '</span></div>');
     }
     for (let i = 0; i < demoInfo.moves.length; i++) {
       const no = bi + i + 1;
       const mark = no % 2 === 1 ? '▲' : '△';
       const cur = demoCursor === no ? ' current' : '';
       const live = no === demoEdge() ? ' 🎤' : '';
-      html.push('<div class="move-row' + cur + '" data-no="' + no + '" style="cursor:pointer;color:var(--gold-light);"><span class="no">' + no + '</span><span>' + mark + ' ' + escHtml(demoInfo.kif[i] || demoInfo.moves[i]) + live + '</span></div>');
+      html.push('<div class="move-row stage-move' + cur + '" data-no="' + no + '" style="cursor:pointer;color:var(--gold-light);"><span class="no">' + no + '</span><span>' + mark + ' ' + escHtml(demoInfo.kif[i] || demoInfo.moves[i]) + live + '</span></div>');
     }
-    el.innerHTML = html.join('');
+    el.innerHTML = html.join('') || '<div class="stage-moves-empty">尚未走子</div>';
     el.querySelectorAll('.move-row').forEach((row) => {
       row.addEventListener('click', () => {
         demoCursor = Math.min(parseInt(row.dataset.no, 10), demoEdge());
@@ -20125,7 +21507,6 @@
     const fb = getFb();
     const seatInfo = getSeat();
     const mySeat = seatInfo.mySeat;
-    const isPlayer = seatInfo.isPlayer;
     const seat = demoInfo ? demoInfo.demonstratorSeat : null;
     const name = demoInfo ? demoInfo.demonstratorName : null;
     const amDemo = !!mySeat && seat === mySeat;
@@ -20149,7 +21530,6 @@
     $('btnFreeMode').style.display = amDemo ? 'inline-block' : 'none';
     $('btnFreeMode').textContent = freeMode ? '🧑‍🔧 退出自由摆棋' : '✋ 自由摆棋';
     $('btnDemoLatest').style.display = (demoCursor < demoEdge()) ? 'inline-block' : 'none';
-    $('btnDemoRematch').style.display = isPlayer ? 'inline-block' : 'none';
     const turn = demoInfo ? (demoInfo.turn || 'b') : 'b';
     const turnHint = $('turnHint');
     if (turnHint) turnHint.textContent = turn === 'b' ? '当前轮到 先手▲' : '当前轮到 後手△';
@@ -20247,12 +21627,14 @@
       el.addEventListener('click', fn);
       teardown.push(() => el.removeEventListener('click', fn));
     };
-    bind($('btnDemoClaim'), () => api.send({ type: 'demo_claim' }));
+    bind($('btnDemoClaim'), () => {
+      $('banner')?.classList.remove('show');
+      api.send({ type: 'demo_claim' });
+    });
     bind($('btnDemoTransfer'), () => api.send({ type: 'demo_transfer' }));
     bind($('btnDemoUndo'), () => api.send({ type: 'demo_undo' }));
     bind($('btnDemoClear'), () => { if (confirm('清空全部推演手，回到本谱终局局面？')) api.send({ type: 'demo_reset' }); });
     bind($('btnDemoLatest'), () => { demoCursor = demoEdge(); applyDemoMode(); updateDemoUI(); });
-    bind($('btnDemoRematch'), () => { api.send({ type: 'rematch' }); toast('已请求再来一局，等待对方同意…'); });
     bind($('btnFreeMode'), () => {
       if (!getFb()) return;
       freeMode = !freeMode;
@@ -20410,6 +21792,7 @@ function renderPlayerBars(st) {
   const oppDisconnected = opp && opp.connected === false && st.status === 'PLAYING';
   $('topName').textContent = (opp && opp.name) || (oppSeat === 'b' ? '先手' : '後手');
   $('topName').setAttribute('data-player-id', (opp && opp.id) || ''); // 悬停信息卡
+  if ($('topSeat')) $('topSeat').textContent = oppSeat === 'b' ? '先手' : '後手';
   // 断线文案按“谁在看”和“是不是赛事局”区分：
   //  - 观战者不会“获胜”（此前直接显示“判你获胜”）；
   //  - 赛事局按设计不断线判负（服务端直接跳过宽限计时），不能承诺 60 秒判胜。
@@ -20442,11 +21825,34 @@ function renderPlayerBars(st) {
     : ((me && me.name) || (mySeatX === 'b' ? '先手' : '後手'));
   $('bottomName').textContent = myName;
   $('bottomName').setAttribute('data-player-id', (me && me.id) || '');
+  if ($('bottomSeat')) $('bottomSeat').textContent = mySeatX === 'b' ? '先手' : '後手';
   $('bottomRating').textContent = me ? playerMeta(me) : '';
   $('bottomPlayerBar').classList.toggle('active', st.turn === mySeatX);
   // 头像同理：只有对局者才回退到本地头像，观战者不能用观众头像冒充选手
   const myAvatar = (me && me.avatar) || (ctx.isPlayer && guest ? guest.avatar : null);
   setAv('bottomAvatar', myAvatar, myName);
+
+  // 角色：只读 character 元数据（名称 / 称号）写到棋手栏小字，不渲染立绘；
+  // 头像与角色解耦（上方 setAv 只使用账号头像）。服务端尚未下发 character 时,
+  // 对局者用本地装备角色作只读回退；观战者不臆测选手角色。
+  const S = global.Stage;
+  const A = global.Anime;
+  if (S && typeof S.fillCharacter === 'function') {
+    const localOn = S.charactersEnabled && S.charactersEnabled();
+    const charFor = (p, seat) => {
+      if (ctx.isPlayer && seat === ctx.mySeat && localOn && A) return A.activeChar();
+      if (p && p.character) return p.character;
+      if (!ctx.isPlayer || !localOn || !A) return null;
+      return seat === ctx.mySeat ? A.activeChar() : A.opponentChar();
+    };
+    S.fillCharacter($('topChar'), charFor(opp, oppSeat));
+    S.fillCharacter($('bottomChar'), charFor(me, mySeatX));
+    // 宽屏两侧透明角色：左 = 先手（b），右 = 后手（w）。优先 state.players[seat].character.portrait，
+    // 回退 sprite.value；无素材则隐藏该侧。绝不用角色图充当头像（头像见上方 setAv）。
+    if (typeof S.setFlanks === 'function') {
+      S.setFlanks($('playPage'), { b: charFor(players.b, 'b'), w: charFor(players.w, 'w') });
+    }
+  }
 }
 
 /**
@@ -20465,8 +21871,8 @@ function scrollBoardIntoViewOnce() {
   // 屏幕矮的手机放不下房间信息栏：横屏直接对齐棋盘，竖屏从对手玩家栏开始，双方棋钟都留在屏内
   const { innerWidth: vw, innerHeight: vh } = window;
   let id = 'roomTop';
-  if (vh <= 520 && vw > vh) id = 'spriteStage';
-  else if (vh <= 700 && vw <= 640) id = 'topPlayerBar';
+  if (vh <= 520 && vw > vh) id = 'boardContainer';
+  else if (vw <= 640) id = 'topPlayerBar';
   const el = $(id) || $('boardContainer');
   if (!el) return;
   const t = setTimeout(() => {
@@ -20589,6 +21995,7 @@ function render(state) {
     $('btnRematch').style.display = (ctx.isPlayer && !isTournament) ? 'inline' : 'none';
     $('bannerRematch').style.display = (ctx.isPlayer && !isTournament) ? 'inline' : 'none';  // 观战者/赛事局不可点再来一局
   } else {
+    resultShown = false;
     $('banner').classList.remove('show');
     $('btnRematch').style.display = 'none';
   }
@@ -20612,7 +22019,7 @@ function renderMoveList(st) {
   const moves = st.moves || [];
   const kif = st.movesKif || [];
   if (!moves.length) {
-    el.innerHTML = '<div style="color:var(--text-dim);font-size:12px;">尚未走子</div>';
+    el.innerHTML = '<div class="stage-moves-empty">尚未走子</div>';
     return;
   }
   // 每手耗时（KIF 消費時間/累計時間样式）
@@ -20632,7 +22039,7 @@ function renderMoveList(st) {
     // （防御完全空转）。改为调用真实存在的 `UI.esc`。
     const escFn = (global.UI && global.UI.esc) || ((x) => String(x));
     const safeLabel = escFn(label);
-    return `<div class="move-row"><span class="no">${i + 1}</span><span>${player} ${safeLabel}${timeTxt}</span></div>`;
+    return `<div class="move-row stage-move"><span class="no">${i + 1}</span><span>${player} ${safeLabel}${timeTxt}</span></div>`;
   }).join('');
   el.scrollTop = el.scrollHeight;
 }
@@ -20732,6 +22139,15 @@ function refreshActionGuards() {
   });
   const rep = $('btnReportSubmit');
   if (rep) rep.disabled = !online;
+  // 棋盘下方统一操作区：只有存在可用主操作时才显示（观战中 / 赛事终局不占位）
+  const dock = $('stageDock');
+  if (dock) {
+    const anyVisible = ['btnResign', 'btnDeclare', 'btnRematch'].some((id) => {
+      const b = $(id);
+      return !!(b && b.style.display !== 'none' && !b.hidden);
+    });
+    dock.hidden = !anyVisible;
+  }
 }
 function requestRematch() {
   if (rematchRequested) return;
@@ -20775,7 +22191,10 @@ bind($('btnViewpoint'), 'click', () => {
   else if (ctx.fb) ctx.fb.setViewpoint(ctx.spectatorViewpoint);
 });
 
+let resultShown = false;
 function showResult(st) {
+  if (resultShown) return;
+  resultShown = true;
   const names = st.players || {};
   const bName = (names.b && names.b.name) || '先手';
   const wName = (names.w && names.w.name) || '後手';
@@ -20885,111 +22304,112 @@ function showResult(st) {
     title: '对局 · TDShogi',
 
     render() {
+      const S = global.Stage;
       // —— 原 play.html 的主体（<header class="nav"> 之后到 </footer> 之前）：逐字保留 ——
       // <main class="container"> + 升变弹层 + 胜负横幅；导航/页脚/toast 由外壳承载。
       return `
-  <main class="container play-page">
-    <div id="roomTop" class="room-top">
-      <div class="room-meta" style="font-size:14px;color:var(--text-dim);">
-        <span id="roomCodeLabel"></span>
-        <span id="spectatorTag" style="display:none;background:var(--bg-3);padding:3px 10px;border-radius:6px;color:var(--gold-light);font-size:12px;">👁 观战中</span>
-      </div>
-      <div class="room-actions">
-        <button class="btn btn-ghost btn-sm" id="btnViewpoint" style="display:none;" title="切换观战视角（先手 / 后手）">🔄 视角·先手</button>
-        <button class="btn btn-ghost btn-sm" id="btnSound" title="音效开关">🔊 音效</button>
-        <!-- 举报（2026-09-20）：移到顶部交互栏（原先埋在右侧「操作」卡里，要滚动才看得到）。
-             只在对局中、对面确实有人时出现；类别清单由服务端在 hello 里下发（src/reports.js）。 -->
-        <button class="btn btn-ghost btn-sm" id="btnReport" style="display:none;"
-          title="举报对手：作弊 / 辱骂 / 恶意挂机等">🚩 举报</button>
-        <!-- ⚠️ 2026-10-02 体验修复：补 tooltip（此前退出对局按钮无任何说明，易与「认输」混淆） -->
-        <button class="btn btn-ghost btn-sm" id="btnLeave" title="退出对局或观战并返回大厅">退出对局</button>
-      </div>
-    </div>
+    <main class="container stage-page play-page" id="playPage" data-stage-mode="play">
+    ${S.head({
+      mode: 'play',
+      title: '对局',
+      extra: `
+        <div id="roomTop" class="room-top">
+          <div class="room-meta">
+            <span id="roomCodeLabel"></span>
+            <span id="spectatorTag" class="stage-tag" style="display:none;">观战中</span>
+          </div>
+          <div class="room-actions">
+            <button class="btn btn-ghost btn-sm" id="btnViewpoint" style="display:none;" title="切换观战视角（先手 / 后手）">🔄 视角·先手</button>
+            <button class="btn btn-ghost btn-sm" id="btnSound" title="音效开关">🔊 音效</button>
+            <!-- 举报只在对局中、对面确实有人时出现；类别清单由服务端在 hello 里下发（src/reports.js）。 -->
+            <button class="btn btn-ghost btn-sm" id="btnReport" style="display:none;"
+              title="举报对手：作弊 / 辱骂 / 恶意挂机等">🚩 举报</button>
+            <button class="btn btn-ghost btn-sm" id="btnLeave" title="退出对局或观战并返回大厅">退出对局</button>
+          </div>
+        </div>`,
+    })}
 
-    <div class="play-layout">
-      <div class="play-main">
+    <div class="stage-layout play-layout">
+      <div class="stage-main play-main" id="stageMain">
         <!-- 感想战工具条（终局自动进入，PLAN §G v6） -->
-        <div id="demoBar" style="display:none;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;margin-bottom:10px;background:var(--bg-2);border:1px solid rgba(201,162,39,0.35);border-radius:10px;">
-          <span id="demoStatus" style="font-size:13px;font-weight:700;color:var(--gold-light);">🎤 感想战中</span>
-          <span id="turnHint" style="font-size:12px;color:var(--text-dim);"></span>
-          <!-- ⚠️ 2026-10-02 体验修复：演示工具条若干按钮补 tooltip（此前只有「撤销」有说明） -->
+        <div id="demoBar" class="stage-demo-bar" style="display:none;">
+          <span id="demoStatus">🎤 感想战中</span>
+          <span id="turnHint"></span>
           <button class="btn btn-primary btn-sm" id="btnDemoClaim" style="display:none;" title="取得演示权：由你按规则走棋演示（不入正式棋谱）">🙋 我来演示</button>
           <button class="btn btn-ghost btn-sm" id="btnDemoTransfer" style="display:none;" title="把演示权交给对方">🤝 交给对方</button>
           <button class="btn btn-ghost btn-sm" id="btnDemoUndo" style="display:none;" title="撤销一手（推演谱为空时回退原谱一手）">↩️ 撤销</button>
           <button class="btn btn-ghost btn-sm" id="btnDemoClear" style="display:none;" title="清空当前推演，回到原谱">🗑 清空推演</button>
           <button class="btn btn-ghost btn-sm" id="btnDemoLatest" style="display:none;" title="跳到推演谱最新一手">⏭ 回到最新</button>
-          <button class="btn btn-ghost btn-sm" id="btnDemoRematch" style="display:none;" title="向对手发起再来一局">🔁 再来一局</button>
           <button class="btn btn-ghost btn-sm" id="btnFreeMode" style="display:none;" title="自由摆棋：不校验规则、不入谱，可随意摆放棋子">✋ 自由摆棋</button>
-          <span style="font-size:11px;color:var(--text-dim);margin-left:auto;">按规则行棋 · 不计入棋谱</span>
+          <span class="stage-demo-note">按规则行棋 · 不计入棋谱</span>
         </div>
 
-        <!-- 上方玩家栏（对面）—— 由 play.js 按视角动态渲染 -->
-        <div class="player-bar" id="topPlayerBar">
-          <!-- 头像（2026-09-20）：由 play.js 从 state.players[].avatar 填充 -->
-          <span class="player-avatar" id="topAvatar"></span>
-          <div>
-            <div class="name" id="topName">—</div>
-            <div class="rating" id="topRating"></div>
-          </div>
-          <div class="player-clock" id="topClock">10:00</div>
-        </div>
+        ${S.scene({
+          id: 'playStage', className: 'stage-arena--play',
+          topPlayer: S.playerBar({
+            id: 'topPlayerBar', position: 'top', labelId: 'topSeat', avatarId: 'topAvatar',
+            nameId: 'topName', ratingId: 'topRating', clockId: 'topClock', clock: '10:00',
+            characterId: 'topChar', ariaLabel: '上方玩家',
+          }),
+          board: S.boardArea({
+            id: 'playBoardArea',
+            topHand: S.handRow({ id: 'oppHand', piecesId: 'oppHandPieces', label: '持驹' }),
+            boardId: 'boardContainer',
+            bottomHand: S.handRow({ id: 'myHand', piecesId: 'myHandPieces', label: '持驹' }),
+          }),
+          bottomPlayer: S.playerBar({
+            id: 'bottomPlayerBar', position: 'bottom', labelId: 'bottomSeat', avatarId: 'bottomAvatar',
+            nameId: 'bottomName', ratingId: 'bottomRating', clockId: 'bottomClock', clock: '10:00',
+            characterId: 'bottomChar', ariaLabel: '下方玩家',
+          }),
+        })}
 
-        <!-- 立绘舞台：立绘与棋盘区同排 flex 实占列（结构上不遮挡驹台/棋盘）；
-             宽度不够时由 renderSprites 协商缩格或隐藏立绘（Portrait.fitColumns） -->
-        <div id="spriteStage" style="width:100%;display:flex;justify-content:center;align-items:center;gap:12px;">
-        <div id="spriteB" class="anime-battle-sprite" style="flex:0 0 auto;width:176px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
-        <!-- 棋盘区：左=对手持驹，中=棋盘，右=自己持驹（由 play.js 按视角摆放） -->
-        <div class="board-area">
-          <div class="hand-row" id="oppHand">
-            <span class="hand-label">持驹</span>
-            <div class="hand-pieces" id="oppHandPieces"></div>
-          </div>
-          <div class="board-wrap" id="boardContainer"></div>
-          <div class="hand-row" id="myHand">
-            <span class="hand-label">持驹</span>
-            <div class="hand-pieces" id="myHandPieces"></div>
-          </div>
-        </div>
-        <div id="spriteW" class="anime-battle-sprite" style="flex:0 0 auto;width:176px;display:none;align-items:center;justify-content:center;pointer-events:none;"></div>
-        </div>
-
-        <!-- 下方玩家栏（自己） -->
-        <div class="player-bar" id="bottomPlayerBar">
-          <span class="player-avatar" id="bottomAvatar"></span>
-          <div>
-            <div class="name" id="bottomName">—</div>
-            <div class="rating" id="bottomRating"></div>
-          </div>
-          <div class="player-clock" id="bottomClock">10:00</div>
-        </div>
+        ${S.dock(`
+          <div class="stage-actions" role="group" aria-label="对局操作">
+            <button class="btn btn-danger btn-sm" id="btnResign" title="认输：本局立即判负并结束">认输</button>
+            <button class="btn btn-ghost btn-sm" id="btnDeclare" style="display:none;"
+              title="入玉宣言：玉在敌阵 + 敌阵内 10 枚以上 + 点数先手 28 / 后手 27 以上，且自己手番、未被王手 → 宣言方胜（AJSA 规则）">入玉宣言</button>
+            <button class="btn btn-primary btn-sm" id="btnRematch" style="display:none;" title="向对手发起再来一局">再来一局</button>
+          </div>`, { id: 'stageDock', hidden: true, ariaLabel: '对局操作' })}
       </div>
 
-      <!-- 右侧面板（手机端由下方 tabs 分段显示，避免三块纵向霸屏） -->
-      <div class="play-side">
+      <!-- 右侧面板（手机端由下方 tabs 分段显示，避免多块纵向霸屏） -->
+      <aside class="stage-side stage-side--tabs play-side">
         <div class="mobile-side-tabs" id="mobileSideTabs">
           <button class="active" type="button" data-side-tab="moves">棋谱</button>
           <button type="button" data-side-tab="chat">聊天</button>
           <button type="button" data-side-tab="spectators">观众</button>
           <button type="button" data-side-tab="actions">操作</button>
         </div>
-        <div class="panel panel-moves mobile-active">
-          <h3>走子记录</h3>
-          <div class="move-list" id="moveList"></div>
-        </div>
-        <div class="panel panel-spectators">
-          <h3>观众（<span id="spectatorCount">0</span>）</h3>
-          <div id="spectatorList" style="font-size:13px;min-height:20px;color:var(--text);"><div style="color:var(--text-dim);font-size:12px;">暂无观众</div></div>
-        </div>
-        <div class="panel panel-actions">
-          <h3>操作</h3>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <!-- ⚠️ 2026-10-02 体验修复：认输 / 再来一局补 tooltip（此前无说明） -->
-            <button class="btn btn-danger" id="btnResign" title="认输：本局立即判负并结束">认输</button>
-            <button class="btn btn-ghost" id="btnDeclare" style="display:none;"
-              title="入玉宣言：玉在敌阵 + 敌阵内 10 枚以上 + 点数先手 28 / 后手 27 以上，且自己手番、未被王手 → 宣言方胜（AJSA 规则）">🏯 入玉宣言</button>
-            <button class="btn btn-primary" id="btnRematch" style="display:none;" title="向对手发起再来一局">再来一局</button>
+        ${S.recordPanel({
+          title: '走子记录', tag: 'div', listId: 'moveList', listClass: 'move-list',
+          className: 'panel panel-moves mobile-active', ariaLabel: '走子记录',
+          headExtra: '<span class="stage-panel-hint">KIF / USI</span>',
+        })}
+        <section class="panel panel-chat stage-panel" aria-label="聊天">
+          ${S.panelHead('聊天')}
+          <div class="chat-tabs" id="chatTabs">
+            <button class="chat-tab active" data-tab="all">全部</button>
+            <button class="chat-tab" data-tab="players">对局</button>
+            <button class="chat-tab" data-tab="spectators">观战</button>
           </div>
-          <div id="reportPanel" style="display:none;margin-top:10px;">
+          <div class="chat-box" id="chatBox"></div>
+          <!-- 快捷语（2026-09-20）：高频寒暄点一下直接发，省去对局中打字。 -->
+          <div class="chat-quick" id="chatQuick"></div>
+          <div class="stage-chat-send">
+            <input class="input" id="chatInput" placeholder="说点什么…">
+            <button class="btn btn-primary btn-sm" id="btnChatSend">发送</button>
+          </div>
+        </section>
+        <section class="panel panel-spectators stage-panel" aria-label="观众">
+          <div class="stage-panel-head">
+            <h3 class="stage-panel-title">观众（<span id="spectatorCount">0</span>）</h3>
+          </div>
+          <div id="spectatorList" class="stage-spectator-list"><div class="stage-moves-empty">暂无观众</div></div>
+        </section>
+        <section class="panel panel-actions stage-panel" aria-label="举报与反馈">
+          ${S.panelHead('举报与反馈')}
+          <div id="reportPanel" style="display:none;">
             <select class="input" id="reportCategory" style="font-size:12px;padding:5px 8px;"></select>
             <input class="input" id="reportDetail" maxlength="200" placeholder="补充说明（可选）"
               style="margin-top:6px;font-size:12px;padding:5px 8px;">
@@ -20998,33 +22418,9 @@ function showResult(st) {
               <button class="btn btn-ghost btn-sm" id="btnReportCancel" title="取消并收起举报表单">取消</button>
             </div>
           </div>
-        </div>
-        <!-- 聊天：§R2 kibitz 分区（全部 / 对局 / 观战），并按发言者身份配色区分 -->
-        <div class="panel panel-chat">
-          <h3>聊天</h3>
-          <div class="chat-tabs" id="chatTabs">
-            <button class="chat-tab active" data-tab="all">全部</button>
-            <button class="chat-tab" data-tab="players">对局</button>
-            <button class="chat-tab" data-tab="spectators">观战</button>
-          </div>
-          <div class="chat-box" id="chatBox"></div>
-          <!-- 快捷语（2026-09-20）：高频寒暄点一下直接发，省去对局中打字。
-               内容与渲染见 js/play-chat.js 的 QUICK_PHRASES -->
-          <div class="chat-quick" id="chatQuick"></div>
-          <div style="display:flex;gap:6px;margin-top:8px;">
-            <input class="input" id="chatInput" placeholder="说点什么…" style="padding:6px 10px;font-size:13px;">
-            <button class="btn btn-primary btn-sm" id="btnChatSend" style="flex-shrink:0;">发送</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 手机端底部操作条：镜像右侧「操作」卡的关键按钮，避免必须滚到棋盘下方 -->
-    <div class="mobile-play-bar" id="mobilePlayBar">
-      <button class="btn btn-danger btn-sm" type="button" data-mobile-mirror="btnResign">认输</button>
-      <button class="btn btn-ghost btn-sm" type="button" data-mobile-mirror="btnDeclare" hidden>宣言</button>
-      <button class="btn btn-primary btn-sm" type="button" data-mobile-mirror="btnRematch" hidden>再来</button>
-      <button class="btn btn-ghost btn-sm" type="button" data-mobile-mirror="btnLeave">退出</button>
+          <p class="stage-note">认输、入玉宣言与再来一局位于棋盘下方操作区；举报仅对局者可用。</p>
+        </section>
+      </aside>
     </div>
   </main>
 
@@ -21092,28 +22488,9 @@ function showResult(st) {
         });
       }
 
-      // 底部操作条镜像右侧操作卡：不复制业务逻辑，点击转发到原按钮
-      const mirrors = [...document.querySelectorAll('[data-mobile-mirror]')];
-      if (mirrors.length) {
-        const syncMirrors = () => {
-          mirrors.forEach((m) => {
-            const src = $(m.getAttribute('data-mobile-mirror'));
-            if (!src) { m.hidden = true; return; }
-            m.hidden = src.style.display === 'none';
-            m.disabled = !!src.disabled;
-          });
-        };
-        mirrors.forEach((m) => {
-          const src = $(m.getAttribute('data-mobile-mirror'));
-          if (src) {
-            on(m, 'click', () => src.click());
-            const mo = new MutationObserver(syncMirrors);
-            mo.observe(src, { attributes: true, attributeFilter: ['style', 'disabled'] });
-            teardown.push(() => mo.disconnect());
-          }
-        });
-        syncMirrors();
-      }
+      // 统一舞台：模式标识 / 切换条（练习 / 对弈 / 复盘 / 感想战）
+      const stageCtl = global.Stage ? global.Stage.bind($('playPage'), { mode: 'play' }) : null;
+      teardown.push(() => { if (stageCtl) stageCtl.destroy(); });
 
       // ==================================================================
       // 页面级状态（原 IIFE 闭包变量）
@@ -21128,8 +22505,7 @@ function showResult(st) {
       // 统一棋盘组件（PLAN §G v6）：play 模式行棋 / 终局切感想战（demo-rules）/ 自由摆棋
       let fb = null;                  // FreeBoard 控制器（棋盘交互与拖拽）
       let spectatorViewpoint = 'b';   // 观战视角（PLAN §R1）：仅观战者生效，可切 'b' / 'w'
-      let lastMoveCount = 0;          // 上次已知手数（用于音效触发）
-      let lastPieceCount = null;      // 上次棋盘棋子总数（吃子判定）；null = 尚未收到首帧
+      let liveImpact = false;
 
       // ---- 联机可靠性状态（断线/重连/在途操作）----
       // connState: init（首次进入，等待连接）→ online ⇄ offline → syncing → online
@@ -21182,7 +22558,7 @@ function showResult(st) {
       if (!global.PlayViews) {
         throw new Error('play-views.js 必须在 play.js 之前加载（脚本顺序错了）');
       }
-      const board = new global.ShogiBoard($('boardContainer'), {});
+      const board = new global.ShogiBoard($('boardContainer'), { impactSound: () => liveImpact });
       teardown.push(() => { try { board.destroy(); } catch (_) {} });
 
       /** 「退出对局」按钮：确认 → 发 leave → 路由回大厅/赛事页（原 btnLeave 内联逻辑搬入）。 */
@@ -21749,14 +23125,6 @@ function showResult(st) {
       // ==================================================================
       // WS 事件
       // ==================================================================
-      function countPieces(st) {
-        let n = 0;
-        const b = st.board;
-        for (let r = 0; r < 9; r++) for (let c = 0; c < 9; c++) {
-          if (b[r][c] && b[r][c].piece) n++;
-        }
-        return n;
-      }
       // 首次交互解锁音频（浏览器自动播放策略）
       const unlockAudio = () => { if (global.Sound) global.Sound.ensureCtx(); };
       document.addEventListener('pointerdown', unlockAudio, { once: true });
@@ -21778,18 +23146,10 @@ function showResult(st) {
 
       teardown.push(api.on('state', (data) => {
         const prevStatus = state && state.status;
-        const prevMoves = lastMoveCount;
-        lastMoveCount = (data.moves || []).length;
-        // 走子音效：手数增加（自己或对手走子）。
-        // ⚠️ 审查 P3：**首帧不发**。进入 / 重连时的第一条 state 可能一次性带着几十手历史，
-        //   会被当成"刚走的一手"；且旧代码 lastPieceCount 初值 81 恒大于实际子数 → 必误播吃子音。
-        //   这里以 lastPieceCount===null 标记"尚未收到首帧"：首帧只做基线初始化，之后才参与吃子判定。
-        if (global.Sound && data.moves && data.moves.length > prevMoves && lastPieceCount !== null) {
-          const pieces = countPieces(data);
-          if (pieces < lastPieceCount) global.Sound.playCapture();  // 吃子
-          else global.Sound.playMove();                             // 普通落子
-        }
-        lastPieceCount = countPieces(data);
+        // 只有在线权威状态新增一手才允许棋盘发声；首帧、补帧、演示浏览保持安静。
+        liveImpact = prevStatus === 'PLAYING' && connState === 'online'
+          && (data.moves || []).length === (state.moves || []).length + 1;
+        if (liveImpact && data.check && data.resultDetail === '詰み') board.setCheckTier(3);
         state = data;
         mySeat = data.seat || null;
         isPlayer = data.isPlayer === true;
@@ -22147,7 +23507,7 @@ function showResult(st) {
       // 设置变更 → 重渲染棋盘（坐标 §S4 / 图集 §S5 / 上一步高亮，PLAN §S1）
       if (global.Settings) {
         teardown.push(global.Settings.subscribe((all, key) => {
-          if (['showCoords', 'highlightLastMove'].indexOf(key) >= 0) {
+          if (['showCoords', 'highlightLastMove', 'animeMode', 'animeChar'].indexOf(key) >= 0) {
             if (state) views.render(state);
             else if (fb) fb.render();
           }
@@ -22158,108 +23518,33 @@ function showResult(st) {
         if (state) views.render(state);
         else if (fb) fb.render();
       };
-      document.addEventListener('tdshogi-appearance', onAppearance);
-      teardown.push(() => document.removeEventListener('tdshogi-appearance', onAppearance));
+      ['tdshogi-appearance', 'tdshogi-characters', 'tdshogi-features'].forEach((evt) => {
+        const target = evt === 'tdshogi-appearance' ? document : global;
+        target.addEventListener(evt, onAppearance);
+        teardown.push(() => target.removeEventListener(evt, onAppearance));
+      });
 
-      // ==================================================================
-      // ⚠️ 2026-10-03 新功能：道具系统骨架 —— 对局立绘渲染
-      //
-      // 独立处理器：**不改动既有的 state 渲染主逻辑**（play-views.js），只在本页额外
-      // 挂一个 state 监听，把 `state.players[b|w].sprite` 画到棋盘两侧（见 DESIGN §9）。
-      //   kind==='glyph' → 大号字形；kind==='image' → <img src=value>；空 → 容器留空（不占视觉）。
-      // 视角无关：B 恒在左、W 恒在右（固定座位侧，不随观战视角翻转）。
-      // 移动端（<900px，与 CSS 断点对齐）不展示，直接隐藏。
-      //
-      // ⚠️ 遮挡修复（2026-11-17）：旧版立绘 absolute 钉在舞台左右缘（150px 宽），
-      // 而桌面驹台正是棋盘左右两列（64px）——立绘把驹台整个盖住。现改为 flex 实占列
-      // （结构上不可能重叠），宽度不够时按 Portrait.fitColumns 协商：棋盘缩格让位，
-      // 缩到 40px 格仍放不下则隐藏立绘。棋盘级 --cell-size 覆盖只作用于本局棋盘。
-      // ==================================================================
-      const SPRITE_COL_W = 176;  // 与模板内联宽度一致（加大立绘存在感）
-      const SPRITE_GAP = 12;     // 与模板 spriteStage gap 一致
-      const MIN_SPRITE_CELL = 40;
-      let lastSpriteState = null;
-      let spriteCellOverride = null; // 当前生效的棋盘级覆盖（null = 无覆盖，用全局默认）
-      let spriteResizeTimer = null;
-
-      function renderSprites(st) {
-        lastSpriteState = st;
-        const boxes = { b: $('spriteB'), w: $('spriteW') };
-        const stage = $('spriteStage');
-        if (!boxes.b || !boxes.w || !stage) return; // HTML 里没插立绘容器就直接跳过
-        const narrow = window.innerWidth < 900;
-        // 终局表情：胜者 win / 败者 lose（和棋/无结果保持 idle）
-        const ended = st && st.status === 'FINISHED';
-        const winSeat = ended && (st.result === 'b' || st.result === 'w') ? st.result : null;
-        const specs = {};
-        for (const seat of ['b', 'w']) {
-          const sp = st && st.players && st.players[seat] ? st.players[seat].sprite : null;
-          const fallback = (!narrow && !(sp && sp.value) && global.Anime && global.Anime.isEnabled())
-            ? global.Anime.defaultSpriteFor(seat, myColor)
-            : null;
-          specs[seat] = (!narrow && sp && sp.value) ? sp : fallback;
-        }
-        const boardEl = $('boardContainer') && $('boardContainer').querySelector('.shogi-board');
-        let showB = !!specs.b;
-        let showW = !!specs.w;
-        let wantCell = null;
-        if (boardEl && (showB || showW)) {
-          const area = stage.querySelector('.board-area');
-          const handsW = ['oppHand', 'myHand'].reduce((s, id) => {
-            const el = $(id); return s + (el ? el.offsetWidth : 0);
-          }, 0);
-          const areaGap = area ? (parseFloat(getComputedStyle(area).columnGap) || 0) * 2 : 28;
-          const bcs = getComputedStyle(boardEl);
-          const pad = (parseFloat(bcs.paddingLeft) || 0) + (parseFloat(bcs.paddingRight) || 0);
-          const rootCell = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--cell-size'), 10);
-          const fit = global.Portrait.fitColumns({
-            left: showB, right: showW,
-            stageW: stage.clientWidth, handsW, areaGap,
-            stageGap: SPRITE_GAP, spriteW: SPRITE_COL_W, pad,
-            minCell: MIN_SPRITE_CELL,
-            baseCell: Number.isFinite(rootCell) && rootCell > 0 ? rootCell : 64,
-          });
-          showB = fit.show && showB;
-          showW = fit.show && showW;
-          wantCell = fit.show ? fit.cell : null;
-        }
-        // 覆盖值变化才写 + 重绘（render 按实时 cellSize 更新格子尺寸；同局面重绘不重播走子动画）
-        if (boardEl && wantCell !== spriteCellOverride) {
-          if (wantCell == null) boardEl.style.removeProperty('--cell-size');
-          else boardEl.style.setProperty('--cell-size', wantCell + 'px');
-          spriteCellOverride = wantCell;
-          if (fb && fb.model) fb.render();
-        }
-        for (const seat of ['b', 'w']) {
-          const box = boxes[seat];
-          const show = seat === 'b' ? showB : showW;
-          if (!show) { global.Portrait.render(box, null); continue; }
-          global.Portrait.render(box, specs[seat]);
-          global.Portrait.setState(box, winSeat ? (seat === winSeat ? 'win' : 'lose') : 'idle');
-          box.classList.toggle('is-turn', !ended && st && st.turn === seat);
-        }
-      }
+      // 王手 / 升变 / 终局 Cut-in：只保留角标演出；棋局舞台不再渲染旧立绘列。
+      // 角色只作为棋手栏内的只读元数据（character）出现，头像由 play-views 独立填充。
       let prevCutinPly = -1;
       let prevCutinStatus = null;
       teardown.push(api.on('state', (data) => {
-        renderSprites(data);
         const A = global.Anime;
         const ply = data && Array.isArray(data.moves) ? data.moves.length : 0;
         if (A && A.allowCutin() && prevCutinPly >= 0) {
-          const moverSeat = ply % 2 === 1 ? 'b' : 'w';
-          const charFor = (seat) => ((myColor === 'w')
-            ? (seat === 'w' ? A.activeChar() : A.opponentChar())
-            : (seat === 'b' ? A.activeChar() : A.opponentChar()));
+          const moverSeat = data.turn === 'b' ? 'w' : 'b';
+          const charFor = (seat) => seat === mySeat ? A.activeChar()
+            : (data.players?.[seat]?.character || A.opponentChar());
           if (data.status === 'FINISHED' && prevCutinStatus && prevCutinStatus !== 'FINISHED' && data.result) {
             if (data.result === '-') {
               A.showCutin({ type: 'draw', charId: A.activeChar().id });
-            } else if (myColor === 'b' || myColor === 'w') {
-              const iWon = data.result === myColor;
+            } else if (mySeat === 'b' || mySeat === 'w') {
+              const iWon = data.result === mySeat;
               A.showCutin({ type: iWon ? 'win' : 'lose', charId: A.activeChar().id });
             } else {
               A.showCutin({ type: 'win', charId: charFor(data.result).id });
             }
-          } else if (ply === prevCutinPly + 1) {
+          } else if (liveImpact && ply === prevCutinPly + 1) {
             const lastUsi = data.moves[ply - 1];
             if (data.check) {
               A.showCutin({ type: 'check', charId: charFor(moverSeat).id });
@@ -22271,17 +23556,7 @@ function showResult(st) {
         prevCutinPly = ply;
         prevCutinStatus = data ? data.status : null;
       }));
-      // 窗口缩放：立绘显隐与棋盘让位都依赖舞台宽度，resize 后重新协商（节流 150ms）
-      const onSpriteResize = () => {
-        clearTimeout(spriteResizeTimer);
-        spriteResizeTimer = setTimeout(() => renderSprites(lastSpriteState), 150);
-      };
-      window.addEventListener('resize', onSpriteResize);
       teardown.push(() => {
-        window.removeEventListener('resize', onSpriteResize);
-        clearTimeout(spriteResizeTimer);
-        global.Portrait.dispose($('spriteB'));
-        global.Portrait.dispose($('spriteW'));
         if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
       });
 
@@ -24500,8 +25775,8 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
     let PACKS = [];
     let PACK_TOKEN = null;   // 已校验、待安装的 .tdpack（30 分钟内有效，一次性）
     const BY_ID = new Map();
-    const KIND_LABEL = { character: '角色', avatar: '头像', sprite: '立绘', pieces: '棋子', board: '棋盘', bgm: 'BGM', byoyomi: '读秒音', audiopack: '读秒语音包' };
-    const KIND_TO_TYPE = { avatar: 'avatar', sprite: 'sprite', pieces: 'pieces', board: 'board', bgm: 'bgm', byoyomi: 'byoyomi', audiopack: 'byoyomi' };
+    const KIND_LABEL = { character: '角色', avatar: '头像', namecard: '名片背景', sprite: '立绘（旧素材）', pieces: '棋子', board: '棋盘', bgm: 'BGM', byoyomi: '读秒音', audiopack: '读秒语音包' };
+    const KIND_TO_TYPE = { avatar: 'avatar', namecard: 'namecard', sprite: 'sprite', pieces: 'pieces', board: 'board', bgm: 'bgm', byoyomi: 'byoyomi', audiopack: 'byoyomi' };
 
     function authHeaders() {
       return { 'Content-Type': 'application/json', 'x-admin-token': getToken() };
@@ -24670,6 +25945,14 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
           limited: !!($('itemEditLimited') && $('itemEditLimited').checked),
         };
         if (type === 'bgm' && roleVal) body.role = roleVal;
+        // 覆盖既有商品时保留表单里没有显式编辑的扩展字段：
+        //  - 棋盘/棋子 skin 键（否则覆盖内置皮肤后 data-*-skin 会退化成 item-*，CSS 失效）
+        //  - 角色 character 元数据（称号/徽章/主题色/台词；统一角色后仍用于对局与角色寮展示）
+        const existing = BY_ID.get(id);
+        if (existing) {
+          if (existing.skin && (type === 'board' || type === 'pieces')) body.skin = existing.skin;
+          if (existing.character && type === 'character') body.character = existing.character;
+        }
         const r = await apiPost('/api/admin/items/catalog', body);
         if (!alive()) return;
         toast(`已保存商品「${(r.item && r.item.name) || id}」`);
@@ -25086,7 +26369,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
       }
     }
 
-    const KIND_ICON = { character: '✨', avatar: '🧑', sprite: '🎭', pieces: '♟', board: '🪵', bgm: '🎵', byoyomi: '⏱', audiopack: '🎙' };
+    const KIND_ICON = { character: '✨', avatar: '🧑', namecard: '🖼', sprite: '🎭', pieces: '♟', board: '🪵', bgm: '🎵', byoyomi: '⏱', audiopack: '🎙' };
 
     function renderAssets() {
       const box = $('shopAssetList');
@@ -25762,8 +27045,8 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
           <button class="btn btn-ghost btn-sm" id="btnShopRefresh">刷新商城</button>
         </div>
         <div style="font-size:12px;color:var(--text-dim);margin-bottom:12px;line-height:1.7;">
-          先上传素材，再新建商品。BGM / 头像 / 立绘 / 棋子 / 棋盘 / 读秒音**默认全部为空**：
-          玩家装备后才生效，代码仓库不再自带 BGM 或头像素材。<br>
+          先上传素材，再新建商品。BGM / 头像素材默认全部为空；内置角色、基础棋盘棋子与名片背景
+          可直接使用。角色立绘与出战形象已统一，不再单独上架「立绘」商品。<br>
           推荐把整套装扮打成 <b>.tdpack</b> 扩展包上传：先校验 → 安装为草稿 → 在下方预览 → 确认后发布。
         </div>
 
@@ -25797,8 +27080,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
               图片目录 <code>avatars/ sprites/ pieces/ boards/</code>，BGM <code>bgm/</code>，读秒 <code>byoyomi/</code>；
               可选 <code>cover.webp</code>、<code>LICENSE.txt</code>。<br>
               头像必须 256×256；棋子图集必须 2:1（推荐 512×256，8 列 × 4 行）；棋盘建议 ≥512。<br>
-              立绘可选动画规格：<code>frames</code>（1–64，横排帧条）、<code>fps</code>（1–30）、
-              <code>expressions</code>（idle/talk/win/lose → 包内图片路径）。<br>
+              角色立绘统一由角色商品提供（<code>/img/anime/同名.webp</code>），旧包内的 sprite 商品会保留解析但不再单独装备。<br>
               读秒包需 13 条：<code>remain_60/30/20</code> + <code>count_10…count_01</code>；
               也接受 <code>60/30/20.mp3</code> 与 <code>1…10.mp3</code>（或中文「一…十」）。
               MP3 建议 96kbps 单声道 44.1kHz，单条 0.4–1.8 秒、≤2MB。
@@ -25840,7 +27122,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <select class="input" id="uploadKind" style="width:160px;">
               <option value="avatar">头像（256×256）</option>
-              <option value="sprite">立绘</option>
+              <option value="namecard">名片背景</option>
               <option value="pieces">棋子图集</option>
               <option value="board">棋盘</option>
               <option value="bgm">BGM 音频</option>
@@ -25851,7 +27133,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
             <button class="btn btn-primary btn-sm" id="btnUpload">上传</button>
           </div>
           <div style="font-size:11px;color:var(--text-dim);margin-top:6px;line-height:1.7;">
-            头像必须 256×256；立绘 64–2048；棋子/棋盘 64–4096；BGM / 读秒音 mp3/ogg/wav（≤12MB）。
+            头像必须 256×256；名片背景短边 ≥256、最长边 ≤4096；棋子/棋盘 64–4096；BGM / 读秒音 mp3/ogg/wav（≤12MB）。
             上传后可直接在下方素材库点「用于新商品」。
           </div>
           <div id="uploadResult" style="margin-top:8px;font-size:12px;"></div>
@@ -25865,7 +27147,8 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
               <select class="input" id="shopAssetKind" style="width:130px;">
                 <option value="">全部</option>
                 <option value="avatar">头像</option>
-                <option value="sprite">立绘</option>
+                <option value="sprite">立绘（旧素材）</option>
+                <option value="namecard">名片背景</option>
                 <option value="pieces">棋子</option>
                 <option value="board">棋盘</option>
                 <option value="bgm">BGM</option>
@@ -25889,8 +27172,8 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
             <select class="input" id="itemEditType" style="width:110px;">
               <option value="character">角色</option>
               <option value="avatar">头像</option>
+              <option value="namecard">名片背景</option>
               <option value="bgm">BGM</option>
-              <option value="sprite">立绘</option>
               <option value="pieces">棋子</option>
               <option value="board">棋盘</option>
               <option value="byoyomi">读秒音</option>

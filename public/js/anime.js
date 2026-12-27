@@ -22,7 +22,7 @@
       owned: true,
       locked: false,
       equipped: true,
-      asset: { kind: 'image', value: '/img/anime/koharu.jpg' },
+      asset: { kind: 'image', value: '/img/anime/koharu.webp' },
       character: {
         title: '天锻道场见习生',
         subtitle: '温柔元气 · 道场向导',
@@ -55,7 +55,7 @@
       owned: true,
       locked: false,
       equipped: false,
-      asset: { kind: 'image', value: '/img/anime/rin.jpg' },
+      asset: { kind: 'image', value: '/img/anime/rin.webp' },
       character: {
         title: '苍穹居飞车棋士',
         subtitle: '冷峻凌厉 · 速攻派',
@@ -84,13 +84,13 @@
   const MODE_ORDER = ['full', 'quiet', 'classic'];
   const MODE_LABELS = {
     full: '完整演出',
-    quiet: '静谧立绘',
+    quiet: '仅角色',
     classic: '传统道场',
   };
 
   function normalizeChar(raw) {
     const ch = (raw && raw.character && typeof raw.character === 'object') ? raw.character : {};
-    const portrait = (raw && raw.asset && raw.asset.value) || raw.portrait || '/img/anime/koharu.jpg';
+    const portrait = (raw && raw.asset && raw.asset.value) || raw.portrait || '/img/anime/koharu.webp';
     const lines = Object.assign({
       check: '王手！',
       promote: '成駒！',
@@ -233,19 +233,20 @@
   }
 
   /** 从服务端拉取最新角色图鉴、持有态与钱包 */
+  let rosterRequest = 0;
   async function syncRoster() {
+    const request = ++rosterRequest;
+    const identity = accountToken();
     try {
       const res = await fetch('/api/characters', { headers: authHeaders() });
       const data = await res.json().catch(() => null);
+      if (request !== rosterRequest || identity !== accountToken()) return getRoster();
       if (res.ok && data && data.ok && Array.isArray(data.characters) && data.characters.length) {
         rosterState.loggedIn = !!data.loggedIn;
         rosterState.wallet = data.wallet || { coin: 0 };
         rosterState.equippedId = normalizeId(data.equippedId) || data.characters[0].id;
         rosterState.list = data.characters.map(normalizeChar);
         rosterState.loaded = true;
-        if (rosterState.loggedIn && rosterState.equippedId && global.Settings) {
-          global.Settings.set('animeChar', rosterState.equippedId);
-        }
         emitRoster();
         return getRoster();
       }
@@ -262,13 +263,6 @@
     const target = rosterState.list.find((c) => c.id === nid);
     if (!target) return { ok: false, error: '角色不存在' };
     if (!target.owned) return { ok: false, error: '尚未持有该角色，请先购买解锁' };
-
-    rosterState.equippedId = target.id;
-    rosterState.list = rosterState.list.map((c) => Object.assign({}, c, { equipped: c.id === target.id }));
-    if (global.Settings && typeof global.Settings.set === 'function') {
-      global.Settings.set('animeChar', target.id);
-    }
-    emitRoster();
 
     const tok = accountToken();
     if (tok) {
@@ -287,6 +281,12 @@
         return { ok: false, error: '网络异常，未能同步到服务器' };
       }
     }
+    if (tok !== accountToken()) return { ok: false, error: '身份已切换' };
+    rosterRequest += 1;
+    rosterState.equippedId = target.id;
+    rosterState.list = rosterState.list.map((c) => Object.assign({}, c, { equipped: c.id === target.id }));
+    if (!tok && global.Settings) global.Settings.set('animeChar', target.id);
+    emitRoster();
     return { ok: true, character: target };
   }
 

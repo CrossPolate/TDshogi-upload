@@ -1,0 +1,102 @@
+/* ============================================================
+   wardrobe.css — 装扮 / 个人名片（2026-12-27）
+
+   加载位置：应在 anime.css 之后（由 app.html 引入）。
+   本文件包含：
+     - 个人名片背景（#profileHead.has-namecard，由 profile-items.js 写入 --namecard-bg）
+     - 装扮商店里内置棋盘皮肤的色块缩略图
+   棋盘本体皮肤（html[data-board-skin="kaya"|"sumi"] .shogi-board 等）由棋盘皮肤 CSS 负责。
+   ============================================================ */
+
+/* ---------- 个人名片背景 ---------- */
+.card.profile-head.has-namecard {
+  position: relative;
+  background-color: var(--bg-2, #151a24);
+  background-image:
+    linear-gradient(90deg, rgba(8, 12, 20, 0.86) 0%, rgba(8, 12, 20, 0.62) 48%, rgba(8, 12, 20, 0.24) 100%),
+    var(--namecard-bg);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  border-color: rgba(201, 162, 39, 0.55);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.card.profile-head.has-namecard #pName,
+.card.profile-head.has-namecard #pRating,
+.card.profile-head.has-namecard #pLevel,
+.card.profile-head.has-namecard #pExp,
+.card.profile-head.has-namecard #pCategoryRatings,
+.card.profile-head.has-namecard #pRoleLabel,
+.card.profile-head.has-namecard #profileMeta {
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.card.profile-head.has-namecard #pRoleLabel,
+.card.profile-head.has-namecard #profileMeta,
+.card.profile-head.has-namecard #pCategoryRatings,
+.card.profile-head.has-namecard #pExp {
+  color: rgba(255, 255, 255, 0.82) !important;
+}
+
+.card.profile-head.has-namecard .profile-avatar {
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28), 0 6px 18px rgba(0, 0, 0, 0.4);
+}
+
+/* 只读视图的顶部提示条不继承名片背景 */
+.profile-head.has-namecard .btn,
+.profile-head.has-namecard .input {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------- 装扮商店：内置棋盘皮肤色块缩略图 ---------- */
+#itemsSlots { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+#itemsSlots .shop-slot-name { display: flex; gap: 6px; align-items: center; }
+#itemsSlots .shop-slot:focus-within .shop-slot-unequip { opacity: 1; }
+.shop-card[data-kind="character"] .shop-card-art { background: radial-gradient(ellipse at bottom,#876950,#15272a); height: 132px; }
+.shop-card[data-kind="character"] .shop-card-art img { object-position: center 15%; }
+.shop-card[data-kind="avatar"] .shop-card-art img { width: 58px; height: 58px; border-radius: 50%; }
+.profile-head.has-namecard { --text: #fff9ea; --text-dim: #eee4d0; color: var(--text); }
+@media (max-width: 820px) { #itemsSlots { grid-template-columns: repeat(3,minmax(0,1fr)); } }
+@media (max-width: 520px) { #itemsSlots { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+.skin-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  font-weight: 700;
+  text-align: center;
+  line-height: 1.15;
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  box-sizing: border-box;
+}
+
+.shop-slot-name .skin-swatch {
+  font-size: 0 !important;
+  vertical-align: middle;
+}
+
+.skin-swatch[data-skin="kaya"] {
+  background:
+    repeating-linear-gradient(92deg, rgba(90, 52, 18, 0.22) 0 2px, transparent 2px 9px),
+    linear-gradient(145deg, #e3bd7b, #c69555 55%, #9a6a35) !important;
+  color: #3b2410 !important;
+}
+
+.skin-swatch[data-skin="sumi"] {
+  background:
+    radial-gradient(circle at 30% 25%, rgba(126, 160, 210, 0.35), transparent 55%),
+    linear-gradient(145deg, #28364d, #111a29 55%, #05080f) !important;
+  color: #f1dfb8 !important;
+}
+
+@media (max-width: 640px) {
+  .card.profile-head.has-namecard {
+    background-image:
+      linear-gradient(180deg, rgba(8, 12, 20, 0.78) 0%, rgba(8, 12, 20, 0.88) 100%),
+      var(--namecard-bg);
+  }
+}

@@ -66,50 +66,51 @@
     title: '复盘 · TDShogi',
 
     render() {
+      const S = global.Stage;
       // —— 原 review.html 的 <main class="container"> … </main> 主体，逐字保留 ——
       return `
-  <main class="container review-page">
+    <main class="container stage-page review-page" id="reviewPage" data-stage-mode="review">
     <!-- 加载中 -->
-    <div id="loading" class="card" style="padding:40px;text-align:center;">
+    <div id="loading" class="card stage-loading" style="padding:40px;text-align:center;">
       加载棋谱中…
     </div>
 
     <!-- 无权限/未找到 -->
-    <div id="error" class="card" style="padding:40px;text-align:center;display:none;color:var(--red-light);">
+    <div id="error" class="card stage-loading" style="padding:40px;text-align:center;display:none;color:var(--st-danger);">
       <div id="errorText"></div>
       <button class="btn btn-ghost" style="margin-top:16px;" data-href="profile.html#records">返回棋谱列表</button>
     </div>
 
     <!-- 复盘器主体 -->
     <div id="review" style="display:none;">
-      <!-- 顶部元信息 -->
-      <div class="card" style="padding:18px;margin-bottom:16px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
-          <div>
-            <div style="font-size:18px;font-weight:800;">
+      ${S.head({
+        mode: 'review',
+        title: '棋谱复盘',
+        titleId: 'rvStageTitle',
+        subtitle: '打谱 · 研究 · 分享',
+        extra: `
+          <div class="stage-versus">
+            <div class="stage-versus-names">
               <span id="rvNameB">先手</span>
-              <span style="margin:0 10px;color:var(--text-dim);font-weight:400;">vs</span>
+              <span class="stage-versus-vs">対</span>
               <span id="rvNameW">後手</span>
             </div>
-            <div style="font-size:12px;color:var(--text-dim);margin-top:4px;">
+            <div class="stage-versus-meta">
               <span id="rvResult"></span>
-              <span style="margin:0 8px;">·</span>
+              <span class="stage-versus-dot">·</span>
               <span id="rvMoves"></span>
-              <span style="margin:0 8px;">·</span>
+              <span class="stage-versus-dot">·</span>
               <span id="rvDate"></span>
             </div>
           </div>
-          <!-- 按钮组样式在 review.css 的 \`.rv-meta-actions\`（手机端要等分两列，
-               所以不能写 inline 的 display/gap——inline 会盖掉媒体查询） -->
           <div class="rv-meta-actions">
             <button class="btn btn-ghost btn-sm" id="btnFlipView" title="切换先手 / 后手视角">🔄 翻转视角</button>
             <button class="btn btn-ghost btn-sm" id="btnSaveStudy" style="display:none;">📚 收藏到研究</button>
             <button class="btn btn-ghost btn-sm" id="btnExportKif">导出 KIF</button>
             <button class="btn btn-ghost btn-sm" id="btnExportCsa">导出 CSA</button>
             <button class="btn btn-ghost btn-sm" data-href="profile.html#records">返回</button>
-          </div>
-        </div>
-      </div>
+          </div>`,
+      })}
 
       <!-- 管理员：对局信息与展示设置（PLAN §L5） -->
       <div class="card" id="adminPanel" style="padding:18px;margin-bottom:16px;display:none;">
@@ -175,87 +176,71 @@
         </div>
       </div>
 
-      <div class="review-layout">
-        <!-- 中央棋盘（对战页同款布局：玩家栏 + 棋盘区含持驹） -->
-        <div>
-          <div class="card" style="padding:18px;">
-            <div class="play-main">
-              <!-- 上方玩家栏（对面，复盘默认先手视角） -->
-              <div class="player-bar" id="topPlayerBar">
-                <div>
-                  <div class="name" id="topName">—</div>
-                  <div class="rating" id="topRating"></div>
-                </div>
-                <div class="player-clock" id="topClock">—</div>
-              </div>
-              <div class="board-area">
-                <div class="hand-row" id="oppHand">
-                  <span class="hand-label">持驹</span>
-                  <div class="hand-pieces" id="oppHandPieces"></div>
-                </div>
-                <div class="board-wrap" id="boardContainer"></div>
-                <!-- ⚠️ 2026-10-04 新功能：自由摆放棋子编辑面板 —— 空容器（真按钮由 review.js
-                     动态创建后填充；样式一律 inline，不改 CSS 文件）。仅在自由摆放且棋盘上
-                     选中了某格时由 review.js 显示，其余时刻 display:none。 -->
-                <div id="freePalette" style="display:none;"></div>
-                <div class="hand-row" id="myHand">
-                  <span class="hand-label">持驹</span>
-                  <div class="hand-pieces" id="myHandPieces"></div>
-                </div>
-              </div>
-              <!-- 下方玩家栏 -->
-              <div class="player-bar" id="bottomPlayerBar">
-                <div>
-                  <div class="name" id="bottomName">—</div>
-                  <div class="rating" id="bottomRating"></div>
-                </div>
-                <div class="player-clock" id="bottomClock">—</div>
-              </div>
-            </div>
-          </div>
+      <div class="stage-layout review-layout">
+        <!-- 中央棋盘（与对局 / 练习同一套棋手栏 + 棋盘区） -->
+        <div class="stage-main play-main" id="reviewMain">
+          ${S.scene({
+            id: 'reviewStage', className: 'stage-arena--review',
+            topPlayer: S.playerBar({
+              id: 'topPlayerBar', position: 'top', seatGlyph: '△', labelId: 'topSeat',
+              nameId: 'topName', ratingId: 'topRating', clockId: 'topClock', clock: '—', ariaLabel: '上方玩家',
+            }),
+            board: S.boardArea({
+              id: 'reviewBoardArea',
+              topHand: S.handRow({ id: 'oppHand', piecesId: 'oppHandPieces', label: '持驹' }),
+              boardId: 'boardContainer',
+              afterBoard: '<div id="freePalette" style="display:none;"></div>',
+              bottomHand: S.handRow({ id: 'myHand', piecesId: 'myHandPieces', label: '持驹' }),
+            }),
+            bottomPlayer: S.playerBar({
+              id: 'bottomPlayerBar', position: 'bottom', seatGlyph: '▲', labelId: 'bottomSeat',
+              nameId: 'bottomName', ratingId: 'bottomRating', clockId: 'bottomClock', clock: '—', ariaLabel: '下方玩家',
+            }),
+          })}
+          ${S.dock(`
+            <div class="stage-actions rv-nav-actions" role="group" aria-label="打谱操作">
+              <button class="btn btn-ghost btn-sm" id="btnFirst">⏮ 首手</button>
+              <button class="btn btn-ghost btn-sm" id="btnPrev">◀ 上一手</button>
+              <button class="btn btn-primary btn-sm" id="btnNext">下一手 ▶</button>
+              <button class="btn btn-ghost btn-sm" id="btnLast">末手 ⏭</button>
+              <button class="btn btn-ghost btn-sm" id="btnFreePlace" title="在当前局面上自由摆放棋子（草稿，不入谱）">自由摆放</button>
+              <button class="btn btn-ghost btn-sm" id="btnUndoFree" style="display:none;">撤销摆放</button>
+            </div>`, { id: 'rvDock', className: 'stage-dock--review', ariaLabel: '打谱操作' })}
         </div>
 
-        <!-- 右侧：棋谱 + 操作（手机端用 tabs 分段显示） -->
-        <div class="review-side">
+        <!-- 右侧：棋谱 + 当前手（手机端用 tabs 分段显示） -->
+        <aside class="stage-side stage-side--tabs review-side">
           <div class="mobile-side-tabs rv-mobile-tabs" id="rvMobileTabs">
             <button class="active" type="button" data-rv-tab="moves">棋谱</button>
             <button type="button" data-rv-tab="current">当前手</button>
           </div>
           <!-- 棋谱面板 -->
-          <div class="card rv-panel-moves mobile-active" style="padding:18px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-              <h3 style="margin:0;font-size:15px;color:var(--gold-light);">走子记录</h3>
-              <div style="display:flex;gap:8px;align-items:center;">
-                <label style="font-size:12px;color:var(--text-dim);">显示：</label>
-                <select class="select" id="rvDisplayMode" style="font-size:12px;padding:4px 8px;">
+          <section class="card stage-panel rv-panel-moves mobile-active" aria-label="走子记录">
+            <div class="stage-panel-head">
+              <h3 class="stage-panel-title">走子记录</h3>
+              <div class="stage-panel-tool">
+                <label for="rvDisplayMode" class="stage-panel-hint">显示</label>
+                <select class="select" id="rvDisplayMode">
                   <option value="jp" selected>日式</option>
                   <option value="usi">USI</option>
                 </select>
               </div>
             </div>
-            <div class="rv-nav-actions">
-              <button class="btn btn-ghost btn-sm" id="btnFirst">⏮ 首手</button>
-              <button class="btn btn-ghost btn-sm" id="btnPrev">◀ 上一手</button>
-              <button class="btn btn-ghost btn-sm" id="btnNext">下一手 ▶</button>
-              <button class="btn btn-ghost btn-sm" id="btnLast">末手 ⏭</button>
-              <button class="btn btn-ghost btn-sm" id="btnFreePlace" title="在当前局面上自由摆放棋子（草稿，不入谱）">✋ 自由摆放</button>
-              <button class="btn btn-ghost btn-sm" id="btnUndoFree" style="display:none;">↩️ 撤销摆放</button>
-            </div>
-            <div id="rvMoveList" class="rv-move-list"></div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap;">
-              <div style="display:flex;align-items:center;gap:6px;">
-                <label for="rvJumpInput" style="font-size:12px;color:var(--text-dim);">跳转到</label>
-                <input class="input" id="rvJumpInput" type="number" inputmode="numeric" min="0" step="1" placeholder="手数" style="width:82px;padding:5px 8px;font-size:12px;">
+            <div id="rvMoveList" class="rv-move-list stage-moves"></div>
+            <div class="stage-panel-foot">
+              <div class="stage-jump">
+                <label for="rvJumpInput">跳转到</label>
+                <input class="input" id="rvJumpInput" type="number" inputmode="numeric" min="0" step="1" placeholder="手数">
                 <button class="btn btn-ghost btn-sm" id="btnJump" type="button">跳转</button>
               </div>
-              <div style="font-size:12px;color:var(--text-dim);" id="rvCursor">0 / 0</div>
+              <div class="stage-pancursor" id="rvCursor">0 / 0</div>
             </div>
-          </div>
+          </section>
 
           <!-- 当前手详情 -->
-          <div class="card rv-panel-current" style="padding:18px;">
-            <h3 style="margin:0 0 10px;font-size:15px;color:var(--gold-light);">当前手</h3>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <section class="card stage-panel rv-panel-current" aria-label="当前手">
+            ${S.panelHead('当前手')}
+            <div class="stage-actions">
               <button class="btn btn-ghost btn-sm" id="btnBookmark">🔖 书签</button>
               <button class="btn btn-ghost btn-sm" id="btnComment">💬 评论</button>
               <button class="btn btn-ghost btn-sm" id="btnVariation">↪ 添加变着</button>
@@ -280,16 +265,9 @@
             <div id="rvHasVariation" style="margin-top:8px;font-size:12px;color:var(--text-dim);display:none;">
               本手已存在变着
             </div>
-          </div>
-        </div>
+          </section>
+        </aside>
       </div>
-    </div>
-    <!-- 手机端底部翻页条：不必滚到棋谱面板找上一手/下一手 -->
-    <div class="mobile-play-bar rv-mobile-nav" id="rvMobileNav">
-      <button class="btn btn-ghost btn-sm" type="button" data-rv-mirror="btnFirst">⏮ 首</button>
-      <button class="btn btn-ghost btn-sm" type="button" data-rv-mirror="btnPrev">◀ 上</button>
-      <button class="btn btn-primary btn-sm" type="button" data-rv-mirror="btnNext">下 ▶</button>
-      <button class="btn btn-ghost btn-sm" type="button" data-rv-mirror="btnLast">末 ⏭</button>
     </div>
 
     <!-- 收藏到研究（1.9）：从复盘页直接选研究，不再要求用户手输棋谱 ID -->
@@ -397,10 +375,9 @@
           if (b) setRvTab(b.getAttribute('data-rv-tab'));
         });
       }
-      document.querySelectorAll('[data-rv-mirror]').forEach((m) => {
-        const src = $(m.getAttribute('data-rv-mirror'));
-        if (src) on(m, 'click', () => src.click());
-      });
+      // 统一舞台：模式切换条（复盘为当前模式；对战入口去大厅，不会误退对局）
+      const stageCtl = global.Stage ? global.Stage.bind($('reviewPage'), { mode: 'review' }) : null;
+      if (stageCtl) teardown.push(() => stageCtl.destroy());
 
       // document / window 级监听：必须在 unmount 解绑（SPA 文档不销毁，不解就泄漏到别的页面）
       const onDoc = (ev, fn) => {
@@ -428,6 +405,27 @@
       let freeMode = false;
       // 复盘视角（PLAN §S6）：默认先手，可翻转。与对局页观战视角共用 FreeBoard.setViewpoint
       let viewpoint = 'b';
+
+      /** 宽屏两侧透明角色：优先棋谱数据里的 players[seat].character，缺省用本地角色元数据 */
+      function refreshStageFlanks() {
+        const S = global.Stage;
+        if (!S || typeof S.setFlanks !== 'function') return;
+        const A = global.Anime;
+        const local = {
+          b: A && typeof A.activeChar === 'function' ? A.activeChar() : null,
+          w: A && typeof A.opponentChar === 'function' ? A.opponentChar() : null,
+        };
+        const ps = review && review.players ? review.players : null;
+        const seatSrc = (p, fallback) => ((p && (p.character || p.sprite)) ? p : fallback);
+        S.setFlanks($('reviewPage'), ps
+          ? { b: seatSrc(ps.b, local.b), w: seatSrc(ps.w, local.w) }
+          : local);
+      }
+      const onStageCharacters = () => { if (alive && review) refreshStageFlanks(); };
+      for (const event of ['tdshogi-characters', 'tdshogi-features']) {
+        global.addEventListener(event, onStageCharacters);
+        teardown.push(() => global.removeEventListener(event, onStageCharacters));
+      }
 
       const reviewAnalysis = global.ReviewAnalysis.init({
         $,
@@ -550,15 +548,15 @@
         if (varBtn) varBtn.style.display = ''; // 变着入口任何情况下都可用（本地草稿）
         // ⚠️ 2026-10-02 体验修复：只读时给出明确标识（此前按钮凭空消失，用户分不清"没权限"还是"加载失败"）
         if (readonly) {
-          // 挂在 .play-main 之前（整宽横条）。若插进 .board-area 会成为横向 flex 的
-          // 一列，把棋盘挤去右边。
-          const anchor = $('boardContainer').closest('.play-main');
-          if (anchor && anchor.parentNode && !$('readonlyTag')) {
+          // 作为主列的第一项插入（整宽横条）。不能再插到 .play-main 之前——它在
+          // .stage-layout 网格里是直接子项，插到前面会多占一个网格单元。
+          const anchor = $('reviewMain') || $('boardContainer').closest('.play-main');
+          if (anchor && !$('readonlyTag')) {
             const tag = document.createElement('div');
             tag.id = 'readonlyTag';
-            tag.style.cssText = 'margin:0 0 12px;padding:6px 10px;border-radius:8px;background:rgba(201,162,39,0.12);color:var(--gold-light);font-size:12px;';
+            tag.style.cssText = 'width:100%;margin:0 0 2px;padding:7px 11px;border:1px solid var(--st-line, rgba(201,162,39,.35));border-radius:10px;background:color-mix(in srgb,var(--gold) 10%,transparent);color:var(--st-gold-bright,var(--gold-light));font-size:12px;line-height:1.6;';
             tag.textContent = '🔒 只读浏览（非谱主）——可回放 / 导出 / 添加本地变着（仅自己可见），但不能评论或修改棋谱';
-            anchor.parentNode.insertBefore(tag, anchor);
+            anchor.insertBefore(tag, anchor.firstChild);
           }
         }
         if (isAdmin) {
@@ -683,6 +681,7 @@
         $('rvMoves').textContent = `${review.moves.length} 手`;
         $('rvDate').textContent = [extra, global.I18N.fmt(review.createdAt)].filter(Boolean).join(' · ');
         document.title = title ? `${title} · 复盘 · TDShogi` : '复盘 · TDShogi';
+        if ($('rvStageTitle')) $('rvStageTitle').textContent = title || '棋谱复盘';
         $('rvCursor').textContent = `${cursor} / ${review.moves.length}`;
         // 手数跳转框始终显示当前手（0 手留空以显示 placeholder 提示）；同时同步地址栏 ?ply=
         const jumpInput = $('rvJumpInput');
@@ -702,12 +701,15 @@
         const bottomIdx = viewpoint === 'b' ? 0 : 1;  // 先手视角：下方 = 先手
         $('topName').textContent = names[topIdx] || (topIdx === 0 ? '先手' : '後手');
         $('topName').setAttribute('data-player-id', (topIdx === 0 ? pids.b : pids.w) || '');
+        if ($('topSeat')) $('topSeat').textContent = topIdx === 0 ? '先手' : '後手';
         $('topRating').textContent = '';
         $('bottomName').textContent = names[bottomIdx] || (bottomIdx === 0 ? '先手' : '後手');
         $('bottomName').setAttribute('data-player-id', (bottomIdx === 0 ? pids.b : pids.w) || '');
+        if ($('bottomSeat')) $('bottomSeat').textContent = bottomIdx === 0 ? '先手' : '後手';
         $('bottomRating').textContent = '';
         $('topClock').textContent = '';
         $('bottomClock').textContent = '';
+        refreshStageFlanks();
 
         // 棋盘：§M6 —— 浏览与自由摆放都走 FreeBoard，
         // 浏览用 review 只读模式（自动带上一步高亮与统一持驹渲染），不再走裸 board.render。
@@ -1253,6 +1255,7 @@
       // 设置变更 → 重渲染棋盘（坐标 §S4；图集 2026-10-08 迁入装扮，走 tdshogi-appearance）
       if (window.Settings) {
         teardown.push(window.Settings.subscribe((all, key) => {
+          if (key === 'animeMode' || key === 'animeChar') onStageCharacters();
           if (['showCoords', 'highlightLastMove'].indexOf(key) < 0) return;
           if (alive && review) render();
         }));

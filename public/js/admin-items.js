@@ -42,8 +42,8 @@
     let PACKS = [];
     let PACK_TOKEN = null;   // 已校验、待安装的 .tdpack（30 分钟内有效，一次性）
     const BY_ID = new Map();
-    const KIND_LABEL = { character: '角色', avatar: '头像', sprite: '立绘', pieces: '棋子', board: '棋盘', bgm: 'BGM', byoyomi: '读秒音', audiopack: '读秒语音包' };
-    const KIND_TO_TYPE = { avatar: 'avatar', sprite: 'sprite', pieces: 'pieces', board: 'board', bgm: 'bgm', byoyomi: 'byoyomi', audiopack: 'byoyomi' };
+    const KIND_LABEL = { character: '角色', avatar: '头像', namecard: '名片背景', sprite: '立绘（旧素材）', pieces: '棋子', board: '棋盘', bgm: 'BGM', byoyomi: '读秒音', audiopack: '读秒语音包' };
+    const KIND_TO_TYPE = { avatar: 'avatar', namecard: 'namecard', sprite: 'sprite', pieces: 'pieces', board: 'board', bgm: 'bgm', byoyomi: 'byoyomi', audiopack: 'byoyomi' };
 
     function authHeaders() {
       return { 'Content-Type': 'application/json', 'x-admin-token': getToken() };
@@ -212,6 +212,14 @@
           limited: !!($('itemEditLimited') && $('itemEditLimited').checked),
         };
         if (type === 'bgm' && roleVal) body.role = roleVal;
+        // 覆盖既有商品时保留表单里没有显式编辑的扩展字段：
+        //  - 棋盘/棋子 skin 键（否则覆盖内置皮肤后 data-*-skin 会退化成 item-*，CSS 失效）
+        //  - 角色 character 元数据（称号/徽章/主题色/台词；统一角色后仍用于对局与角色寮展示）
+        const existing = BY_ID.get(id);
+        if (existing) {
+          if (existing.skin && (type === 'board' || type === 'pieces')) body.skin = existing.skin;
+          if (existing.character && type === 'character') body.character = existing.character;
+        }
         const r = await apiPost('/api/admin/items/catalog', body);
         if (!alive()) return;
         toast(`已保存商品「${(r.item && r.item.name) || id}」`);
@@ -628,7 +636,7 @@
       }
     }
 
-    const KIND_ICON = { character: '✨', avatar: '🧑', sprite: '🎭', pieces: '♟', board: '🪵', bgm: '🎵', byoyomi: '⏱', audiopack: '🎙' };
+    const KIND_ICON = { character: '✨', avatar: '🧑', namecard: '🖼', sprite: '🎭', pieces: '♟', board: '🪵', bgm: '🎵', byoyomi: '⏱', audiopack: '🎙' };
 
     function renderAssets() {
       const box = $('shopAssetList');

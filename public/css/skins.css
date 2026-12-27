@@ -1,0 +1,23 @@
+/* 图集只换图源；行列定位、翻转、缩放、打击动画仍归各自的层。 */
+html[data-piece-skin="ryoko"] .piece-img:not(.shop-piece-cell) { background-image: url('../pieces/ryoko.png') !important; }
+html[data-piece-skin="kinki"] .piece-img:not(.shop-piece-cell) { background-image: url('../pieces/kinki.png') !important; }
+html[data-board-skin="kaya"] .shogi-board {
+  background-image: linear-gradient(120deg,#fff3aa40,#ae540b2b),url('../img/kaya.webp');
+  box-shadow: inset 0 0 2px 1px #fff2bc,0 4px #91512d,0 9px 18px #10070542;
+}
+html[data-board-skin="sumi"] .shogi-board {
+  background-color: #1b3739;
+  background-image: linear-gradient(115deg,#335354e8,#14282aef),url('../img/kaya.webp');
+  box-shadow: inset 0 0 0 1px #d6b88099,0 4px #0a171a,0 9px 18px #10070542;
+}
+html[data-board-skin="sumi"] .board-grid {
+  outline-color: #d9c498;
+  background-image: radial-gradient(circle,#efdaaf 0 2.4px,transparent 3px);
+  background-size: 33.3333% 33.3333%; background-position: 25% 25%;
+}
+html[data-board-skin="sumi"] .board-grid .cell:not(:nth-child(9n)) { border-right-color: #dbc69980; }
+html[data-board-skin="sumi"] .board-grid .cell:not(:nth-last-child(-n+9)) { border-bottom-color: #dbc69980; }
+html[data-board-skin="sumi"] .board-coords { color: #ffebc5; text-shadow: none; }
+html[data-board-skin="sumi"] .cell.target::after { background: #a4ffd6; box-shadow: 0 0 0 2px #143933; }
+html[data-board-skin="sumi"] .cell.target.has-piece::after { background: transparent; border-color: #8ffdd4; }
+html[data-board-skin="sumi"] .cell.last:not(.check,.sel) { background: #f9c96247; box-shadow: inset 0 0 0 2px #ffc95f; }

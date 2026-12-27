@@ -1,12 +1,13 @@
 /**
- * items/assets.js — 商品素材上传与格式校验（头像 / 立绘 / 棋子 / 棋盘 / BGM / 读秒音）
+ * items/assets.js — 商品素材上传与格式校验（头像 / 名片背景 / 棋子 / 棋盘 / BGM / 读秒音）
  *
  * 管理员上传的素材落在 `public/uploads/items/`，对外以 `/uploads/items/<id>.<ext>` 访问。
  * 元数据落 `data/items-assets.json`（键值存储，走 storage.readJson/writeJson）。
  *
  * 格式硬约束（2026-10-07 商品管理需求，2026-10-21 扩充）：
  *   - 头像 avatar：图片 png/jpg/webp，**必须 256×256**
- *   - 立绘 sprite：图片 png/jpg/webp，最长边 ≤ 2048，短边 ≥ 64
+ *   - 名片背景 namecard：图片 png/jpg/webp，最长边 ≤ 4096，短边 ≥ 256（宽幅更佳）
+ *   - 旧立绘 sprite 仅保留给历史素材与扩展包（不再提供独立装备槽）
  *   - 棋子 pieces / 棋盘 board：图片 png/jpg/webp，最长边 ≤ 4096，短边 ≥ 64
  *   - BGM bgm / 读秒音 byoyomi：音频 mp3/ogg/wav，≤ 12 MB（读秒语音包请用 CLI/外置目录）
  *
@@ -29,6 +30,7 @@ const ASSETS_FILE = 'items-assets.json';
 const LIMITS = {
   avatar: { maxBytes: 2 * 1024 * 1024, width: 256, height: 256 },
   sprite: { maxBytes: 4 * 1024 * 1024, minSide: 64, maxSide: 2048 },
+  namecard: { maxBytes: 6 * 1024 * 1024, minSide: 256, maxSide: 4096 },
   pieces: { maxBytes: 4 * 1024 * 1024, minSide: 64, maxSide: 4096 },
   board: { maxBytes: 4 * 1024 * 1024, minSide: 64, maxSide: 4096 },
   bgm: { maxBytes: 12 * 1024 * 1024 },
@@ -102,7 +104,7 @@ function audioKind(buf) {
 
 /**
  * 校验并保存一份素材。
- * @param {'avatar'|'sprite'|'bgm'} kind
+ * @param {'avatar'|'namecard'|'pieces'|'board'|'bgm'|'byoyomi'|'sprite'} kind
  * @param {string} filename 原始名（只取扩展名作参考，最终以嗅探为准）
  * @param {Buffer} buf 文件内容
  * @returns {{ok:true, asset:object}|{ok:false, error:string, code:string}}

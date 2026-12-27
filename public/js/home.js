@@ -34,7 +34,7 @@
       </div>
 
       <div class="anime-stage" id="animeStage" role="button" tabindex="0" aria-label="点击与看板娘对话">
-        <img class="anime-stage-img" id="animeStageImg" src="/img/anime/koharu.jpg" alt="看板娘立绘">
+        <img class="anime-stage-img" id="animeStageImg" src="/img/anime/koharu.webp" alt="小春">
         <div class="anime-stage-vignette"></div>
         <div class="anime-stage-top">
           <div class="anime-char-tag">
@@ -43,13 +43,13 @@
           </div>
           <div class="anime-stage-actions">
             <button type="button" class="anime-chip-btn" id="animeSwitchChar">切换角色</button>
-            <button type="button" class="anime-chip-btn" id="animeZenBtn" aria-pressed="false">纯享立绘</button>
+            <button type="button" class="anime-chip-btn" id="animeZenBtn" aria-pressed="false">欣赏角色</button>
           </div>
         </div>
         <div class="anime-dialogue" id="animeDialogue">
           <div class="anime-dialogue-head">
             <span id="animeCharTitle">天锻道场见习生</span>
-            <span class="anime-dialogue-hint">点击立绘对话</span>
+            <span class="anime-dialogue-hint">点击角色对话</span>
           </div>
           <p class="anime-dialogue-text" id="animeDialogueText">欢迎回到天锻道场！今天也一起下一盘好棋吧。</p>
         </div>
@@ -259,7 +259,7 @@
         const img = $('animeStageImg');
         if (img && img.getAttribute('src') !== ch.portrait) {
           img.setAttribute('src', ch.portrait);
-          img.alt = ch.name + '立绘';
+          img.alt = ch.name;
         }
         if ($('animeCharName')) $('animeCharName').textContent = ch.name;
         if ($('animeCharBadge')) $('animeCharBadge').textContent = ch.badge;
@@ -297,7 +297,7 @@
         if (!animeLobby || !animeZenBtn) return;
         const zen = animeLobby.classList.toggle('is-zen');
         animeZenBtn.setAttribute('aria-pressed', zen ? 'true' : 'false');
-        animeZenBtn.textContent = zen ? '恢复面板' : '纯享立绘';
+        animeZenBtn.textContent = zen ? '恢复面板' : '欣赏角色';
       };
       const onModeCycle = () => {
         if (global.Anime) global.Anime.cycleMode();
