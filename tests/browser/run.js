@@ -64,6 +64,183 @@ scenario('共用棋局：吃子升变、感想战、棋谱复盘与练习', { en
   await black.wait('!!document.querySelector(".cell[data-sq=\\"7g\\"] .piece-img")', '练习悔棋');
 });
 
+scenario('段位：个人页徽章与升段、定级演出只播一次', { page: { width: 1440, height: 900 } }, async ({ black }) => {
+  await black.goto('/profile');
+  await black.wait('document.querySelector("#pRank") && document.querySelector("#pRank").textContent.trim() === "定级中"', '新玩家显示定级中');
+  await black.eval(`RankUI.renderProfileRank(document.querySelector('#pRank'), document.querySelector('#pRankSub'), ${JSON.stringify({
+    key: 'dan1', label: '初段', tier: 'dan', provisional: false,
+    highest: { key: 'dan2', label: '二段' }, next: { key: 'dan2', label: '二段', min: 1700, need: 88 },
+    protection: { threshold: 1570, losses: 0, remaining: 3 },
+  })})`);
+  await black.wait('document.querySelector("#pRank").textContent === "初段" && document.querySelector("#pRank").classList.contains("rank-tier-dan") && document.querySelector("#pRankSub").textContent.includes("最高 二段") && document.querySelector("#pRankSub").textContent.includes("距二段还需 88 ELO")', '个人页段位徽章');
+
+  const up = {
+    status: 'FINISHED', rated: true, roomId: 'rank-test-up',
+    rankChanges: {
+      b: {
+        direction: 'up', at: 101, elo: 1612, delta: 12,
+        prev: { key: 'kyu1', label: '一级' }, current: { key: 'dan1', label: '初段' },
+        rank: {
+          key: 'dan1', label: '初段', tier: 'dan', provisional: false,
+          next: { key: 'dan2', label: '二段', min: 1700, need: 88 },
+          protection: { threshold: 1570, losses: 0, remaining: 3 },
+        },
+      },
+    },
+  };
+  await black.eval(`RankUI.maybeCelebrate(${JSON.stringify(up)}, 'b')`);
+  await black.wait('!!document.querySelector("#rankOverlay:not([hidden])") && document.querySelector("#rankTitle").textContent === "升段 · 初段" && document.querySelector("#rankCrest").textContent === "初" && /升段 \\/ RANK UP/.test(document.querySelector("#rankKicker").textContent)', '升段演出出现');
+  assert.ok(await black.eval(`document.querySelector('#rankPath').textContent.includes('一级') && document.querySelector('#rankPath').textContent.includes('初段') && document.querySelector('#rankNote').textContent.includes('ELO 1612')`), '演出展示新旧段位与 ELO');
+  await black.click('#rankClose');
+  await black.wait('document.querySelector("#rankOverlay").hidden', '关闭演出');
+  await black.eval(`RankUI.maybeCelebrate(${JSON.stringify(up)}, 'b')`);
+  await sleep(150);
+  assert.strictEqual(await black.eval('document.querySelector("#rankOverlay").hidden'), true, '同一局重复推送不重播');
+
+  const placed = JSON.parse(JSON.stringify(up));
+  placed.roomId = 'rank-test-placed';
+  placed.rankChanges.b.direction = 'placed';
+  placed.rankChanges.b.at = 202;
+  placed.rankChanges.b.prev = null;
+  placed.rankChanges.b.current = { key: 'kyu1', label: '一级' };
+  placed.rankChanges.b.rank = {
+    key: 'kyu1', label: '一级', tier: 'kyu', provisional: false,
+    next: { key: 'dan1', label: '初段', min: 1600, need: 92 },
+  };
+  await black.eval(`RankUI.maybeCelebrate(${JSON.stringify(placed)}, 'b')`);
+  await black.wait('document.querySelector("#rankTitle").textContent === "定级完成 · 一级" && /定级完成 \\/ PLACED/.test(document.querySelector("#rankKicker").textContent)', '定级完成演出');
+  await black.resize(390, 844);
+  const fits = await black.eval(`(() => { const r = document.querySelector('.rank-ceremony').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()`);
+  assert.ok(fits, '手机尺寸下段位演出不溢出');
+  await black.click('#rankClose');
+
+  const down = JSON.parse(JSON.stringify(up));
+  down.roomId = 'rank-test-down';
+  down.rankChanges.b.direction = 'down';
+  down.rankChanges.b.at = 303;
+  await black.eval(`RankUI.maybeCelebrate(${JSON.stringify(down)}, 'b')`);
+  await sleep(150);
+  assert.strictEqual(await black.eval('document.querySelector("#rankOverlay").hidden'), true, '降段只轻提示，不弹出升段演出');
+});
+
+scenario('复盘成长：关键手定位走错前局面并画出实战与推荐箭头', { env: { FEATURE_ANALYSIS: '1' }, page: { width: 1440, height: 900 } }, async ({ black, white }) => {
+  const both = [black, white];
+  await move(black, '7g7f', both);
+  await move(white, '3c3d', both);
+  await move(black, '8h2b+', both);
+  await white.click('#btnResign');
+  await black.wait('!!document.querySelector("#demoBar") && document.querySelector("#demoBar").checkVisibility() && !!document.querySelector("#btnDemoClaim")', '终局并落谱');
+  await black.goto('/profile#records');
+  await black.wait('!!document.querySelector(".record-item[data-href]")', '棋谱列表');
+  await black.click('.record-item[data-href]');
+  await black.wait('!!new URLSearchParams(location.search).get("id") && !!document.querySelector("#btnAnalyze")', '进入复盘');
+  const recordId = await black.eval('new URLSearchParams(location.search).get("id")');
+  const data = {
+    recordId, engine: 'Fairy-Stockfish WASM', depth: 12, movetime: 250, createdAt: Date.now(),
+    positions: [
+      { ply: 0, cp: 0, bestmove: '7g7f', pv: ['7g7f'] },
+      { ply: 1, cp: 0, bestmove: '2b3c', pv: ['2b3c'] },
+      { ply: 2, cp: 200, bestmove: '2g2f', pv: ['2g2f'] },
+      { ply: 3, cp: -200, bestmove: '2b3c', pv: ['2b3c'] },
+    ],
+    summary: { blunders: 1, mistakes: 1, inaccuracies: 0, moves: [] },
+  };
+  await black.eval(`AnalysisEngine.saveCached(${JSON.stringify(recordId)}, ${JSON.stringify(data)})`);
+  await black.eval('location.reload()');
+  await black.wait('!!document.querySelector("#rvGrowth") && document.querySelectorAll(".rv-growth-item").length === 2', '关键手列表出现');
+  assert.ok(await black.eval(`!!document.querySelector('.rv-growth-item.rv-growth-mistake[data-ply="2"]') && !!document.querySelector('.rv-growth-item.rv-growth-blunder[data-ply="3"]') && document.querySelector('.rv-growth-item[data-ply="2"] .rv-growth-played').textContent.includes('３四歩') && document.querySelector('.rv-growth-item[data-ply="2"] .rv-growth-best').textContent.includes('３三角')`), '显示失误、恶手与实战/推荐着法');
+  await black.click('.rv-growth-item[data-ply="3"]');
+  await black.wait(`document.querySelector('.rv-growth-item[data-ply="3"]').classList.contains('is-active') && document.querySelector('#rvCursor').textContent.trim().startsWith('2') && !!document.querySelector('.rv-arrow-layer')`, '定位到走错前局面并显示箭头');
+  assert.ok(await black.eval(`document.querySelector('.rv-arrow-layer svg').children.length >= 2`), '绘制实战与推荐箭头');
+  await black.click('#btnNext');
+  await black.wait(`!document.querySelector('.rv-arrow-layer') && !document.querySelector('.rv-growth-item.is-active')`, '离开问题手局面后自动收起');
+});
+
+scenario('本地 AI 陪练：自动应手、提示、悔棋与执后手切换', { env: { FEATURE_ANALYSIS: '1' }, page: { width: 1440, height: 900 } }, async ({ black }) => {
+  await black.goto('/practice');
+  await black.wait('!!document.querySelector("#practiceRestart") && !document.querySelector("#practiceRestart").disabled && !document.querySelector("#practiceUndo").disabled === false', '练习页加载');
+  assert.strictEqual(await black.eval('document.querySelector("#practiceAiBar").hidden'), true, '默认保持同屏双人模式');
+  await black.click('[data-practice-mode="ai"]');
+  await black.wait('!document.querySelector("#practiceAiBar").hidden && document.querySelector("#practiceBottomLabel").textContent.includes("你") && document.querySelector("#practiceTopLabel").textContent.includes("本地 AI")', '切到 AI 模式');
+  assert.strictEqual(await black.eval('document.querySelector("#practiceUndo").disabled'), true, '开局尚未走子时不能悔棋');
+  await black.click('.cell[data-sq="7g"]');
+  await black.click('.cell[data-sq="7f"]');
+  await black.wait('document.querySelectorAll("#practiceMoves .practice-move").length === 2 && document.querySelector("#practiceTurn").textContent.includes("先手行棋") && !document.querySelector("#practiceUndo").disabled', '本地 AI 自动应手', 30000);
+  const movesAfterAi = await black.eval('Array.from(document.querySelectorAll("#practiceMoves .practice-move-usi")).map((e) => e.textContent.trim())');
+  assert.strictEqual(movesAfterAi.length, 2);
+  assert.strictEqual(movesAfterAi[0], '7g7f');
+  assert.match(movesAfterAi[1], /^(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\\*[1-9][a-i])$/);
+
+  await black.click('#practiceHint');
+  await black.wait('/提示：推荐着法\\s+(?:[1-9][a-i][1-9][a-i]\\+?|[PLNSGBR]\\*[1-9][a-i])/.test(document.querySelector("#practiceStatus").textContent)', '提示返回推荐着法', 30000);
+  assert.strictEqual(await black.eval('document.querySelectorAll("#practiceMoves .practice-move").length'), 2, '提示只给建议，不替玩家落子');
+
+  await black.click('#practiceUndo');
+  await black.wait('document.querySelectorAll("#practiceMoves .practice-move").length === 0 && document.querySelector("#practiceStatus").textContent.includes("悔棋")', '悔棋一次退回玩家上一手之前');
+
+  await black.eval(`(() => { const s = document.querySelector('#practiceAiSide'); s.value = 'w'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await black.wait('document.querySelectorAll("#practiceMoves .practice-move").length === 1 && document.querySelector("#practiceTurn").textContent.includes("后手行棋") && document.querySelector("#practiceBottomLabel").textContent.includes("你") && document.querySelector("#practiceBottomLabel").textContent.includes("后手")', '切到执后手后 AI 先手一步并轮到玩家', 30000);
+  assert.strictEqual(await black.eval('document.querySelectorAll("#practiceMoves .practice-move").length'), 1);
+  await black.click('.cell[data-sq="3c"]');
+  await black.click('.cell[data-sq="3d"]');
+  await black.wait('document.querySelectorAll("#practiceMoves .practice-move").length === 3 && document.querySelector("#practiceTurn").textContent.includes("后手行棋")', '玩家后手落子后 AI 再应一手', 30000);
+  await black.resize(390, 844);
+  await sleep(400);
+  assert.ok(await black.eval(`document.documentElement.scrollWidth <= innerWidth && (() => { const r = document.querySelector('#practiceAiBar').getBoundingClientRect(); return !document.querySelector('#practiceAiBar').hidden && r.left >= -1 && r.right <= innerWidth + 1; })()`), '手机尺寸下 AI 控件不横向溢出');
+});
+
+scenario('共享研究：创建、邀请协作、评论转义与权限分离', { env: { FEATURE_STUDIES: '1' }, page: { width: 1280, height: 900 } }, async ({ black, white, server }) => {
+  const base = `http://127.0.0.1:${server.port}`;
+  const register = async (username) => {
+    const res = await fetch(`${base}/api/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username, password: 'Zx9-kkqqw1' }),
+    });
+    const data = await res.json();
+    assert.strictEqual(res.status, 200, `注册 ${username}：${JSON.stringify(data)}`);
+    return data;
+  };
+  const owner = await register('studyowner01');
+  const mate = await register('studymate01');
+  const setGuest = (page, data) => page.eval(`localStorage.setItem('tdshogi_guest', ${JSON.stringify(JSON.stringify({ id: data.token, name: data.account.username, avatar: null }))})`);
+  await setGuest(black, owner);
+  await black.goto('/study');
+  await black.wait('!!document.querySelector("#studyCreate") && !!document.querySelector("#studyTitle")', '研究页加载');
+  await black.eval(`(() => {
+    document.querySelector('#studyTitle').value = '共同研究·角换';
+    document.querySelector('#studyDescription').value = '私密研究：一起拆角换与银交换。';
+    document.querySelector('#studyVisibility').value = 'private';
+  })()`);
+  await black.click('#studyCreate');
+  await black.wait('!!document.querySelector("#studyDetail:not([hidden])") && !!document.querySelector("#studyInviteLink")', '创建后打开研究详情并出现邀请链接');
+  const link = await black.eval('document.querySelector("#studyInviteLink").value');
+  assert.match(link, /\/study\?study=st_[0-9a-f]+&invite=[0-9a-f]+/);
+  const invitePath = new URL(link).pathname + new URL(link).search;
+
+  await black.eval(`(() => {
+    document.querySelector('#studyEditTitle').value = '共同研究·角换与银交换';
+    document.querySelector('#studyEditDescription').value = '更新后的研究说明';
+  })()`);
+  await black.click('[data-study-save]');
+  await black.wait('document.querySelector(".study-detail-title").textContent === "共同研究·角换与银交换" && document.querySelector(".study-detail-desc").textContent.includes("更新后的研究说明")', 'owner 保存标题与说明');
+
+  await setGuest(white, mate);
+  await white.goto(invitePath);
+  await white.wait('!!document.querySelector("#studyDetail:not([hidden])") && document.querySelector(".study-detail-title").textContent === "共同研究·角换与银交换" && document.querySelector(".study-badge.is-role").textContent.includes("受邀协作")', '受邀成员凭邀请链接打开私有研究');
+  assert.strictEqual(await white.eval('!!document.querySelector("[data-study-save]") || !!document.querySelector("[data-study-rotate]") || !!document.querySelector("#studyInviteLink")'), false, '受邀成员看不到管理按钮与邀请码');
+  await white.eval(`document.querySelector('#studyCommentBody').value = '<img src=x onerror="window.__studyXss=1"> 这里先补银交换，再看角换';`);
+  await white.click('#studyCommentSend');
+  await white.wait('document.querySelectorAll(".study-comment-body").length === 1 && document.querySelector(".study-comment-body").textContent.includes("<img src=x")', '评论已提交并按文本显示');
+  assert.strictEqual(await white.eval('window.__studyXss === undefined && !document.querySelector(".study-comment-body img")'), true, '评论中的 HTML 不会执行');
+  assert.strictEqual(await white.eval('document.querySelectorAll(".study-comment [data-comment-del]").length === 1'), true, '评论作者可以删除自己的评论');
+
+  await black.goto(invitePath);
+  await black.wait('!!document.querySelector(".study-comment-body") && document.querySelector(".study-comment-body").textContent.includes("<img src=x") && !!document.querySelector("#studyInviteLink")', 'owner 找回研究并看到评论');
+  assert.strictEqual(await black.eval('window.__studyXss === undefined && !!document.querySelector(".study-comment [data-comment-del]")'), true, 'owner 可管理评论且 XSS 未执行');
+  await black.resize(390, 844);
+  assert.ok(await black.eval(`document.documentElement.scrollWidth <= innerWidth && (() => { const r = document.querySelector('#studyDetail').getBoundingClientRect(); return r.left >= -1 && r.right <= innerWidth + 1; })()`), '手机尺寸下研究详情不横向溢出');
+});
+
 scenario('超时：读秒用尽判负，升变选择框一并收起', { timeControl: '10sec' }, async ({ black, white }) => {
   const both = [black, white];
   await move(black, '7g7f', both);

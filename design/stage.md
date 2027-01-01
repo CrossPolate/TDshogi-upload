@@ -4,7 +4,7 @@
 
 |模式与入口|控制器 / 权威状态|专属行为与边界|
 |---|---|---|
-|练习 `/practice`|`practice.js`，练习返回的局面与本地快照|同屏轮换、悔棋、重开、翻转；不记战绩|
+|练习 `/practice`|`practice.js`，练习返回的局面与本地快照；AI 模式由 `practice-ai.js` 驱动本机 WASM|默认同屏双人；可切「挑战本地 AI」：入门/初级/中级/高级（仅深度/思考时间）、执先/执后、提示不自动落子、悔棋一次退回自己上次落子前；AI 只在本机运行，服务端仍只用 `/api/practice/*` 校验，不记战绩/不写库；引擎不可用可重试或切回双人|
 |对战 `/lobby` → `/play`|`play.js`、`play-views.js`、`play-clock.js`、`play-chat.js`，WS `state`|自己/对手、观战、棋钟、断线锁、认输；离开不能绕过确认|
 |感想战 `/play` 内终局切换|`play-demo.js`、`src/rooms/demo.js`，演示权与光标|领取、转让、撤回、回到最新、重赛。演示走法不能写回正式棋谱；重赛恢复对战态|
 |棋谱 `/profile#records` 或 `/gallery` → `/review?id=…`|`review.js`、`review-analysis.js`、`review-share.js`、`review-palette.js`|按手跳转、翻转、标注、导出、自由摆盘；浏览不等于实际落子|
@@ -15,3 +15,4 @@
 - 视角只改变画面，不改变座位、走法坐标、头像归属或举报对象。棋盘、手中棋子、拖动代理用同一图集，比例由 `pieceScale` 控制。横屏高度 ≤520 时同时看 `board.js`、`stage.css` 和 `play-views.js` 的首屏定位。
 - 反馈链路：相邻盘面差分 → 微任务合并同手多次渲染 → `shogi-impact` → 非阻塞装饰层与可选 `Sound.playImpact`。打入、吃子、升变、王手可同时发生，不要再额外按手数放第二次音。局面/棋钟不等待演出。`animateMoves`、系统减少动态、静音、角色演出档位是不同开关。
 - 大厅、房间、复盘之间 SPA 切换必须回收订阅与弹层。复用 `Stage.bind` / `destroy`；终局用 `Stage.setMode` 而非再创建一份页面。
+- 练习 AI 的异步结果必须带 epoch 校验：切模式/重开/悔棋作废旧 AI 思考，AI 失败不得把人锁死在等待态；棋盘在 AI 回合保持不可点。

@@ -649,11 +649,13 @@ function listPuzzleSolvedDays(playerId, sinceDay) {
     .all(playerId, sinceDay).map((r) => r.day);
 }
 
-// ---------------- studies：研究收藏（1.9） ----------------
+// ---------------- studies：研究收藏 → 共享研究板（1.9 / schema v7） ----------------
 function mapStudy(row) {
   if (!row) return null;
   return {
     id: row.id, ownerId: row.ownerId, title: row.title,
+    description: row.description || '',
+    inviteCode: row.inviteCode || null,
     visibility: row.visibility, createdAt: row.createdAt, updatedAt: row.updatedAt,
   };
 }
@@ -672,24 +674,74 @@ function listStudies({ ownerId = null, includePublic = false } = {}) {
 }
 function getStudy(id) { return mapStudy(getDb().prepare('SELECT * FROM studies WHERE id = ?').get(id)); }
 function putStudy(st) {
-  getDb().prepare(`INSERT OR REPLACE INTO studies (id, ownerId, title, visibility, createdAt, updatedAt)
-    VALUES (?, ?, ?, ?, ?, ?)`).run(st.id, st.ownerId, st.title, st.visibility || 'private', st.createdAt || Date.now(), st.updatedAt || Date.now());
+  // ⚠️ 必须是全列 REPLACE：缺列会让旧更新把 description / inviteCode 静默清空。
+  getDb().prepare(`INSERT OR REPLACE INTO studies
+    (id, ownerId, title, description, inviteCode, visibility, createdAt, updatedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    st.id, st.ownerId, st.title, st.description || null, st.inviteCode || null,
+    st.visibility || 'private', st.createdAt || Date.now(), st.updatedAt || Date.now()
+  );
 }
 function deleteStudy(id) {
   const r = getDb().prepare('DELETE FROM studies WHERE id = ?').run(id).changes;
   getDb().prepare('DELETE FROM study_items WHERE studyId = ?').run(id);
+  getDb().prepare('DELETE FROM study_comments WHERE studyId = ?').run(id);
   return r;
 }
+function findStudyByInvite(inviteCode) {
+  if (!inviteCode) return null;
+  return mapStudy(getDb().prepare('SELECT * FROM studies WHERE inviteCode = ?').get(String(inviteCode)));
+}
+function mapStudyItem(row) {
+  if (!row) return null;
+  return {
+    studyId: row.studyId, recordId: row.recordId, ply: row.ply,
+    note: row.note || '', sort: row.sort || 0, addedBy: row.addedBy || null,
+  };
+}
 function listStudyItems(studyId) {
-  return getDb().prepare('SELECT * FROM study_items WHERE studyId = ? ORDER BY sort ASC, recordId ASC').all(studyId);
+  return getDb().prepare('SELECT * FROM study_items WHERE studyId = ? ORDER BY sort ASC, recordId ASC').all(studyId).map(mapStudyItem);
+}
+function getStudyItem(studyId, recordId, ply = 0) {
+  return mapStudyItem(getDb().prepare('SELECT * FROM study_items WHERE studyId = ? AND recordId = ? AND ply = ?')
+    .get(studyId, recordId, Number(ply) || 0));
 }
 function putStudyItem(item) {
-  getDb().prepare(`INSERT OR REPLACE INTO study_items (studyId, recordId, ply, note, sort)
-    VALUES (?, ?, ?, ?, ?)`).run(item.studyId, item.recordId, Number(item.ply) || 0, item.note || null, Number(item.sort) || 0);
+  getDb().prepare(`INSERT OR REPLACE INTO study_items (studyId, recordId, ply, note, sort, addedBy)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(
+    item.studyId, item.recordId, Number(item.ply) || 0, item.note || null,
+    Number(item.sort) || 0, item.addedBy || null
+  );
 }
 function deleteStudyItem(studyId, recordId, ply = 0) {
   return getDb().prepare('DELETE FROM study_items WHERE studyId = ? AND recordId = ? AND ply = ?')
     .run(studyId, recordId, Number(ply) || 0).changes;
+}
+
+// 研究评论（schema v7）：recordId 可空（整篇研究评论）；ply 默认 0。
+function mapStudyComment(row) {
+  if (!row) return null;
+  return {
+    id: row.id, studyId: row.studyId, recordId: row.recordId || null,
+    ply: Number(row.ply) || 0, authorId: row.authorId, body: row.body, createdAt: row.createdAt,
+  };
+}
+function listStudyComments(studyId) {
+  return getDb().prepare('SELECT * FROM study_comments WHERE studyId = ? ORDER BY createdAt ASC, id ASC')
+    .all(studyId).map(mapStudyComment);
+}
+function getStudyComment(id) {
+  return mapStudyComment(getDb().prepare('SELECT * FROM study_comments WHERE id = ?').get(id));
+}
+function putStudyComment(c) {
+  getDb().prepare(`INSERT OR REPLACE INTO study_comments
+    (id, studyId, recordId, ply, authorId, body, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+    c.id, c.studyId, c.recordId || null, Number(c.ply) || 0, c.authorId, c.body, Number(c.createdAt) || Date.now()
+  );
+}
+function deleteStudyComment(id) {
+  return getDb().prepare('DELETE FROM study_comments WHERE id = ?').run(id).changes;
 }
 
 // ---------------- seasons：赛季快照（1.8） ----------------
@@ -996,9 +1048,15 @@ module.exports = {
   getStudy,
   putStudy,
   deleteStudy,
+  findStudyByInvite,
   listStudyItems,
+  getStudyItem,
   putStudyItem,
   deleteStudyItem,
+  listStudyComments,
+  getStudyComment,
+  putStudyComment,
+  deleteStudyComment,
   // seasons（1.8）
   putSeason,
   getSeason,

@@ -52,6 +52,7 @@ function currentViewpoint() {
 function playerMeta(p) {
   if (!p) return '';
   const parts = [];
+  if (p.rank && p.rank.label) parts.push(String(p.rank.label));
   if (p.level != null) parts.push(`Lv.${p.level}`);
   if (p.rating != null) parts.push(`ELO ${p.rating}`);
   const meta = parts.join(' · ');

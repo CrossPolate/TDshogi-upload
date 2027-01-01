@@ -172,6 +172,8 @@
         <div id="rvAnalysisBody" style="display:none;">
           <canvas class="rv-analysis-chart" id="rvEvalChart" aria-label="评估曲线"></canvas>
           <div class="rv-analysis-summary" id="rvAnalysisSummary"></div>
+          <!-- 复盘成长 A1：关键手 / 问题手（由 review-analysis.js 在特征开启且引擎可用时填充） -->
+          <div class="rv-growth" id="rvGrowth"></div>
           <div class="rv-analysis-hint">评估在浏览器本地完成；仅分析已结束棋谱，不提供实时支招。</div>
         </div>
       </div>
@@ -434,9 +436,14 @@
         esc,
         recordId,
         on,
+        navigate,
+        formatMove,
         get cursor() { return cursor; },
         get review() { return review; },
         get alive() { return alive; },
+        get positions() { return positions; },
+        get viewpoint() { return viewpoint; },
+        get freeMode() { return freeMode; },
       });
 
       async function load() {
@@ -730,6 +737,7 @@
         renderAnnotations();
         renderVariations();
         if (reviewAnalysis.analysisData) reviewAnalysis.drawAnalysisChart();
+        if (typeof reviewAnalysis.syncMistakes === 'function') reviewAnalysis.syncMistakes();
       }
 
       function renderMoveList() {
@@ -1029,6 +1037,7 @@
       on($('rvDisplayMode'), 'change', (e) => {
         displayMode = e.target.value;
         renderMoveList();
+        if (typeof reviewAnalysis.syncMistakes === 'function') reviewAnalysis.syncMistakes();
       });
 
       // 书签
@@ -1151,6 +1160,8 @@
         freeMode = true;
         $('btnFreePlace').classList.add('active');
         $('btnUndoFree').style.display = 'inline-block';
+        // 自由摆放时盘面不再是棋谱局面：收起问题手箭头与高亮
+        if (typeof reviewAnalysis.syncMistakes === 'function') reviewAnalysis.syncMistakes();
         toast('自由摆放已开启：可移动棋子 / 从驹台放入 / 双击升变；再次点击「自由摆放」退出（翻页会丢弃改动）');
       }
 

@@ -107,6 +107,10 @@
         <div class="profile-avatar" id="avatar" title="点击更换头像" style="cursor:pointer;">棋</div>
         <div style="flex:1;">
           <div style="font-size:24px;font-weight:800;font-family:var(--font-serif);" id="pName">无名棋士</div>
+          <div class="profile-rank-row">
+            <span class="rank-badge rank-tier-provisional" id="pRank">定级中</span>
+            <span class="rank-sub" id="pRankSub">完成 10 场计分对局后定级</span>
+          </div>
           <div style="color:var(--text-dim);font-size:13px;margin-top:4px;" id="pRoleLabel">游客账号 · ID: <span id="pId"></span></div>
           <!-- 游客改名（免费，走 WS rename） -->
           <div style="display:flex;gap:8px;margin-top:12px;" id="renameRow">
@@ -763,6 +767,10 @@
           const p = data.profile;
           if (!$('pRating')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
           $('pRating').textContent = p.rating;
+          // 站内段位（ranks.js）：徽章 + 定级进度 / 距下一段位所需 ELO
+          if (global.RankUI && typeof global.RankUI.renderProfileRank === 'function') {
+            global.RankUI.renderProfileRank($('pRank'), $('pRankSub'), p.rank);
+          }
           // 等级系统（PLAN §K7）：显示等级与当前经验，及距下一级的差额
           const lvEl = $('pLevel');
           const expEl = $('pExp');

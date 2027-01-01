@@ -637,6 +637,77 @@
     return { blunders, mistakes, inaccuracies, moves };
   }
 
+  /** 规范化引擎评分：非有限值/空值返回 null，其余夹到 ±MATE_CP，防止旧缓存或异常数据把损失放大成天文数字 */
+  function validCp(v) {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(-MATE_CP, Math.min(MATE_CP, n));
+  }
+
+  /** 清洗 USI 着法字符串；空值、"none"/"(none)"/resign 等引擎占位符视为缺失 */
+  function cleanUsi(v) {
+    if (typeof v !== 'string') return '';
+    const s = v.trim();
+    if (!s || s === 'none' || s === 'resign' || s === '0000' || s.startsWith('(')) return '';
+    return s;
+  }
+
+  /** 走错前局面的推荐着法：优先 bestmove，缺失时退回 pv 的首个有效着法 */
+  function recommendedMove(pos) {
+    if (!pos || typeof pos !== 'object') return '';
+    const best = cleanUsi(pos.bestmove);
+    if (best) return best;
+    if (Array.isArray(pos.pv)) {
+      for (let i = 0; i < pos.pv.length; i += 1) {
+        const m = cleanUsi(pos.pv[i]);
+        if (m) return m;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 从既有分析结果派生逐手「问题手」（纯函数：不重算引擎、不修改 record/data、不改缓存结构）。
+   *
+   * positions 约定与 summarize/analyze 一致：positions[k] 是第 k 手走完后的局面，positions[0] 为初始局面；
+   * 第 ply 手（1-based）的损失 = 行棋方视角下「走前评分 - 走后评分」。推荐着法取走错前局面
+   * （positions[ply - 1]）的 bestmove / pv 首选，绝不取走后局面的 bestmove（那是对手的应手）。
+   * 将死评价在 analyze 里已折叠为 ±MATE_CP；这里再夹住输入与损失，避免 +MATE → -MATE 时溢出或夸大。
+   * 旧缓存缺少 bestmove/pv 时仍按损失列出，best 为空字符串由 UI 降级为「未记录」。
+   * 数据缺失（无 positions、空局面、cp 无效）时安全跳过/返回空数组，不抛错。
+   *
+   * @param {{ moves?: string[] }|null} record 棋谱（只读取 moves 取实战着法；缺失时 played 为空字符串）
+   * @param {{ positions?: Array<object> }|null} data analyze 输出或旧缓存
+   * @returns {Array<{ply:number,mover:'b'|'w',played:string,best:string,loss:number,tag:'inaccuracy'|'mistake'|'blunder'}>}
+   */
+  function deriveMistakes(record, data) {
+    const positions = data && Array.isArray(data.positions) ? data.positions : null;
+    if (!positions || positions.length < 2) return [];
+    const moves = Array.isArray(record && record.moves) ? record.moves : [];
+    const out = [];
+    for (let ply = 1; ply < positions.length; ply += 1) {
+      const before = positions[ply - 1];
+      const after = positions[ply];
+      if (!before || !after || typeof before !== 'object' || typeof after !== 'object') continue;
+      const a = moverCp(validCp(before.cp), ply);
+      const b = moverCp(validCp(after.cp), ply);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      const loss = Math.max(0, Math.min(MATE_CP, a - b));
+      const tag = classifyLoss(loss);
+      if (!tag) continue;
+      out.push({
+        ply,
+        mover: ply % 2 === 1 ? 'b' : 'w',
+        played: cleanUsi(moves[ply - 1]),
+        best: recommendedMove(before),
+        loss,
+        tag,
+      });
+    }
+    return out;
+  }
+
   function isSupported() {
     return typeof Worker !== 'undefined'
       && typeof SharedArrayBuffer !== 'undefined'
@@ -868,12 +939,15 @@
     DEFAULT_DEPTH,
     DEFAULT_MOVETIME,
     MAX_PLIES,
+    DEFAULT_SFEN,
+    EngineSession,
     parseInfo,
     toBlackCp,
     winRate,
     moverCp,
     classifyLoss,
     summarize,
+    deriveMistakes,
     isSupported,
     loadCached,
     saveCached,
@@ -4989,6 +5063,232 @@
   else init();
 })();
 
+/* ==== js/rank.js ==== */
+/**
+ * rank.js — 站内段位的只读展示与升段/定级演出（2027-01）
+ *
+ * 数据来源：服务端 ranks.js 的 view()/settle() 结果（profile.rank、state.players.*.rank、
+ * 终局 state.rankChanges）。本文件不计算晋升/降级，也不改 ELO/匹配/付费或对局规则。
+ * 加载顺序：i18n.js 之后，hovercard.js / home.js / profile.js / play.js 之前。
+ */
+(function (global) {
+  'use strict';
+
+  const SEEN_KEY = 'tdshogi_rank_seen_v1';
+  const memorySeen = new Set();
+  let overlay = null;
+  let autoTimer = null;
+  let lastFocus = null;
+
+  function tr(s, vars) {
+    if (global.I18N && typeof global.I18N.t === 'function') {
+      try { return global.I18N.t(s, vars); } catch (_) { /* 原文兜底 */ }
+    }
+    return s;
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
+  function normalize(rank) {
+    if (rank && typeof rank === 'object') return rank;
+    return { key: null, label: tr('定级中'), tier: 'provisional', provisional: true, gamesPlayed: 0, gamesNeeded: 10 };
+  }
+
+  function tierClass(rank) {
+    if (rank.provisional || !rank.key) return 'rank-tier-provisional';
+    return rank.tier === 'dan' ? 'rank-tier-dan' : 'rank-tier-kyu';
+  }
+
+  function rankTitle(rank) {
+    const r = normalize(rank);
+    if (r.provisional) {
+      return tr('完成 {n} 场计入 ELO 的对局后定级（当前 {played}/{need}）', {
+        n: r.gamesNeeded || 10, played: r.gamesPlayed || 0, need: r.gamesNeeded || 10,
+      });
+    }
+    const parts = [tr('站内段位：{label}', { label: r.label })];
+    if (r.highest && r.highest.label && r.highest.label !== r.label) {
+      parts.push(tr('历史最高：{label}', { label: r.highest.label }));
+    }
+    if (r.next) parts.push(tr('达到 {elo} ELO 可晋升 {label}', { elo: r.next.min, label: r.next.label }));
+    if (r.protection) {
+      parts.push(tr('低于 {line} ELO 连续 3 场才会降段（当前保护计数 {n}/3）', {
+        line: r.protection.threshold, n: r.protection.losses || 0,
+      }));
+    }
+    parts.push(tr('段位只按 ELO 与有效对局结算，不影响匹配和等级'));
+    return parts.join('；');
+  }
+
+  /** 徽章 HTML（全部值来自服务端/已知常量，仍统一转义） */
+  function badgeHtml(rank, opts) {
+    const r = normalize(rank);
+    const o = opts || {};
+    const cls = ['rank-badge', tierClass(r)];
+    if (o.large) cls.push('rank-badge--lg');
+    if (o.small) cls.push('rank-badge--sm');
+    return `<span class="${cls.join(' ')}" title="${esc(rankTitle(r))}">${esc(r.label || tr('定级中'))}</span>`;
+  }
+
+  /** 个人页身份卡：徽章 + 一行说明（定级进度 / 最高段位 / 晋级所需 ELO） */
+  function renderProfileRank(badgeEl, subEl, rank) {
+    const r = normalize(rank);
+    if (badgeEl) {
+      badgeEl.className = ['rank-badge', 'rank-badge--lg', tierClass(r)].join(' ');
+      badgeEl.textContent = r.label || tr('定级中');
+      badgeEl.title = rankTitle(r);
+    }
+    if (!subEl) return;
+    if (r.provisional) {
+      const left = Math.max(0, (r.gamesNeeded || 10) - (r.gamesPlayed || 0));
+      subEl.textContent = left > 0
+        ? tr('再完成 {n} 场计分对局后定级', { n: left })
+        : tr('第 10 场结算完成后定级');
+      return;
+    }
+    const parts = [];
+    if (r.highest && r.highest.label && r.highest.label !== r.label) parts.push(tr('最高 {label}', { label: r.highest.label }));
+    if (r.next) parts.push(tr('距{label}还需 {n} ELO', { label: r.next.label, n: r.next.need == null ? '—' : r.next.need }));
+    else parts.push(tr('已达当前最高段位'));
+    subEl.textContent = parts.join(' · ');
+  }
+
+  function readSeen() {
+    try {
+      const raw = JSON.parse(global.localStorage.getItem(SEEN_KEY) || '[]');
+      return Array.isArray(raw) ? raw : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function markSeenOnce(key) {
+    if (!key) return false;
+    if (memorySeen.has(key)) return false;
+    const seen = readSeen();
+    if (seen.indexOf(key) >= 0) {
+      memorySeen.add(key);
+      return false;
+    }
+    seen.push(key);
+    memorySeen.add(key);
+    try { global.localStorage.setItem(SEEN_KEY, JSON.stringify(seen.slice(-30))); } catch (_) { /* 无存储仍用内存去重 */ }
+    return true;
+  }
+
+  function ensureOverlay() {
+    if (overlay && global.document.body.contains(overlay)) return overlay;
+    const d = global.document;
+    overlay = d.createElement('div');
+    overlay.id = 'rankOverlay';
+    overlay.className = 'rank-overlay';
+    overlay.hidden = true;
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'rankTitle');
+    overlay.innerHTML = `
+      <div class="rank-ceremony" role="document">
+        <div class="rank-ceremony-kicker" id="rankKicker">RANK UP</div>
+        <div class="rank-crest" aria-hidden="true"><span class="rank-crest-ink" id="rankCrest">初</span></div>
+        <h2 class="rank-ceremony-title" id="rankTitle">升段</h2>
+        <div class="rank-ceremony-path" id="rankPath"></div>
+        <p class="rank-ceremony-note" id="rankNote"></p>
+        <button class="btn btn-primary rank-close" id="rankClose" type="button">继续</button>
+      </div>`;
+    d.body.appendChild(overlay);
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay || (ev.target && ev.target.closest && ev.target.closest('#rankClose'))) close();
+    });
+    d.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && overlay && !overlay.hidden) close();
+    });
+    return overlay;
+  }
+
+  function close() {
+    if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+    if (overlay) overlay.hidden = true;
+    if (lastFocus && typeof lastFocus.focus === 'function') {
+      try { lastFocus.focus(); } catch (_) { /* 元素可能已销毁 */ }
+    }
+    lastFocus = null;
+  }
+
+  function show(change) {
+    const d = global.document;
+    if (!d || !d.body) return;
+    const o = ensureOverlay();
+    const rank = change.rank || {};
+    const placed = change.direction === 'placed';
+    const prev = change.prev || null;
+    const cur = change.current || { label: rank.label || '' };
+    const dan = rank.tier === 'dan';
+    lastFocus = d.activeElement;
+    o.classList.toggle('rank-overlay--dan', dan);
+    o.classList.toggle('rank-overlay--placed', placed);
+    o.classList.remove('rank-overlay--show');
+    const set = (id, text) => { const el = o.querySelector('#' + id); if (el) el.textContent = text || ''; };
+    set('rankKicker', placed ? tr('定级完成 / PLACED') : tr('升段 / RANK UP'));
+    set('rankCrest', String(cur.label || '段').charAt(0));
+    set('rankTitle', placed ? tr('定级完成 · {label}', { label: cur.label }) : tr('升段 · {label}', { label: cur.label }));
+    const path = o.querySelector('#rankPath');
+    if (path) {
+      path.innerHTML = placed
+        ? `<span class="rank-new">${esc(cur.label)}</span>`
+        : `<span class="rank-old">${esc(prev ? prev.label : '')}</span><span class="rank-arrow" aria-hidden="true">→</span><span class="rank-new">${esc(cur.label)}</span>`;
+    }
+    const noteParts = [];
+    if (typeof change.elo === 'number') noteParts.push(`ELO ${change.elo}`);
+    if (typeof change.delta === 'number') noteParts.push(`${change.delta >= 0 ? '+' : ''}${change.delta}`);
+    if (rank.next) noteParts.push(tr('距{label}还需 {n} ELO', { label: rank.next.label, n: rank.next.need == null ? '—' : rank.next.need }));
+    else if (!placed && !rank.provisional) noteParts.push(tr('已达当前最高段位'));
+    set('rankNote', noteParts.join(' · '));
+    o.hidden = false;
+    o.classList.add('rank-overlay--show');
+    try { o.querySelector('#rankClose').focus(); } catch (_) { /* 忽略 */ }
+    autoTimer = setTimeout(close, 6500);
+  }
+
+  /**
+   * 终局 state 到达时调用（只在我是对局者、且服务端带来了本局段位结算时行动）。
+   * 升段/完成定级 → 演出；降段 → 轻提示；同一局重复推送/刷新不重播。
+   */
+  function maybeCelebrate(state, seat) {
+    if (!state || !seat || state.status !== 'FINISHED' || state.rated === false) return;
+    const changes = state.rankChanges;
+    if (!changes || typeof changes !== 'object') return;
+    const change = changes[seat];
+    if (!change || !change.direction || change.direction === 'none' || change.direction === 'same') return;
+    const curKey = change.current && change.current.key ? change.current.key : '';
+    const seen = `${state.roomId || ''}:${seat}:${change.at || 0}:${curKey}:${change.direction}`;
+    if (change.direction === 'down') {
+      if (!markSeenOnce(seen)) return;
+      if (global.UI && typeof global.UI.toast === 'function') {
+        global.UI.toast(tr('段位调整：{from} → {to}', {
+          from: (change.prev && change.prev.label) || '', to: (change.current && change.current.label) || '',
+        }));
+      }
+      return;
+    }
+    if (change.direction !== 'up' && change.direction !== 'placed') return;
+    if (!markSeenOnce(seen)) return;
+    show(change);
+  }
+
+  global.RankUI = {
+    badgeHtml,
+    rankTitle,
+    renderProfileRank,
+    maybeCelebrate,
+    close,
+    _seenKey: SEEN_KEY,
+  };
+})(window);
+
 /* ==== js/nav.js ==== */
 /**
  * nav.js — 全局导航渲染与游客身份
@@ -6043,13 +6343,15 @@
 
   function render(data, playerId) {
     const badge = data.isAccount ? '🔐 账号' : '👤 游客';
+    const rankBadge = global.RankUI && typeof global.RankUI.badgeHtml === 'function'
+      ? global.RankUI.badgeHtml(data.rank, { small: true }) : '';
     const dots = (data.recent || []).map((r) =>
       r === 'win' ? '<span class="hc-dot win">●</span>'
         : r === 'loss' ? '<span class="hc-dot loss">●</span>'
           : '<span class="hc-dot draw">●</span>'
     ).join('') || '<span style="color:var(--text-dim);font-size:11px;">暂无对局</span>';
     const rows = [];
-    rows.push(`<div class="hc-row"><span class="hc-name">${esc(data.name)}${data.title ? `（${esc(data.title)}）` : ''}</span><span class="hc-badge">${badge}</span></div>`);
+    rows.push(`<div class="hc-row"><span class="hc-name">${esc(data.name)}${rankBadge ? ` ${rankBadge}` : ''}${data.title ? `（${esc(data.title)}）` : ''}</span><span class="hc-badge">${badge}</span></div>`);
     rows.push(`<div class="hc-row stats"><span>Lv.${data.level ?? 0} · ELO <b>${data.rating}</b></span><span>${data.games} 局</span><span>胜率 <b>${data.winRate}%</b></span></div>`);
     if (data.style) rows.push(`<div class="hc-row"><span>⚔️ 棋风</span><span style="color:var(--gold-light);">${esc(data.style)}</span></div>`);
     if (data.createdAt) rows.push(`<div class="hc-row"><span>📅 注册于</span><span>${I18N.fmtDate(data.createdAt)}</span></div>`);
@@ -11007,8 +11309,8 @@
         return JSON.stringify({
           myId,
           myName: (g && g.name) || '',
-          list: list.map((r) => [r.id, r.name == null ? null : r.name, r.rating]),
-          self: self ? [self.rank, self.rating] : null,
+          list: list.map((r) => [r.id, r.name == null ? null : r.name, r.rating, r.rankInfo && r.rankInfo.key]),
+          self: self ? [self.rank, self.rating, self.rankInfo && self.rankInfo.key] : null,
         });
       }
 
@@ -11030,10 +11332,12 @@
         const g = (global.NAV && global.NAV.getGuest) ? global.NAV.getGuest() : guest;
         const myName = (g && g.name) || '';
         const selfLabel = myName ? `我 (${myName})` : '我';
+        const rankBadge = (r) => (global.RankUI && typeof global.RankUI.badgeHtml === 'function' && r && r.rankInfo
+          ? ' ' + global.RankUI.badgeHtml(r.rankInfo, { small: true }) : '');
         el.innerHTML = list.map((r, i) => `
       <div class="rank-row ${r.id === myId ? 'self' : ''}">
         <span class="rank-no ${i < 3 ? `top${i + 1}` : ''}">${i + 1}</span>
-        <span class="rank-name" data-player-id="${esc(r.id)}">${esc(r.id === myId ? selfLabel : (r.name || r.id))}</span>
+        <span class="rank-name" data-player-id="${esc(r.id)}">${esc(r.id === myId ? selfLabel : (r.name || r.id))}${rankBadge(r)}</span>
         <span class="rank-rating">${r.rating}</span>
       </div>
     `).join('');
@@ -11041,7 +11345,7 @@
           el.insertAdjacentHTML('beforeend', `
         <div class="rank-row self">
           <span class="rank-no">${lb.self.rank}</span>
-          <span class="rank-name">${esc(selfLabel)}</span>
+          <span class="rank-name">${esc(selfLabel)}${rankBadge(lb.self)}</span>
           <span class="rank-rating">${lb.self.rating}</span>
         </div>
       `);
@@ -15115,6 +15419,10 @@
         <div class="profile-avatar" id="avatar" title="点击更换头像" style="cursor:pointer;">棋</div>
         <div style="flex:1;">
           <div style="font-size:24px;font-weight:800;font-family:var(--font-serif);" id="pName">无名棋士</div>
+          <div class="profile-rank-row">
+            <span class="rank-badge rank-tier-provisional" id="pRank">定级中</span>
+            <span class="rank-sub" id="pRankSub">完成 10 场计分对局后定级</span>
+          </div>
           <div style="color:var(--text-dim);font-size:13px;margin-top:4px;" id="pRoleLabel">游客账号 · ID: <span id="pId"></span></div>
           <!-- 游客改名（免费，走 WS rename） -->
           <div style="display:flex;gap:8px;margin-top:12px;" id="renameRow">
@@ -15771,6 +16079,10 @@
           const p = data.profile;
           if (!$('pRating')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
           $('pRating').textContent = p.rating;
+          // 站内段位（ranks.js）：徽章 + 定级进度 / 距下一段位所需 ELO
+          if (global.RankUI && typeof global.RankUI.renderProfileRank === 'function') {
+            global.RankUI.renderProfileRank($('pRank'), $('pRankSub'), p.rank);
+          }
           // 等级系统（PLAN §K7）：显示等级与当前经验，及距下一级的差额
           const lvEl = $('pLevel');
           const expEl = $('pExp');
@@ -16932,26 +17244,39 @@
 'use strict';
 
 /**
- * study.js — 开局统计 + 研究收藏（1.9）。
- * 开局统计只读公开棋谱摘要列；研究收藏按账号私有/公开保存棋谱链接。
+ * study.js — 开局统计 + 异步共享研究板（1.9 / schema v7）。
+ *
+ * - 开局统计：只读公开棋谱摘要列，保持旧行为。
+ * - 研究板：我的/公开筛选、新建研究、详情、owner 编辑与邀请码管理、
+ *   条目（作者/备注/手数/复盘）增删、评论增删；mount 读取 URL `study` / `invite` 自动打开。
+ * - 权限完全以服务端 detail 返回的 mine / canEdit / canComment / items[].canDelete /
+ *   comments[].canDelete 为准，前端不自行推断；游客只看到登录引导。
+ * - 样式在 public/css/study.css；新文案走现有 tr，不改 i18n.js。
  */
 (function (global) {
   'use strict';
   const UI = global.UI;
 
+  function resultLabel(result, tr) {
+    if (result === 'b') return tr('先手胜');
+    if (result === 'w') return tr('后手胜');
+    if (result === '-') return tr('和棋');
+    return '';
+  }
+
   const View = {
     title: '研究 · TDShogi',
     render() {
       return `
-  <main class="container">
-    <div class="card pz-card">
+  <main class="container study-page">
+    <div class="card pz-card study-openings">
       <div class="pz-head">
         <div>
           <div class="pz-title">开局统计</div>
           <div class="pz-sub" id="studyStats">按战法 / 围玉标签统计公开棋谱。</div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <span style="font-size:12px;color:var(--text-dim);">按战法 / 围玉聚合</span>
+        <div class="study-head-tools">
+          <span class="study-head-note">按战法 / 围玉聚合</span>
           <a class="btn btn-ghost btn-sm" href="gallery.html">棋谱广场</a>
         </div>
       </div>
@@ -16959,194 +17284,576 @@
       <div class="pz-hint">统计只包含公开棋谱中带有「开局 / 战法 / 围玉」标签的对局；未标注棋谱归入未分类，不参与榜单。</div>
     </div>
 
-    <div class="card pz-card" style="margin-top:16px;">
+    <div class="card pz-card study-board">
       <div class="pz-head">
         <div>
-          <div class="pz-title">研究收藏</div>
-          <div class="pz-sub">把棋谱整理成研究；公开研究所有人可看，私密研究仅自己可见。</div>
+          <div class="pz-title">共享研究板</div>
+          <div class="pz-sub">把棋谱整理成研究，邀请好友异步补充条目与评论；公开研究所有人可看，私密研究仅自己与持邀请链接的成员可见。</div>
         </div>
       </div>
-      <div id="studyGuest" class="pz-placeholder" style="display:none;">登录账号后可创建研究；游客可以浏览公开研究。</div>
+
+      <div id="studyGuest" class="study-guest" hidden>
+        <span>登录账号后可创建研究、邀请协作与发表评论；游客可以浏览公开研究。</span>
+        <a class="btn btn-primary btn-sm" href="profile.html">去登录 / 注册</a>
+      </div>
+
       <div id="studyCollection">
-        <div class="fr-toolbar" id="studyCreateRow">
-          <input class="input" id="studyTitle" placeholder="研究标题" style="max-width:220px;">
-          <select class="input" id="studyVisibility" style="max-width:120px;"><option value="private">私密</option><option value="public">公开</option></select>
-          <button class="btn btn-primary btn-sm" id="studyCreate">新建研究</button>
+        <div class="study-toolbar">
+          <div class="study-filter" id="studyFilter" role="group" aria-label="研究筛选">
+            <button class="study-chip active" type="button" data-study-filter="all" aria-pressed="true">全部<span class="study-count" id="studyFilterCountAll"></span></button>
+            <button class="study-chip" type="button" data-study-filter="mine" aria-pressed="false">我的<span class="study-count" id="studyFilterCountMine"></span></button>
+            <button class="study-chip" type="button" data-study-filter="public" aria-pressed="false">公开<span class="study-count" id="studyFilterCountPublic"></span></button>
+          </div>
         </div>
-        <div id="studyStudies"><div class="fr-empty">加载中…</div></div>
-        <div id="studyDetail" style="display:none;margin-top:12px;border-top:1px solid var(--border);padding-top:10px;"></div>
+        <div class="study-create" id="studyCreateRow">
+          <input class="input study-input-title" id="studyTitle" maxlength="40" placeholder="研究标题（必填，≤40 字）" aria-label="研究标题">
+          <select class="input study-input-vis" id="studyVisibility" aria-label="可见性"><option value="private">私密</option><option value="public">公开</option></select>
+          <input class="input study-input-desc" id="studyDescription" maxlength="300" placeholder="研究描述（可选，≤300 字）" aria-label="研究描述">
+          <button class="btn btn-primary btn-sm" id="studyCreate" type="button">新建研究</button>
+        </div>
+        <div id="studyStudies" class="study-list"><div class="fr-empty">加载中…</div></div>
+        <div id="studyDetail" class="study-detail" hidden></div>
       </div>
     </div>
   </main>`;
     },
-    mount() {
+
+    mount(container, params) {
       this._teardown = [];
       let alive = true;
       const teardown = this._teardown;
       const $ = (id) => UI.$(id);
       const esc = (s) => UI.esc(s);
       const toast = (m) => UI.toast(m);
+      const tr = (text, vars) => (global.I18N && global.I18N.t ? global.I18N.t(text, vars) : text);
+
       const guest = global.NAV.getGuest();
       const isAccount = typeof guest.id === 'string' && guest.id.includes('.');
       const token = isAccount ? guest.id : '';
+
+      const urlParams = new URLSearchParams(global.location.search);
+      const initStudy = (params && params.study) || urlParams.get('study') || '';
+      const initInvite = (params && params.invite) || urlParams.get('invite') || '';
+
       let openId = null;
+      let openInvite = '';
+      let detailData = null;
+      let allStudies = [];
+      let filter = 'all';
 
+      // ---------------- 请求封装（身份放请求头，避免写进 URL/日志） ----------------
+      function authHeaders(extra) {
+        const h = Object.assign({}, extra || {});
+        if (token) h['x-account-token'] = token;
+        return h;
+      }
       async function apiGet(path) {
-        const r = await fetch(path, { headers: token ? { 'x-account-token': token } : {} });
+        const r = await fetch(path, { headers: authHeaders() });
         const d = await r.json().catch(() => ({}));
-        if (!r.ok || d.ok === false) throw new Error(d.error || `请求失败（HTTP ${r.status}）`);
+        if (!r.ok || d.ok === false) {
+          const err = new Error(d.error || tr('请求失败，请稍后重试。'));
+          err.status = r.status;
+          err.code = d.code || '';
+          throw err;
+        }
         return d;
       }
-      async function apiPost(path, body) {
-        const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ token }, body || {})) });
+      async function apiSend(method, path, body) {
+        const r = await fetch(path, {
+          method,
+          headers: authHeaders(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
         const d = await r.json().catch(() => ({}));
-        if (!r.ok || d.ok === false) throw new Error(d.error || `请求失败（HTTP ${r.status}）`);
+        if (!r.ok || d.ok === false) {
+          const err = new Error(d.error || tr('请求失败，请稍后重试。'));
+          err.status = r.status;
+          err.code = d.code || '';
+          throw err;
+        }
         return d;
       }
-      async function apiDelete(path) {
-        const r = await fetch(path, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok || d.ok === false) throw new Error(d.error || `请求失败（HTTP ${r.status}）`);
-        return d;
+      function syncUrl(id, invite) {
+        if (!global.history || !global.history.replaceState) return;
+        let url = '/study';
+        if (id) {
+          url += `?study=${encodeURIComponent(id)}`;
+          if (invite) url += `&invite=${encodeURIComponent(invite)}`;
+        }
+        try { global.history.replaceState({ viewName: 'study' }, '', url); } catch (_) { /* 地址栏不可写不影响页面 */ }
       }
 
+      // ---------------- 开局统计（保留旧行为） ----------------
       async function loadOpenings() {
         try {
           const r = await fetch('/api/studies/openings?limit=20');
           const d = await r.json().catch(() => ({}));
           if (!alive) return;
           if (!r.ok || d.ok === false) {
-            $('studyList').innerHTML = `<div class="pz-placeholder">${esc(d.error || '加载失败')}</div>`;
+            $('studyList').innerHTML = `<div class="pz-placeholder">${esc(d.error || tr('加载失败，请稍后重试。'))}</div>`;
             return;
           }
           $('studyStats').textContent = `公开棋谱 · 已标注 ${d.total || 0} 局 / 共 ${d.publicTotal || 0} 局${d.untagged ? ` · 未分类 ${d.untagged}` : ''}`;
           const list = d.list || [];
           $('studyList').innerHTML = list.length ? `
-            <div style="display:grid;grid-template-columns:56px 1fr 70px 90px;gap:8px;font-size:11px;color:var(--text-dim);padding:6px 0;border-bottom:1px solid var(--border);">
+            <div class="study-opening-row study-opening-head">
               <span>#</span><span>战法 / 围玉</span><span>局数</span><span>先手胜率</span>
             </div>
             ${list.map((x, i) => `
-              <div style="display:grid;grid-template-columns:56px 1fr 70px 90px;gap:8px;align-items:center;font-size:13px;padding:8px 0;border-bottom:1px dashed var(--border);">
-                <span style="color:var(--gold-light);">${i + 1}</span>
-                <a href="/gallery?opening=${encodeURIComponent(x.tag)}" style="font-size:13px;color:var(--text);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="查看该战法的公开棋谱：${esc(x.tag)}">${esc(x.tag)}</a>
-                <span>${x.count}</span>
-                <span><b style="color:var(--gold-light);">${x.blackRate === null ? '—' : `${x.blackRate}%`}</b> <span style="font-size:11px;color:var(--text-dim);">(先 ${x.blackWins} / 后 ${x.whiteWins}${x.draws ? ` / 和 ${x.draws}` : ''})</span></span>
+              <div class="study-opening-row">
+                <span class="study-opening-rank">${i + 1}</span>
+                <a class="study-opening-tag" href="/gallery?opening=${encodeURIComponent(x.tag)}" title="${esc(tr('查看该战法的公开棋谱：{tag}', { tag: x.tag }))}">${esc(x.tag)}</a>
+                <span>${Number(x.count) || 0}</span>
+                <span><b class="study-opening-rate">${x.blackRate === null ? '—' : `${x.blackRate}%`}</b> <span class="study-opening-sub">(先 ${x.blackWins} / 后 ${x.whiteWins}${x.draws ? ` / 和 ${x.draws}` : ''})</span></span>
               </div>`).join('')}` : '<div class="pz-placeholder">暂无公开棋谱数据。</div>';
         } catch (_) {
           if (alive) $('studyList').innerHTML = '<div class="pz-placeholder">加载失败，请稍后重试。</div>';
         }
       }
 
+      // ---------------- 列表与筛选 ----------------
+      function filteredStudies() {
+        if (filter === 'mine') return allStudies.filter((st) => st.mine);
+        if (filter === 'public') return allStudies.filter((st) => st.visibility === 'public');
+        return allStudies;
+      }
+      function updateFilterUi() {
+        const buttons = $('studyFilter') ? $('studyFilter').querySelectorAll('[data-study-filter]') : [];
+        buttons.forEach((btn) => {
+          const on = btn.getAttribute('data-study-filter') === filter;
+          btn.classList.toggle('active', on);
+          btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        const count = (fn) => allStudies.filter(fn).length;
+        if ($('studyFilterCountAll')) $('studyFilterCountAll').textContent = String(allStudies.length);
+        if ($('studyFilterCountMine')) $('studyFilterCountMine').textContent = String(count((st) => st.mine));
+        if ($('studyFilterCountPublic')) $('studyFilterCountPublic').textContent = String(count((st) => st.visibility === 'public'));
+      }
+      function renderList() {
+        updateFilterUi();
+        const list = filteredStudies();
+        const emptyKey = filter === 'mine' ? '还没有自己的研究。' : (filter === 'public' ? '暂无公开研究。' : '还没有研究。');
+        $('studyStudies').innerHTML = list.length ? list.map((st) => `
+          <div class="study-row${st.mine ? ' study-row-mine' : ''}">
+            <div class="study-row-main">
+              <div class="study-row-title">
+                <b>${esc(st.title)}</b>
+                <span class="study-badge ${st.visibility === 'public' ? 'is-public' : 'is-private'}">${st.visibility === 'public' ? tr('公开') : tr('私密')}</span>
+                ${st.mine ? `<span class="study-badge is-mine">${tr('我的')}</span>` : ''}
+              </div>
+              ${st.description ? `<div class="study-row-desc">${esc(st.description)}</div>` : ''}
+              <div class="study-row-meta">${Number(st.itemCount) || 0} 条${st.mine ? ' · 我的研究' : ''}</div>
+            </div>
+            <div class="study-row-actions">
+              <button class="btn btn-ghost btn-sm" data-study-open="${esc(st.id)}" type="button">${tr('打开')}</button>
+              ${st.mine ? `<button class="btn btn-ghost btn-sm study-danger" data-study-del="${esc(st.id)}" type="button">${tr('删除')}</button>` : ''}
+            </div>
+          </div>`).join('') : `<div class="fr-empty">${esc(tr(emptyKey))}</div>`;
+      }
       async function loadStudies() {
         if (!isAccount) {
-          $('studyCreateRow').style.display = 'none';
-          if ($('studyGuest')) $('studyGuest').style.display = '';
+          if ($('studyCreateRow')) $('studyCreateRow').hidden = true;
+          if ($('studyGuest')) $('studyGuest').hidden = false;
+        } else {
+          if ($('studyCreateRow')) $('studyCreateRow').hidden = false;
+          if ($('studyGuest')) $('studyGuest').hidden = true;
         }
         try {
           const d = await apiGet('/api/studies');
           if (!alive) return;
-          const list = d.studies || [];
-          $('studyStudies').innerHTML = list.length ? list.map((st) => `
-            <div class="fr-row">
-              <div class="fr-who"><b>${esc(st.title)}</b><span>${st.visibility === 'public' ? '公开' : '私密'} · ${st.itemCount || 0} 条${st.mine ? ' · 我的' : ''}</span></div>
-              <button class="btn btn-ghost btn-sm" data-study-open="${esc(st.id)}" type="button">打开</button>
-              ${st.mine ? `<button class="btn btn-ghost btn-sm" data-study-del="${esc(st.id)}" type="button" style="color:var(--red-light);">删除</button>` : ''}
-            </div>`).join('') : '<div class="fr-empty">还没有研究。</div>';
+          allStudies = d.studies || [];
+          renderList();
         } catch (e) {
           if (alive) $('studyStudies').innerHTML = `<div class="fr-empty">${esc(e.message)}</div>`;
         }
       }
 
-      async function openStudy(id) {
+      // ---------------- 详情渲染 ----------------
+      function formatTime(ts) {
+        if (global.I18N && global.I18N.fmt) {
+          const s = global.I18N.fmt(ts);
+          if (s) return s;
+        }
+        try { return new Date(ts).toLocaleString(); } catch (_) { return ''; }
+      }
+
+      function itemHtml(it) {
+        const r = it.record;
+        const hidden = !r;
+        let titleHtml;
+        if (hidden) {
+          titleHtml = `<span class="study-item-locked">🔒 ${esc(tr(it.recordHidden ? '该棋谱为私密或不可访问，暂不可查看' : '该棋谱不可用（可能已被删除）'))}</span>`;
+        } else {
+          const names = Array.isArray(r.names) ? r.names.join(' vs ') : '';
+          const res = resultLabel(r.result, tr);
+          titleHtml = `<span class="study-item-title">${esc(names || '未命名棋谱')}</span>
+            <span class="study-item-meta">${esc(res ? `${res} · ` : '')}${Number(r.moveCount) || 0} 手</span>`;
+        }
+        return `
+          <div class="study-item${hidden ? ' study-item-hidden' : ''}">
+            <div class="study-item-head">
+              ${titleHtml}
+            </div>
+            <div class="study-item-sub">
+              <span class="study-item-author">${esc(tr('作者：{name}', { name: it.name || tr('用户') }))}</span>
+              ${it.ply ? `<span class="study-item-ply">${esc(tr('第 {n} 手', { n: it.ply }))}</span>` : ''}
+              ${it.addedBy && detailData && detailData.study && it.addedBy === detailData.study.ownerId ? `<span class="study-badge is-owner">${esc(tr('作者添加'))}</span>` : ''}
+            </div>
+            ${it.note ? `<div class="study-item-note">${esc(it.note)}</div>` : ''}
+            <div class="study-item-actions">
+              ${!hidden && r ? `<a class="btn btn-ghost btn-sm" href="/review?id=${encodeURIComponent(r.id)}${it.ply ? `&ply=${encodeURIComponent(it.ply)}` : ''}">${esc(tr('复盘'))}</a>` : ''}
+              ${it.canDelete ? `<button class="btn btn-ghost btn-sm study-danger" data-study-item-del="${esc(it.recordId)}" data-ply="${esc(it.ply || 0)}" type="button">${esc(tr('移除'))}</button>` : ''}
+            </div>
+          </div>`;
+      }
+
+      function commentHtml(c) {
+        return `
+          <div class="study-comment${c.isMine ? ' study-comment-mine' : ''}">
+            <div class="study-comment-head">
+              <span class="study-comment-author">${esc(c.authorName || tr('用户'))}${c.isMine ? `<span class="study-comment-me">${esc(tr('（我）'))}</span>` : ''}</span>
+              <span class="study-comment-time">${esc(formatTime(c.time || c.createdAt))}</span>
+              ${c.canDelete ? `<button class="btn btn-ghost btn-sm study-danger study-comment-del" data-comment-del="${esc(c.id)}" type="button">${esc(tr('删除'))}</button>` : ''}
+            </div>
+            <div class="study-comment-body">${esc(c.body)}</div>
+            ${c.ply ? `<div class="study-comment-meta">${esc(tr('第 {n} 手', { n: c.ply }))}</div>` : ''}
+          </div>`;
+      }
+
+      function renderDetail(d) {
+        detailData = d;
+        const st = d.study || {};
+        const items = d.items || [];
+        const comments = d.comments || [];
+        const isMine = !!d.mine;
+        const inviteCode = isMine ? (st.inviteCode || '') : '';
+        const inviteLink = inviteCode
+          ? `${global.location.origin}/study?study=${encodeURIComponent(st.id)}&invite=${encodeURIComponent(inviteCode)}`
+          : '';
+        const roleLabel = isMine ? tr('我的研究') : (d.canEdit ? tr('受邀协作') : (d.canComment ? tr('公开 · 可评论') : tr('只读')));
+        const el = $('studyDetail');
+        el.hidden = false;
+        el.innerHTML = `
+          <div class="study-detail-head">
+            <div class="study-detail-title-wrap">
+              <div class="study-detail-title">${esc(st.title || '')}</div>
+              <div class="study-detail-badges">
+                <span class="study-badge ${st.visibility === 'public' ? 'is-public' : 'is-private'}">${st.visibility === 'public' ? tr('公开') : tr('私密')}</span>
+                <span class="study-badge is-role">${esc(roleLabel)}</span>
+              </div>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-study-close type="button">${tr('收起')}</button>
+          </div>
+          ${st.description ? `<div class="study-detail-desc">${esc(st.description)}</div>` : ''}
+
+          ${isMine ? `
+            <section class="study-section study-edit-box">
+              <div class="study-section-title">${esc(tr('编辑研究'))}</div>
+              <div class="study-edit-grid">
+                <label class="study-field">
+                  <span class="study-field-label">${esc(tr('研究标题'))}</span>
+                  <input class="input" id="studyEditTitle" maxlength="40" value="${esc(st.title || '')}">
+                </label>
+                <label class="study-field">
+                  <span class="study-field-label">${esc(tr('可见性'))}</span>
+                  <select class="input" id="studyEditVisibility">
+                    <option value="private"${st.visibility !== 'public' ? ' selected' : ''}>${tr('私密')}</option>
+                    <option value="public"${st.visibility === 'public' ? ' selected' : ''}>${tr('公开')}</option>
+                  </select>
+                </label>
+                <label class="study-field study-field-wide">
+                  <span class="study-field-label">${esc(tr('研究描述（≤300 字）'))}</span>
+                  <textarea class="input study-textarea" id="studyEditDescription" maxlength="300" rows="2" placeholder="${esc(tr('这个研究关注什么？'))}">${esc(st.description || '')}</textarea>
+                </label>
+              </div>
+              <div class="study-edit-actions">
+                <button class="btn btn-primary btn-sm" data-study-save type="button">${esc(tr('保存修改'))}</button>
+                <button class="btn btn-ghost btn-sm study-danger" data-study-del="${esc(st.id)}" type="button">${esc(tr('删除研究'))}</button>
+              </div>
+              ${inviteLink ? `
+                <div class="study-invite-box">
+                  <div class="study-section-title">${esc(tr('邀请协作'))}</div>
+                  <div class="study-invite-hint">${esc(tr('持链接的登录成员可查看此研究、添加条目（仅自己可看的棋谱）与评论；轮换后旧链接立即失效。'))}</div>
+                  <div class="study-invite-row">
+                    <input class="input study-invite-input" id="studyInviteLink" readonly value="${esc(inviteLink)}" aria-label="${esc(tr('邀请链接'))}">
+                    <button class="btn btn-primary btn-sm" data-study-copy-invite type="button">${esc(tr('复制链接'))}</button>
+                    <button class="btn btn-ghost btn-sm" data-study-rotate type="button">${esc(tr('轮换邀请码'))}</button>
+                  </div>
+                </div>` : ''}
+            </section>` : ''}
+
+          <section class="study-section">
+            <div class="study-section-title">${esc(tr('研究条目'))} <span class="study-section-count">${items.length}</span></div>
+            ${items.length ? `<div class="study-items">${items.map(itemHtml).join('')}</div>` : `<div class="fr-empty">${esc(tr('还没有收藏棋谱。'))}</div>`}
+            ${d.canEdit ? `
+              <div class="study-add-box">
+                <div class="study-add-title">${esc(tr('添加条目'))}</div>
+                <div class="study-add-grid">
+                  <input class="input study-add-record" id="studyRecordId" maxlength="80" placeholder="${esc(tr('棋谱 ID（复盘页链接里的 id）'))}" aria-label="${esc(tr('棋谱 ID'))}">
+                  <input class="input study-add-ply" id="studyPly" type="number" min="0" step="1" placeholder="${esc(tr('手数（可选）'))}" aria-label="${esc(tr('手数（可选）'))}">
+                  <input class="input study-add-note" id="studyNote" maxlength="200" placeholder="${esc(tr('备注（可选）'))}" aria-label="${esc(tr('备注（可选）'))}">
+                  <button class="btn btn-primary btn-sm" id="studyAddItem" type="button">${esc(tr('添加条目'))}</button>
+                </div>
+                <div class="study-add-hint">${esc(tr('受邀成员只能添加自己有权查看的棋谱；公开研究仅可添加公开棋谱。'))}</div>
+              </div>` : ''}
+          </section>
+
+          <section class="study-section">
+            <div class="study-section-title">${esc(tr('评论'))} <span class="study-section-count">${comments.length}</span></div>
+            ${comments.length ? `<div class="study-comments">${comments.map(commentHtml).join('')}</div>` : `<div class="fr-empty">${esc(tr('还没有评论，来说两句吧。'))}</div>`}
+            ${d.canComment ? `
+              <div class="study-comment-form">
+                <textarea class="input study-textarea" id="studyCommentBody" maxlength="500" rows="2" placeholder="${esc(tr('写下你的研究心得或问题…（≤500 字）'))}" aria-label="${esc(tr('评论内容'))}"></textarea>
+                <button class="btn btn-primary btn-sm" id="studyCommentSend" type="button">${esc(tr('发表评论'))}</button>
+              </div>`
+            : (!isAccount ? `<div class="study-login-hint">${esc(tr('登录账号后可参与评论与协作。'))} <a href="profile.html">${esc(tr('去登录 / 注册'))}</a></div>` : '')}
+          </section>`;
+      }
+
+      function renderDetailError(message) {
+        detailData = null;
+        const el = $('studyDetail');
+        el.hidden = false;
+        el.innerHTML = `
+          <div class="study-detail-head">
+            <div class="study-detail-title">${esc(tr('无法打开该研究'))}</div>
+            <button class="btn btn-ghost btn-sm" data-study-close type="button">${esc(tr('收起'))}</button>
+          </div>
+          <div class="study-detail-error">${esc(message || tr('无权查看该研究'))}</div>`;
+      }
+
+      async function openStudy(id, invite) {
+        if (!id) return;
+        if (invite !== undefined) openInvite = String(invite || '');
+        if (!openId || openId !== id) detailData = null;
         openId = id;
         try {
-          const d = await apiGet(`/api/studies/${encodeURIComponent(id)}`);
+          const q = openInvite ? `?invite=${encodeURIComponent(openInvite)}` : '';
+          const d = await apiGet(`/api/studies/${encodeURIComponent(id)}${q}`);
           if (!alive) return;
-          const st = d.study;
-          const items = d.items || [];
-          $('studyDetail').style.display = '';
-          $('studyDetail').innerHTML = `
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <div style="flex:1;font-size:14px;font-weight:800;color:var(--gold-light);">${esc(st.title)} <span style="font-size:11px;color:var(--text-dim);font-weight:400;">${st.visibility === 'public' ? '公开' : '私密'}</span></div>
-              <button class="btn btn-ghost btn-sm" data-study-close type="button">收起</button>
-            </div>
-            ${items.length ? items.map((it) => {
-              const r = it.record;
-              const label = r ? `${(r.names || []).join(' vs ')} · ${r.moveCount} 手` : it.recordId;
-              return `<div class="fr-row"><div class="fr-who"><b>${esc(label)}</b><span>${esc(it.note || '')}${it.ply ? ` · 第 ${it.ply} 手` : ''}</span></div>
-                ${r ? `<a class="btn btn-ghost btn-sm" href="review.html?id=${encodeURIComponent(r.id)}">复盘</a>` : ''}
-                ${d.mine ? `<button class="btn btn-ghost btn-sm" data-study-item-del="${esc(it.recordId)}" data-ply="${it.ply}" type="button" style="color:var(--red-light);">移除</button>` : ''}</div>`;
-            }).join('') : '<div class="fr-empty">还没有收藏棋谱。</div>'}
-            ${d.mine ? `<div class="fr-toolbar" style="margin-top:10px;">
-              <input class="input" id="studyRecordId" placeholder="棋谱 ID" style="max-width:200px;">
-              <input class="input" id="studyPly" placeholder="手数（可选）" style="max-width:110px;">
-              <input class="input" id="studyNote" placeholder="备注（可选）" style="max-width:200px;">
-              <button class="btn btn-primary btn-sm" id="studyAddItem" type="button">收藏棋谱</button>
-            </div>` : ''}`;
+          openId = id;
+          renderDetail(d);
+          if (d.mine) {
+            // owner 不需要把邀请码留在地址栏；轮换/复制都以详情返回的最新码为准。
+            openInvite = '';
+            syncUrl(id, '');
+          } else {
+            syncUrl(id, openInvite);
+          }
+        } catch (e) {
+          if (!alive) return;
+          renderDetailError(e.status === 403 ? tr('无权查看该研究（可能是私密研究，或邀请码已失效）。') : e.message);
+          if (e.status === 403) {
+            if (openId) syncUrl(openId, '');
+            // 私有邀请访问失败时不要把失效邀请码继续留在 URL 里
+          }
+        }
+      }
+
+      async function refreshDetail() {
+        if (!openId) return;
+        await openStudy(openId, openInvite);
+      }
+      async function refreshAll() {
+        await loadStudies();
+        await refreshDetail();
+      }
+
+      function closeDetail() {
+        openId = null;
+        openInvite = '';
+        detailData = null;
+        const el = $('studyDetail');
+        if (el) { el.hidden = true; el.innerHTML = ''; }
+        syncUrl(null, '');
+      }
+
+      // ---------------- 操作 ----------------
+      async function createStudy() {
+        if (!isAccount) return toast(tr('请先登录账号'));
+        const title = ($('studyTitle') && $('studyTitle').value || '').trim();
+        if (!title) return toast(tr('请输入研究标题'));
+        const description = ($('studyDescription') && $('studyDescription').value || '').trim();
+        const visibility = ($('studyVisibility') && $('studyVisibility').value) || 'private';
+        try {
+          const d = await apiSend('POST', '/api/studies', { title, description, visibility });
+          toast(tr('研究已创建'));
+          if ($('studyTitle')) $('studyTitle').value = '';
+          if ($('studyDescription')) $('studyDescription').value = '';
+          await loadStudies();
+          if (d.study && d.study.id) await openStudy(d.study.id, '');
         } catch (e) { toast(e.message); }
       }
 
-      async function createStudy() {
-        const title = ($('studyTitle') && $('studyTitle').value || '').trim();
-        if (!title) return toast('请输入研究标题');
+      async function saveStudy() {
+        if (!openId || !detailData || !detailData.mine) return;
+        const title = ($('studyEditTitle') && $('studyEditTitle').value || '').trim();
+        if (!title) return toast(tr('标题不能为空'));
+        const description = ($('studyEditDescription') && $('studyEditDescription').value || '').trim();
+        const visibility = ($('studyEditVisibility') && $('studyEditVisibility').value) || 'private';
         try {
-          const d = await apiPost('/api/studies', { title, visibility: $('studyVisibility').value });
-          toast('研究已创建');
-          await loadStudies();
-          if (d.study) openStudy(d.study.id);
+          await apiSend('PATCH', `/api/studies/${encodeURIComponent(openId)}`, { title, description, visibility });
+          toast(tr('研究已保存'));
+          await refreshAll();
         } catch (e) { toast(e.message); }
+      }
+
+      async function deleteStudy(id) {
+        if (!id) return;
+        if (!global.confirm(tr('确认删除这个研究？删除后条目与评论一并移除，无法恢复。'))) return;
+        try {
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(id)}`);
+          toast(tr('研究已删除'));
+          if (openId === id) closeDetail();
+          await loadStudies();
+        } catch (e) { toast(e.message); }
+      }
+
+      async function rotateInvite() {
+        if (!openId || !detailData || !detailData.mine) return;
+        if (!global.confirm(tr('轮换邀请码后，旧邀请链接将立即失效，确定继续？'))) return;
+        try {
+          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/invite/rotate`, {});
+          toast(tr('邀请码已轮换，旧链接已失效'));
+          openInvite = '';
+          syncUrl(openId, '');
+          await refreshAll();
+        } catch (e) { toast(e.message); }
+      }
+
+      async function copyInviteLink() {
+        const input = $('studyInviteLink');
+        if (!input) return;
+        const link = input.value || '';
+        if (!link) return toast(tr('暂无可复制的邀请链接'));
+        let ok = false;
+        try {
+          if (global.navigator && global.navigator.clipboard && global.navigator.clipboard.writeText) {
+            await global.navigator.clipboard.writeText(link);
+            ok = true;
+          }
+        } catch (_) { ok = false; }
+        if (!ok) {
+          try {
+            input.focus();
+            input.select();
+            ok = typeof global.document.execCommand === 'function' && global.document.execCommand('copy');
+          } catch (_) { ok = false; }
+        }
+        if (ok) toast(tr('邀请链接已复制'));
+        else toast(tr('复制失败，请手动选择文本复制'));
       }
 
       async function addItem() {
-        if (!openId) return;
+        if (!openId || !detailData || !detailData.canEdit) return;
         const recordId = ($('studyRecordId') && $('studyRecordId').value || '').trim();
-        if (!recordId) return toast('请输入棋谱 ID');
+        if (!recordId) return toast(tr('请输入棋谱 ID'));
+        const plyRaw = ($('studyPly') && $('studyPly').value) || '0';
+        const ply = Math.max(0, Math.floor(Number(plyRaw) || 0));
+        const note = ($('studyNote') && $('studyNote').value) || '';
         try {
-          await apiPost(`/api/studies/${encodeURIComponent(openId)}/items`, {
-            recordId,
-            ply: Number(($('studyPly') && $('studyPly').value) || 0),
-            note: ($('studyNote') && $('studyNote').value) || '',
-          });
-          toast('已收藏');
-          await openStudy(openId);
-          await loadStudies();
+          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/items`, { recordId, ply, note, invite: openInvite });
+          toast(tr('已收藏'));
+          await refreshAll();
+        } catch (e) {
+          if (e.status === 403 && !detailData.mine) toast(tr('邀请码已失效或无权编辑该研究'));
+          else toast(e.message);
+        }
+      }
+
+      async function removeItem(recordId, ply) {
+        if (!openId || !recordId) return;
+        if (!global.confirm(tr('确认移除这个条目？'))) return;
+        try {
+          const q = `?ply=${encodeURIComponent(Number(ply) || 0)}`;
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/items/${encodeURIComponent(recordId)}${q}`);
+          toast(tr('条目已移除'));
+          await refreshAll();
         } catch (e) { toast(e.message); }
       }
 
-      const on = (el, ev, fn) => { if (!el) return; el.addEventListener(ev, fn); teardown.push(() => el.removeEventListener(ev, fn)); };
-      on($('studyCreate'), 'click', createStudy);
+      async function addComment() {
+        if (!openId || !detailData || !detailData.canComment) return;
+        const body = ($('studyCommentBody') && $('studyCommentBody').value || '').trim();
+        if (!body) return toast(tr('评论内容不能为空'));
+        try {
+          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/comments`, { body, invite: openInvite });
+          toast(tr('评论已保存'));
+          await refreshDetail();
+        } catch (e) {
+          if (e.status === 403 && !detailData.mine) toast(tr('邀请码已失效或无权评论该研究'));
+          else toast(e.message);
+        }
+      }
+
+      async function removeComment(commentId) {
+        if (!openId || !commentId) return;
+        if (!global.confirm(tr('删除这条评论？'))) return;
+        try {
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/comments/${encodeURIComponent(commentId)}`);
+          toast(tr('评论已删除'));
+          await refreshDetail();
+        } catch (e) { toast(e.message); }
+      }
+
+      // ---------------- 事件委托（无 inline handler） ----------------
       const collection = $('studyCollection');
+      const onClick = async (e) => {
+        const t = e.target;
+        if (!t || typeof t.closest !== 'function') return;
+        const filterBtn = t.closest('[data-study-filter]');
+        if (filterBtn) {
+          filter = filterBtn.getAttribute('data-study-filter') || 'all';
+          renderList();
+          return;
+        }
+        if (t.closest('#studyCreate')) return createStudy();
+        const openBtn = t.closest('[data-study-open]');
+        if (openBtn) return openStudy(openBtn.getAttribute('data-study-open'), '');
+        const closeBtn = t.closest('[data-study-close]');
+        if (closeBtn) return closeDetail();
+        const copyBtn = t.closest('[data-study-copy-invite]');
+        if (copyBtn) return copyInviteLink();
+        const rotateBtn = t.closest('[data-study-rotate]');
+        if (rotateBtn) return rotateInvite();
+        const saveBtn = t.closest('[data-study-save]');
+        if (saveBtn) return saveStudy();
+        const delBtn = t.closest('[data-study-del]');
+        if (delBtn) return deleteStudy(delBtn.getAttribute('data-study-del'));
+        const itemDel = t.closest('[data-study-item-del]');
+        if (itemDel) return removeItem(itemDel.getAttribute('data-study-item-del'), itemDel.getAttribute('data-ply'));
+        if (t.closest('#studyAddItem')) return addItem();
+        if (t.closest('#studyCommentSend')) return addComment();
+        const commentDel = t.closest('[data-comment-del]');
+        if (commentDel) return removeComment(commentDel.getAttribute('data-comment-del'));
+      };
       if (collection) {
-        const onClick = async (e) => {
-          const open = e.target.closest && e.target.closest('[data-study-open]');
-          if (open) return openStudy(open.getAttribute('data-study-open'));
-          const del = e.target.closest && e.target.closest('[data-study-del]');
-          if (del) {
-            if (!global.confirm('确认删除这个研究？')) return;
-            try { await apiDelete(`/api/studies/${encodeURIComponent(del.getAttribute('data-study-del'))}`); toast('已删除'); openId = null; $('studyDetail').style.display = 'none'; await loadStudies(); } catch (err) { toast(err.message); }
-            return;
-          }
-          const close = e.target.closest && e.target.closest('[data-study-close]');
-          if (close) { $('studyDetail').style.display = 'none'; openId = null; return; }
-          const itemDel = e.target.closest && e.target.closest('[data-study-item-del]');
-          if (itemDel && openId) {
-            try {
-              await apiDelete(`/api/studies/${encodeURIComponent(openId)}/items/${encodeURIComponent(itemDel.getAttribute('data-study-item-del'))}?ply=${itemDel.getAttribute('data-ply')}`);
-              toast('已移除'); await openStudy(openId); await loadStudies();
-            } catch (err) { toast(err.message); }
-            return;
-          }
-          const add = e.target.closest && e.target.closest('#studyAddItem');
-          if (add) addItem();
-        };
         collection.addEventListener('click', onClick);
         teardown.push(() => collection.removeEventListener('click', onClick));
       }
+      // 邀请链接输入框点击时全选，便于手动复制
+      const onFocusIn = (e) => {
+        if (e.target && e.target.id === 'studyInviteLink' && typeof e.target.select === 'function') {
+          try { e.target.select(); } catch (_) { /* ignore */ }
+        }
+      };
+      if (collection) {
+        collection.addEventListener('focusin', onFocusIn);
+        teardown.push(() => collection.removeEventListener('focusin', onFocusIn));
+      }
 
       teardown.push(() => { alive = false; });
+
+      // ---------------- 启动 ----------------
       loadOpenings();
-      loadStudies();
+      (async () => {
+        await loadStudies();
+        if (!alive) return;
+        // 游客：公开研究可看；私有邀请链接也能查看但不能评论/编辑，由服务端 detail 判定。
+        if (initStudy) await openStudy(initStudy, initInvite);
+      })();
     },
+
     unmount() {
       (this._teardown || []).forEach((fn) => { try { fn(); } catch (_) {} });
       this._teardown = [];
@@ -17416,12 +18123,151 @@
   global.Views.puzzles = View;
 })(window);
 
+/* ==== js/practice-ai.js ==== */
+/**
+ * practice-ai.js — 本地 AI 陪练的难度档位、悔棋定位与浏览器 WASM 引擎宿主（2027-01）
+ *
+ * 定位：只在浏览器 Web Worker 里运行 Fairy-Stockfish WASM（复用 analysis.js 的
+ * EngineSession）。走法仍由服务端 `/api/practice/*` 用正式规则引擎校验；
+ * 不写库、不登录、不计 ELO/等级/棋谱/战绩，不改变正式对局匹配与公平性。
+ * 纯规则函数支持 Node 直接 require 做单测；浏览器挂 `window.PracticeAI`。
+ */
+/* global module */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.PracticeAI = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  /** 难度只靠搜索深度/思考时间控制；入门/初级故意克制，所有档位都走本地引擎。 */
+  const LEVELS = Object.freeze({
+    novice: { key: 'novice', label: '入门', depth: 1, movetime: 80 },
+    easy: { key: 'easy', label: '初级', depth: 4, movetime: 200 },
+    normal: { key: 'normal', label: '中级', depth: 8, movetime: 450 },
+    hard: { key: 'hard', label: '高级', depth: 12, movetime: 900 },
+  });
+
+  const USI_RE = /^(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])$/;
+
+  function levelFor(key) {
+    return LEVELS[key] || LEVELS.novice;
+  }
+
+  function other(side) {
+    return side === 'w' ? 'b' : 'w';
+  }
+
+  /**
+   * AI 模式下「悔棋」应退回到哪一手之后（返回移动后的目标手数，null=不可悔）。
+   * 人只控制自己的回合：退到自己上一次落子之前，而不是替 AI 悔掉一手。
+   * - 正常轮到你：退 2 手（AI 的上一手 + 你的上一手）
+   * - 刚走完、AI 还没走：退 1 手（撤回你的上一手）
+   * - 终局：退回到最后一步人类落子之前（人类落子结束则退 1，AI 落子结束则退 2）
+   */
+  function undoPointer(state, humanSide, mode) {
+    if (!state || mode !== 'ai') return null;
+    const count = Math.max(0, Number(state.moveCount) || 0);
+    if (count === 0) return null;
+    const aiSide = other(humanSide);
+    let target;
+    if (state.result) {
+      const lastMover = count % 2 === 1 ? 'b' : 'w';
+      target = count - (lastMover === humanSide ? 1 : 2);
+    } else if (state.turn === aiSide) {
+      target = count - 1;
+    } else {
+      target = count - 2;
+    }
+    if (!Number.isFinite(target) || target < 0 || target >= count) return null;
+    return target;
+  }
+
+  /** 清洗引擎 bestmove：仅接受格式正确的 USI 走法；none/resign/空串一律视为无着法 */
+  function cleanBestmove(raw) {
+    if (typeof raw !== 'string') return '';
+    const s = raw.trim();
+    if (!s || s === 'none' || s === 'resign' || s === '(none)' || s.startsWith('(')) return '';
+    return USI_RE.test(s) ? s : '';
+  }
+
+  function error(code, message) {
+    return Object.assign(new Error(message), { code });
+  }
+
+  /**
+   * 创建按需启动的本地引擎宿主。同一实例顺序调用 bestMove（practice.js 用 busy 互斥，
+   * 不会同时发起两个分析）。首次调用才下载/启动 worker，失败会清空会话可重试。
+   */
+  function createEngine(globalObj) {
+    const g = globalObj || (typeof window !== 'undefined' ? window : {});
+    const AE = g && g.AnalysisEngine;
+    if (!AE || typeof AE.EngineSession !== 'function' || typeof AE.DEFAULT_SFEN !== 'string') {
+      throw error('ENGINE_UNSUPPORTED', '当前浏览器不支持本地 AI 引擎');
+    }
+    let session = null;
+
+    async function ensure() {
+      if (session && !session.dead) return session;
+      const s = new AE.EngineSession();
+      try {
+        await s.start();
+        const usiok = s.waitLine((l) => l === 'usiok', 8000);
+        s.send('usi');
+        await usiok;
+        s.send('setoption name UCI_Variant value shogi');
+        const readyok = s.waitLine((l) => l === 'readyok', 8000);
+        s.send('isready');
+        await readyok;
+      } catch (e) {
+        try { s.destroy(); } catch (_) { /* 已销毁 */ }
+        throw e;
+      }
+      session = s;
+      return session;
+    }
+
+    async function bestMove(moves, levelKey) {
+      const lvl = levelFor(levelKey);
+      const list = Array.isArray(moves) ? moves.slice() : [];
+      let s;
+      try {
+        s = await ensure();
+      } catch (e) {
+        session = null;
+        throw e;
+      }
+      let r;
+      try {
+        r = await s.analyzePosition(AE.DEFAULT_SFEN, list, { depth: lvl.depth, movetime: lvl.movetime });
+      } catch (e) {
+        if (s && s.dead) session = null;
+        throw e;
+      }
+      const m = cleanBestmove(r && r.bestmove);
+      if (!m) throw error('ENGINE_NO_MOVE', '本地引擎没有返回合法着法');
+      return m;
+    }
+
+    function destroy() {
+      if (session) {
+        try { session.destroy(); } catch (_) { /* 已销毁 */ }
+        session = null;
+      }
+    }
+
+    return { bestMove, destroy };
+  }
+
+  return { LEVELS, levelFor, other, undoPointer, cleanBestmove, createEngine };
+});
+
 /* ==== js/practice.js ==== */
 /**
  * practice.js — 同屏双人练习棋盘（View: `practice`，路由 `/practice` 与 `/practice.html`）
  *
- * 定位：没有对手时两个人共用一块屏幕，按标准将棋规则轮流走子。与在线评级**完全隔离**：
- *   - 不登录、不建房间、不匹配、不记战绩、不计分、不存棋谱、不调用 AI；
+ * 定位：没有对手时两个人共用一块屏幕，按标准将棋规则轮流走子；也可切到「挑战本地 AI」，
+ * 由本机 Web Worker 中的 Fairy-Stockfish WASM 选点（不计分）。与在线评级**完全隔离**：
+ *   - 不登录、不建房间、不匹配、不记战绩、不计分、不存棋谱；AI 只在浏览器本机运行；
  *   - 走法全部交给服务端规则引擎（`src/game.js`）判定：`POST /api/practice/state`
  *     重演着法返回局面 + 当前手番的合法落点；`POST /api/practice/move` 提交一手。
  *   - 服务端无持久状态：客户端持有服务端返回的着法序列 `moves` 与各步局面快照；
@@ -17460,11 +18306,12 @@
   };
 
   /** 动态文案查词典（I18N 未加载时原样返回，保证页面可用） */
-  function tr(text) {
+  function tr(text, vars) {
     try {
-      if (global.I18N && typeof global.I18N.t === 'function') return global.I18N.t(text);
+      if (global.I18N && typeof global.I18N.t === 'function') return global.I18N.t(text, vars);
     } catch (_) { /* 翻译失败不影响练习 */ }
-    return text;
+    if (!vars) return text;
+    return String(text).replace(/\{(\w+)\}/g, (m, k) => (vars[k] == null ? m : String(vars[k])));
   }
 
   function escapeHtml(value) {
@@ -17529,7 +18376,7 @@
     ${S.head({
       mode: 'practice',
       title: '练习棋盘',
-      subtitle: '同屏双人 · 标准将棋 · 不登录、不记战绩、不计分',
+      subtitle: '双人同屏或本地 AI 对弈 · 不登录、不记战绩、不计分',
       extra: '<div class="practice-turn" id="practiceTurn" role="status" aria-live="polite" data-turn="">正在准备棋盘…</div>',
     })}
     <div class="stage-layout">
@@ -17549,6 +18396,29 @@
           }),
         })}
         ${S.dock(`
+          <div class="practice-modes" role="group" aria-label="练习模式">
+            <button class="btn btn-ghost btn-sm practice-mode-btn active" data-practice-mode="duo" type="button" aria-pressed="true">双人同屏</button>
+            <button class="btn btn-ghost btn-sm practice-mode-btn" data-practice-mode="ai" type="button" aria-pressed="false">挑战本地 AI</button>
+          </div>
+          <div class="practice-ai-bar" id="practiceAiBar" hidden>
+            <label class="practice-ai-field" for="practiceAiLevel">难度
+              <select class="select practice-ai-select" id="practiceAiLevel">
+                <option value="novice">入门</option>
+                <option value="easy">初级</option>
+                <option value="normal">中级</option>
+                <option value="hard">高级</option>
+              </select>
+            </label>
+            <label class="practice-ai-field" for="practiceAiSide">执子
+              <select class="select practice-ai-select" id="practiceAiSide">
+                <option value="b">先手</option>
+                <option value="w">后手</option>
+              </select>
+            </label>
+            <button class="btn btn-ghost btn-sm practice-btn" id="practiceHint" type="button" disabled>提示</button>
+            <button class="btn btn-ghost btn-sm practice-btn practice-retry" id="practiceAiRetry" type="button" hidden>AI 重试</button>
+            <span class="practice-ai-note">本地引擎 · 不计分</span>
+          </div>
           <div class="stage-actions practice-controls" role="group" aria-label="练习操作">
             <button class="btn btn-ghost btn-sm practice-btn" id="practiceUndo" type="button" disabled>悔棋</button>
             <button class="btn btn-ghost btn-sm practice-btn" id="practiceRestart" type="button" disabled>重新开始</button>
@@ -17581,7 +18451,7 @@
           listClass: 'practice-moves', className: 'practice-record', labelledBy: 'practiceMovesTitle',
           headExtra: '<span class="stage-panel-hint">USI</span>',
         })}
-        <p class="stage-note">同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。</p>
+        <p class="stage-note">双人同屏时双方轮流走子；切到「挑战本地 AI」后你只走自己的一方，可选入门到高级、点「提示」参考一步，悔棋会一次退回你和 AI 各一手。AI 只在本机浏览器运行，练习局不登录、不记战绩、不计分、不保存棋谱，不参与匹配和排名。</p>
       </aside>
     </div>
   </main>`;
@@ -17603,12 +18473,52 @@
       let pendingPromotion = null;   // { usiMove, usiPromote }
       let requestSeq = 0;            // 状态请求序号：旧响应不覆盖新状态
       const snapshots = new Map();   // moveCount → 服务端 state（悔棋/重开用）
+      // ---- 本地 AI 陪练（practice-ai.js；全在本机浏览器运行，不写库/不计分） ----
+      let practiceMode = 'duo';      // 'duo' 同屏双人 | 'ai' 挑战本地 AI
+      let humanSide = 'b';           // AI 模式下玩家执子
+      let aiEpoch = 0;               // 每次重开/悔棋/切模式递增，作废旧异步 AI 结果
+      let aiTimer = null;
+      let aiError = '';
+      let aiRetryReady = false;
+      let engineHost = null;
 
       // ---------- 小工具 ----------
       function on(el, ev, fn) {
         if (!el || !el.addEventListener) return;
         el.addEventListener(ev, fn);
         teardown.push(() => { try { el.removeEventListener(ev, fn); } catch (_) { /* 忽略 */ } });
+      }
+
+      function aiSide() {
+        return global.PracticeAI ? global.PracticeAI.other(humanSide) : (humanSide === 'b' ? 'w' : 'b');
+      }
+
+      function sideLabel(color) {
+        if (practiceMode !== 'ai') return tr(SIDE_LABEL[color]);
+        const who = color === humanSide ? tr('你') : tr('本地 AI');
+        return `${who} · ${tr(SIDE_LABEL[color])}`;
+      }
+
+      function currentAiLevelKey() {
+        const el = $('practiceAiLevel');
+        return (el && el.value) || 'novice';
+      }
+
+      function clearAiTimer() {
+        if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+      }
+
+      function getEngine() {
+        if (!engineHost) {
+          if (!global.PracticeAI || typeof global.PracticeAI.createEngine !== 'function') {
+            throw new Error(tr('当前浏览器不支持本地 AI 引擎'));
+          }
+          engineHost = global.PracticeAI.createEngine(global);
+          teardown.push(() => {
+            if (engineHost) { try { engineHost.destroy(); } catch (_) { /* 已销毁 */ } engineHost = null; }
+          });
+        }
+        return engineHost;
       }
 
       /**
@@ -17686,7 +18596,7 @@
         fb.setCheck(state.checkSquares || []);
         fb.setLegalTargets(state.legalTargetsBySq || {});
         fb.setTurn(state.turn);
-        fb.setInteractive(!busy && !state.result);
+        fb.setInteractive(!busy && !state.result && (practiceMode !== 'ai' || state.turn === humanSide));
         fb.render();
       }
 
@@ -17724,8 +18634,8 @@
         const bottomEl = $('practiceBottom');
         if (topEl) topEl.dataset.color = topColor;
         if (bottomEl) bottomEl.dataset.color = bottomColor;
-        if ($('practiceTopLabel')) $('practiceTopLabel').textContent = tr(SIDE_LABEL[topColor]);
-        if ($('practiceBottomLabel')) $('practiceBottomLabel').textContent = tr(SIDE_LABEL[bottomColor]);
+        if ($('practiceTopLabel')) $('practiceTopLabel').textContent = sideLabel(topColor);
+        if ($('practiceBottomLabel')) $('practiceBottomLabel').textContent = sideLabel(bottomColor);
         const activeColor = state && !state.result ? state.turn : null;
         if (topEl) {
           topEl.classList.toggle('practice-player--active', activeColor === topColor);
@@ -17803,18 +18713,50 @@
 
         // 操作按钮
         const undoBtn = $('practiceUndo');
-        if (undoBtn) undoBtn.disabled = !state || busy || !state.moveCount;
+        if (undoBtn) {
+          let canUndo = false;
+          if (state && !busy) {
+            if (practiceMode === 'ai' && global.PracticeAI) {
+              canUndo = global.PracticeAI.undoPointer(state, humanSide, 'ai') !== null;
+            } else {
+              canUndo = !!state.moveCount;
+            }
+          }
+          undoBtn.disabled = !canUndo;
+        }
         const restartBtn = $('practiceRestart');
         if (restartBtn) restartBtn.disabled = !state || busy;
         if (flipBtn) flipBtn.disabled = !state || busy;
         const againBtn = $('practiceAgain');
         if (againBtn) againBtn.disabled = busy;
+        // 模式切换、AI 控件
+        document.querySelectorAll('[data-practice-mode]').forEach((btn) => {
+          const active = btn.getAttribute('data-practice-mode') === practiceMode;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+          btn.disabled = !state || busy;
+        });
+        const aiBar = $('practiceAiBar');
+        if (aiBar) aiBar.hidden = practiceMode !== 'ai';
+        const levelSel = $('practiceAiLevel');
+        if (levelSel) levelSel.disabled = busy;
+        const sideSel = $('practiceAiSide');
+        if (sideSel) {
+          sideSel.disabled = busy;
+          if (sideSel.value !== humanSide) sideSel.value = humanSide;
+        }
+        const hintBtn = $('practiceHint');
+        if (hintBtn) hintBtn.disabled = !(practiceMode === 'ai' && state && !state.result && !busy && state.turn === humanSide);
+        const retryBtn = $('practiceAiRetry');
+        if (retryBtn) retryBtn.hidden = !(practiceMode === 'ai' && aiRetryReady && !busy);
 
         // 状态行（未显式传消息时按局面推导）
         if (o.message) setStatus(o.message, !!o.error);
         else if (!state) setStatus(tr('正在准备棋盘…'), false);
         else if (state.result) setStatus(tr('对局结束，可悔棋或重新开始。'), false);
         else if (state.check) setStatus(tr('王手！请应将。'), false);
+        else if (practiceMode === 'ai' && state.turn === aiSide()) setStatus(tr('等待本地 AI 走子…'), false);
+        else if (practiceMode === 'ai') setStatus(tr('轮到你走子；需要参考可点「提示」。'), false);
         else setStatus(tr('点击棋子选择走法；点持驹可打入。'), false);
       }
 
@@ -17849,6 +18791,8 @@
             A.showCutin({ type: 'promote', charId: moverChar.id });
           }
         }
+        // AI 模式：轮到我方（人类）走时冻结交互；若轮到 AI，由 scheduleAiMove 自动落子
+        if (alive) scheduleAiMove();
       }
 
       /** 首次加载 / 兜底重新拉取：从初始局面取一份服务端快照 */
@@ -17957,33 +18901,52 @@
       // ---------- 悔棋 / 重开 / 翻转 ----------
       function undo() {
         if (!alive || busy || !state || !state.moveCount) return;
+        let targetCount;
+        if (practiceMode === 'ai' && global.PracticeAI) {
+          targetCount = global.PracticeAI.undoPointer(state, humanSide, 'ai');
+          if (targetCount === null) return;
+        } else {
+          targetCount = state.moveCount - 1;
+        }
+        // 作废在途/排队中的 AI 结果，避免悔棋后旧思考结果落回来
+        aiEpoch += 1;
+        clearAiTimer();
+        aiError = '';
+        aiRetryReady = false;
         pendingPromotion = null;
         hidePromotion();
-        const targetCount = state.moveCount - 1;
+        const message = practiceMode === 'ai' ? tr('已悔棋，轮到你重新考虑。') : tr('已悔棋。');
         const cached = snapshots.get(targetCount);
         if (cached) {
           // 快照来自服务端先前返回的局面：直接回退，零网络、零重演。
           for (const k of Array.from(snapshots.keys())) {
             if (k > targetCount) snapshots.delete(k);
           }
-          applyState(cached, { message: tr('已悔棋。') });
+          applyState(cached, { message });
           return;
         }
         // 兜底（理论上不会发生：每一手都存了快照）——请服务端按前缀重建。
-        requestState(state.moves.slice(0, -1), tr('已悔棋。'));
+        requestState(state.moves.slice(0, targetCount), message);
       }
 
       function restart() {
         if (!alive || busy) return;
+        aiEpoch += 1;
+        clearAiTimer();
+        aiError = '';
+        aiRetryReady = false;
         pendingPromotion = null;
         hidePromotion();
         const initial = snapshots.get(0);
+        const message = practiceMode === 'ai'
+          ? tr('已重新开始，你执{side}。', { side: tr(SIDE_LABEL[humanSide]) })
+          : tr('已重新开始，轮到先手行棋。');
         if (initial) {
           snapshots.clear();
-          applyState(initial, { message: tr('已重新开始，轮到先手行棋。') });
+          applyState(initial, { message });
           return;
         }
-        requestState([], tr('已重新开始，轮到先手行棋。'));
+        requestState([], message);
       }
 
       function flip() {
@@ -17999,6 +18962,83 @@
         renderChrome();
       }
 
+      // ---------- 本地 AI 陪练（单机 WASM；服务端只做规则校验） ----------
+      function scheduleAiMove(delay = 260) {
+        if (!alive || practiceMode !== 'ai' || !state || state.result || busy) return;
+        if (state.turn !== aiSide()) return;
+        const epoch = ++aiEpoch;
+        clearAiTimer();
+        aiTimer = setTimeout(() => {
+          aiTimer = null;
+          runAiMove(epoch);
+        }, delay);
+      }
+
+      async function runAiMove(epoch) {
+        if (!alive || epoch !== aiEpoch || practiceMode !== 'ai' || busy || !state || state.result) return;
+        if (state.turn !== aiSide()) return;
+        const snap = { moves: state.moves.slice(), moveCount: state.moveCount, turn: state.turn };
+        busy = true;
+        aiError = '';
+        aiRetryReady = false;
+        if (fb) fb.setInteractive(false);
+        renderChrome({ message: tr('本地 AI 思考中…') });
+        try {
+          const host = getEngine();
+          const levelKey = currentAiLevelKey();
+          const usi = await host.bestMove(snap.moves, levelKey);
+          if (!alive || epoch !== aiEpoch) return;
+          const data = await post('/move', { moves: snap.moves, usi });
+          if (!alive || epoch !== aiEpoch) return;
+          busy = false;
+          applyState(data.state);
+        } catch (err) {
+          if (!alive || epoch !== aiEpoch) return;
+          busy = false;
+          aiError = (err && err.message) || tr('本地 AI 暂时无法走子');
+          aiRetryReady = true;
+          paintBoard();
+          renderChrome({ message: tr('本地 AI 暂时无法走子：{msg}', { msg: aiError }), error: true });
+        }
+      }
+
+      async function requestHint() {
+        if (!alive || busy || practiceMode !== 'ai' || !state || state.result) return;
+        if (state.turn !== humanSide) return;
+        const epoch = aiEpoch;
+        const moves = state.moves.slice();
+        busy = true;
+        if (fb) fb.setInteractive(false);
+        renderChrome({ message: tr('正在计算提示…') });
+        try {
+          const usi = await getEngine().bestMove(moves, currentAiLevelKey());
+          if (!alive || epoch !== aiEpoch) return;
+          busy = false;
+          paintBoard();
+          renderChrome({ message: tr('提示：推荐着法 {m}（本地引擎建议，可自行决定）', { m: usi }), error: false });
+        } catch (err) {
+          if (!alive || epoch !== aiEpoch) return;
+          busy = false;
+          paintBoard();
+          renderChrome({ message: (err && err.message) || tr('提示计算失败，请稍后再试'), error: true });
+        }
+      }
+
+      function setPracticeMode(next) {
+        const m = next === 'ai' ? 'ai' : 'duo';
+        if (!alive || busy || !state || m === practiceMode) return;
+        practiceMode = m;
+        aiError = '';
+        aiRetryReady = false;
+        if (m === 'ai') {
+          const sideEl = $('practiceAiSide');
+          humanSide = sideEl && sideEl.value === 'w' ? 'w' : 'b';
+          viewpoint = humanSide;
+          if (fb) fb.setViewpoint(viewpoint);
+        }
+        restart();
+      }
+
       // ---------- 事件绑定 + 启动 ----------
       on($('practiceUndo'), 'click', () => undo());
       on($('practiceRestart'), 'click', () => restart());
@@ -18008,6 +19048,25 @@
       on($('practicePromoteYes'), 'click', () => choosePromotion(true));
       on($('practicePromoteNo'), 'click', () => choosePromotion(false));
       on($('practicePromoteCancel'), 'click', () => cancelPromotion());
+      document.querySelectorAll('[data-practice-mode]').forEach((btn) => {
+        on(btn, 'click', () => setPracticeMode(btn.getAttribute('data-practice-mode')));
+      });
+      on($('practiceHint'), 'click', () => requestHint());
+      on($('practiceAiRetry'), 'click', () => {
+        if (busy || practiceMode !== 'ai' || !state || state.result) return;
+        aiRetryReady = false;
+        scheduleAiMove(30);
+      });
+      on($('practiceAiSide'), 'change', () => {
+        if (busy || practiceMode !== 'ai' || !state) return;
+        const sideEl = $('practiceAiSide');
+        const next = sideEl && sideEl.value === 'w' ? 'w' : 'b';
+        if (next === humanSide) return;
+        humanSide = next;
+        viewpoint = humanSide;
+        if (fb) fb.setViewpoint(viewpoint);
+        restart();
+      });
 
       // 统一舞台：绑定模式切换条（练习 / 对弈 / 复盘 / 感想战）
       const stageCtl = global.Stage ? global.Stage.bind($('practicePage'), { mode: 'practice' }) : null;
@@ -18033,6 +19092,9 @@
 
       teardown.push(() => {
         if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
+        aiEpoch += 1;
+        clearAiTimer();
+        if (engineHost) { try { engineHost.destroy(); } catch (_) { /* 已销毁 */ } engineHost = null; }
         pendingPromotion = null;
         snapshots.clear();
         state = null;
@@ -18812,13 +19874,56 @@
 
 /* ==== js/review-analysis.js ==== */
 /**
- * review-analysis.js — 复盘页的浏览器本地引擎分析
+ * review-analysis.js — 复盘页的浏览器本地引擎分析 + 「复盘成长」关键手 / 问题手
  *
- * 依赖由宿主页面在 init(ctx) 时注入；会变化的值（cursor / review / alive）通过 ctx 的 getter 读取。
+ * 依赖由宿主页面在 init(ctx) 时注入；会变化的值（cursor / review / alive / positions / viewpoint / freeMode）
+ * 通过 ctx 的 getter 读取。navigate / formatMove 由 review.js 注入（缺失时降级：不跳转 / 直接显示 USI）。
  * ⚠️ 加载顺序：必须在 `review.js` 之前。
  */
 (function (global) {
   'use strict';
+
+  const DEFAULT_MATE_CP = 30000;
+  // 默认「关键手」= 失误 + 恶手；不精确仅在「全部」里展示
+  const KEY_TAGS = { mistake: true, blunder: true };
+  const TAG_TEXT = { inaccuracy: '不精确', mistake: '失误', blunder: '恶手' };
+
+  /**
+   * 从 deriveMistakes 的结果中筛出要展示的问题手（纯函数）。
+   * type='key'（默认）只含失误+恶手，'all' 含不精确；side='mine' 表示当前棋盘视角一方。
+   */
+  function filterFindings(findings, opts) {
+    const o = opts || {};
+    const list = Array.isArray(findings) ? findings : [];
+    const type = o.type === 'all' ? 'all' : 'key';
+    const side = (o.side === 'mine' || o.side === 'b' || o.side === 'w') ? o.side : 'both';
+    const vp = o.viewpoint === 'w' ? 'w' : 'b';
+    return list.filter((m) => {
+      if (!m || !Number.isFinite(m.ply) || (m.mover !== 'b' && m.mover !== 'w')) return false;
+      if (type !== 'all' && !KEY_TAGS[m.tag]) return false;
+      if (side === 'mine') return m.mover === vp;
+      if (side === 'b' || side === 'w') return m.mover === side;
+      return true;
+    });
+  }
+
+  /** 损失展示：普通厘差按 -X.X（与评估数字同单位），将死级损失单独标注 */
+  function formatLoss(loss, tr, mateCp) {
+    if (!Number.isFinite(loss)) return '—';
+    const mate = Number.isFinite(mateCp) ? mateCp : DEFAULT_MATE_CP;
+    if (loss >= mate) return tr ? tr('绝杀级') : '绝杀级';
+    return `-${(Math.max(0, loss) / 100).toFixed(1)}`;
+  }
+
+  /** USI 拆成起止格（打子只有落点），用于棋盘箭头；非法格式返回 null */
+  function parseUsiSquares(usi) {
+    const s = typeof usi === 'string' ? usi.trim() : '';
+    const drop = /^([PLNSGBR])\*([1-9][a-i])$/.exec(s);
+    if (drop) return { drop: true, to: drop[2] };
+    const mv = /^([1-9][a-i])([1-9][a-i])\+?$/.exec(s);
+    if (mv) return { drop: false, from: mv[1], to: mv[2] };
+    return null;
+  }
 
   function init(ctx) {
     const { $, tr, renderMoveList, esc, recordId, on } = ctx;
@@ -18826,6 +19931,13 @@
       // ---- 1.6 引擎分析（FEATURE_ANALYSIS + 浏览器本地 WASM）----
       let analysisData = null;
       let analysisInit = false;
+      // ---- 复盘成长 A1：关键手 / 问题手 ----
+      let mistakes = [];        // deriveMistakes 的全量结果（分析完成 / 旧缓存载入后派生一次）
+      let typeFilter = 'key';   // 'key' = 失误+恶手（默认）；'all' = 含不精确
+      let sideFilter = 'both';  // 'both' | 'mine'（当前视角方）| 'b' | 'w'
+      let activePly = 0;        // 当前高亮 / 定位的问题手（1-based；0 = 无）
+      let arrowLayer = null;    // 棋盘箭头覆盖层（绝对定位，不参与布局）
+      let resizeTimer = 0;
 
       function setAnalysisState(text, isErr) {
         const el = $('rvAnalysisState');
@@ -18839,8 +19951,309 @@
         return 1 / (1 + Math.pow(10, -cp / 400));
       }
 
+      function engineReady() {
+        return !!(global.AnalysisEngine
+          && typeof global.AnalysisEngine.isSupported === 'function'
+          && global.AnalysisEngine.isSupported());
+      }
+
+      function currentViewpoint() {
+        return ctx.viewpoint === 'w' ? 'w' : 'b';
+      }
+
+      function shownMistakes() {
+        return filterFindings(mistakes, {
+          type: typeFilter,
+          side: sideFilter,
+          viewpoint: currentViewpoint(),
+        });
+      }
+
+      function collectMistakes() {
+        const AE = global.AnalysisEngine;
+        if (!analysisData || !AE || typeof AE.deriveMistakes !== 'function') return [];
+        try {
+          const list = AE.deriveMistakes(ctx.review, analysisData);
+          return Array.isArray(list) ? list : [];
+        } catch (_) { return []; }
+      }
+
+      /** 走法显示：优先宿主的 formatMove（日式 / USI 随显示模式）；缺失或异常时退回 USI 原文 */
+      function displayMove(usi, beforePos) {
+        if (!usi) return '';
+        try {
+          if (typeof ctx.formatMove === 'function') {
+            const text = ctx.formatMove(usi, beforePos);
+            if (typeof text === 'string' && text) return text;
+          }
+        } catch (_) { /* 格式化失败不影响列表 */ }
+        return usi;
+      }
+
+      function tagText(tag) {
+        return tr(TAG_TEXT[tag] || tag);
+      }
+
+      // ---- 骨架：新文案全部经 tr() 生成，不在模板里写死静态中文 ----
+      function ensureGrowthUI() {
+        let host = $('rvGrowth');
+        if (!host) {
+          const body = $('rvAnalysisBody');
+          if (!body || typeof document === 'undefined' || !document.createElement) return;
+          host = document.createElement('div');
+          host.id = 'rvGrowth';
+          host.className = 'rv-growth';
+          body.appendChild(host);
+        }
+        if (host.getAttribute && host.getAttribute('data-rv-growth-built') === '1') return;
+        if (host.setAttribute) host.setAttribute('data-rv-growth-built', '1');
+        host.innerHTML = `
+          <div class="rv-growth-head">
+            <div class="rv-growth-title">${esc(tr('关键手 / 问题手'))}</div>
+            <div class="rv-growth-tools">
+              <div class="rv-growth-seg" id="rvMistakeType" role="group" aria-label="${esc(tr('问题手类型'))}">
+                <button type="button" class="rv-growth-chip active" data-type-filter="key" aria-pressed="true">${esc(tr('关键手'))}</button>
+                <button type="button" class="rv-growth-chip" data-type-filter="all" aria-pressed="false">${esc(tr('全部'))}</button>
+              </div>
+              <select class="select rv-growth-side" id="rvMistakeSide" aria-label="${esc(tr('问题手阵营'))}">
+                <option value="both">${esc(tr('双方'))}</option>
+                <option value="mine">${esc(tr('己方（当前视角）'))}</option>
+                <option value="b">${esc(tr('先手'))} ▲</option>
+                <option value="w">${esc(tr('後手'))} △</option>
+              </select>
+            </div>
+          </div>
+          <div class="rv-growth-list" id="rvMistakeList" aria-label="${esc(tr('关键手与问题手列表'))}"></div>
+          <div class="rv-growth-empty" id="rvMistakeEmpty" hidden style="display:none;"></div>
+          <div class="rv-growth-legend">${esc(tr('点击一项可定位到走错之前的局面；棋盘箭头：红色为实战着法，绿色为推荐着法。'))}</div>
+        `;
+      }
+
+      // ---- 棋盘箭头（轻量 SVG 覆盖层：红=实战着法，绿=推荐着法；不参与布局）----
+      function clearBoardArrows() {
+        if (arrowLayer && arrowLayer.parentNode) arrowLayer.parentNode.removeChild(arrowLayer);
+        arrowLayer = null;
+        // 兜底清掉可能残留的旧层（宿主重建棋盘 DOM 后变量可能已失效）
+        const host = $('boardContainer');
+        if (host && host.querySelectorAll) {
+          const stale = host.querySelectorAll('.rv-arrow-layer');
+          for (let i = 0; i < stale.length; i += 1) {
+            if (stale[i].parentNode) stale[i].parentNode.removeChild(stale[i]);
+          }
+        }
+      }
+
+      function drawBoardArrows(shown) {
+        clearBoardArrows();
+        if (!analysisData || !activePly || ctx.freeMode) return;
+        if (ctx.cursor !== activePly - 1) return;
+        const active = (shown || []).find((m) => m && m.ply === activePly);
+        if (!active) return;
+        if (typeof document === 'undefined' || !document.createElement) return;
+        const host = $('boardContainer');
+        const boardEl = host && host.querySelector ? host.querySelector('.shogi-board') : null;
+        if (!boardEl || !boardEl.getBoundingClientRect || !boardEl.querySelectorAll) return;
+        const rect = boardEl.getBoundingClientRect();
+        if (!rect || !(rect.width > 0) || !(rect.height > 0)) return;
+        const cells = {};
+        const nodes = boardEl.querySelectorAll('.cell[data-sq]');
+        for (let i = 0; i < nodes.length; i += 1) {
+          const node = nodes[i];
+          if (node.closest && node.closest('.shogi-board') !== boardEl) continue;
+          const sq = node.getAttribute('data-sq');
+          if (sq) cells[sq] = node;
+        }
+        const centerOf = (sq) => {
+          const cell = cells[sq];
+          if (!cell || !cell.getBoundingClientRect) return null;
+          const r = cell.getBoundingClientRect();
+          if (!(r.width > 0) || !(r.height > 0)) return null;
+          return {
+            x: r.left - rect.left + r.width / 2,
+            y: r.top - rect.top + r.height / 2,
+            r: Math.min(r.width, r.height),
+          };
+        };
+        const parts = [];
+        const addMove = (usi, color) => {
+          const parsed = parseUsiSquares(usi);
+          if (!parsed) return;
+          const to = centerOf(parsed.to);
+          if (!to) return;
+          if (parsed.drop) {
+            const rad = Math.max(6, to.r * 0.3);
+            parts.push(`<circle cx="${to.x.toFixed(1)}" cy="${to.y.toFixed(1)}" r="${rad.toFixed(1)}" fill="${color}" fill-opacity="0.25" stroke="${color}" stroke-width="3"/>`);
+            parts.push(`<circle cx="${to.x.toFixed(1)}" cy="${to.y.toFixed(1)}" r="${Math.max(2.5, rad * 0.34).toFixed(1)}" fill="${color}"/>`);
+            return;
+          }
+          const from = centerOf(parsed.from);
+          if (!from) return;
+          const dx = to.x - from.x;
+          const dy = to.y - from.y;
+          const len = Math.hypot(dx, dy);
+          if (!(len > 1)) return;
+          const ux = dx / len;
+          const uy = dy / len;
+          const cutFrom = Math.min(len * 0.2, from.r * 0.24);
+          const cutTo = Math.min(len * 0.3, to.r * 0.3 + 4);
+          if (len - cutFrom - cutTo < 4) return;
+          const x1 = from.x + ux * cutFrom;
+          const y1 = from.y + uy * cutFrom;
+          const x2 = to.x - ux * cutTo;
+          const y2 = to.y - uy * cutTo;
+          const headLen = Math.max(9, to.r * 0.24);
+          const headHalf = Math.max(6, to.r * 0.16);
+          const bx = x2 - ux * headLen;
+          const by = y2 - uy * headLen;
+          const px = -uy * headHalf;
+          const py = ux * headHalf;
+          parts.push(`<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${bx.toFixed(1)}" y2="${by.toFixed(1)}" stroke="${color}" stroke-opacity="0.88" stroke-width="5" stroke-linecap="round"/>`);
+          parts.push(`<polygon points="${x2.toFixed(1)},${y2.toFixed(1)} ${(bx + px).toFixed(1)},${(by + py).toFixed(1)} ${(bx - px).toFixed(1)},${(by - py).toFixed(1)}" fill="${color}" fill-opacity="0.92"/>`);
+        };
+        // 实战着法红色、推荐着法绿色；两者相同时只画一次推荐色，避免叠压
+        if (active.played && active.played !== active.best) addMove(active.played, '#d94832');
+        if (active.best) addMove(active.best, '#1f8f5b');
+        if (!parts.length) return;
+        const layer = document.createElement('div');
+        layer.className = 'rv-arrow-layer';
+        layer.setAttribute('aria-hidden', 'true');
+        layer.style.cssText = 'position:absolute;inset:0;z-index:9;pointer-events:none;overflow:visible;';
+        layer.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(rect.width)}" height="${Math.round(rect.height)}" viewBox="0 0 ${rect.width.toFixed(1)} ${rect.height.toFixed(1)}" preserveAspectRatio="none" aria-hidden="true" style="display:block;width:100%;height:100%;overflow:visible;">${parts.join('')}</svg>`;
+        boardEl.appendChild(layer);
+        arrowLayer = layer;
+      }
+
+      function renderMistakes() {
+        const listEl = $('rvMistakeList');
+        if (!listEl) return;
+        const shown = shownMistakes();
+        const positions = Array.isArray(ctx.positions) ? ctx.positions : [];
+        const html = [];
+        for (let i = 0; i < shown.length; i += 1) {
+          const m = shown[i];
+          const isActive = activePly === m.ply;
+          const beforePos = positions[m.ply - 1] || null;
+          const playedText = displayMove(m.played, beforePos);
+          const bestText = displayMove(m.best, beforePos);
+          const seat = m.mover === 'b' ? `▲ ${tr('先手')}` : `△ ${tr('後手')}`;
+          const loss = formatLoss(m.loss, tr, global.AnalysisEngine && global.AnalysisEngine.MATE_CP);
+          const lossTitle = tr('损失 {n} 厘', { n: Math.round(m.loss) });
+          const title = `${tr('实战')} ${m.played || tr('未记录')} → ${tr('推荐')} ${m.best || tr('未记录')}`;
+          html.push(`<button type="button" class="rv-growth-item rv-growth-${esc(m.tag)}${isActive ? ' is-active' : ''}" data-ply="${m.ply}" aria-pressed="${isActive ? 'true' : 'false'}" title="${esc(title)}">
+          <span class="rv-growth-top">
+            <span class="rv-growth-no">${m.ply}</span>
+            <span class="rv-growth-seat">${esc(seat)}</span>
+            <span class="rv-eval-tag rv-growth-tag ${esc(m.tag)}">${esc(tagText(m.tag))}</span>
+            <span class="rv-growth-loss" title="${esc(lossTitle)}">${esc(tr('损失'))} <b>${esc(loss)}</b></span>
+          </span>
+          <span class="rv-growth-moves">
+            <span class="rv-growth-move rv-growth-played${playedText ? '' : ' is-missing'}"><span class="rv-growth-k">${esc(tr('实战'))}</span><b>${esc(playedText || tr('未记录'))}</b></span>
+            <span class="rv-growth-arrow" aria-hidden="true">→</span>
+            <span class="rv-growth-move rv-growth-best${bestText ? '' : ' is-missing'}"><span class="rv-growth-k">${esc(tr('推荐'))}</span><b>${esc(bestText || tr('未记录'))}</b></span>
+          </span>
+        </button>`);
+        }
+        listEl.innerHTML = html.join('');
+        const emptyEl = $('rvMistakeEmpty');
+        if (emptyEl) {
+          let msg = '';
+          if (!shown.length) {
+            if (!mistakes.length) msg = tr('本局没有发现明显问题手');
+            else if (typeFilter === 'key' && sideFilter === 'both') msg = tr('本局没有失误或恶手；切换到「全部」可查看不精确着法');
+            else msg = tr('当前筛选下没有符合条件的问题手');
+          }
+          emptyEl.textContent = msg;
+          emptyEl.hidden = !msg;
+          if (emptyEl.style) emptyEl.style.display = msg ? '' : 'none';
+        }
+        const typeBox = $('rvMistakeType');
+        if (typeBox && typeBox.querySelectorAll) {
+          typeBox.querySelectorAll('[data-type-filter]').forEach((b) => {
+            const onNow = b.getAttribute('data-type-filter') === typeFilter;
+            if (b.classList) b.classList.toggle('active', onNow);
+            b.setAttribute('aria-pressed', onNow ? 'true' : 'false');
+          });
+        }
+        const sideEl = $('rvMistakeSide');
+        if (sideEl && sideEl.value !== sideFilter) sideEl.value = sideFilter;
+        drawBoardArrows(shown);
+      }
+
+      /** 游标 / 棋盘重绘后同步列表高亮与箭头；用户离开原局面（cursor ≠ ply-1）或自由摆放时自动收起 */
+      function syncMistakes() {
+        if (!analysisData) { clearBoardArrows(); return; }
+        if (ctx.freeMode) {
+          activePly = 0;
+          clearBoardArrows();
+        } else if (activePly && ctx.cursor !== activePly - 1) {
+          activePly = 0;
+        }
+        renderMistakes();
+      }
+
+      function refreshBoardArrows() {
+        if (!analysisData || !ctx.alive) return;
+        drawBoardArrows(shownMistakes());
+      }
+
+      function scheduleArrowRedraw() {
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          resizeTimer = 0;
+          if (!ctx.alive || !analysisData) return;
+          refreshBoardArrows();
+        }, 200);
+      }
+
+      function bindMistakeUI() {
+        const typeBox = $('rvMistakeType');
+        on(typeBox, 'click', (ev) => {
+          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-type-filter]') : null;
+          if (!btn || (typeBox.contains && !typeBox.contains(btn))) return;
+          const next = btn.getAttribute('data-type-filter') === 'all' ? 'all' : 'key';
+          if (next === typeFilter) return;
+          typeFilter = next;
+          activePly = 0;
+          syncMistakes();
+        });
+        const sideEl = $('rvMistakeSide');
+        on(sideEl, 'change', (ev) => {
+          const val = ev.target && ev.target.value;
+          sideFilter = (val === 'mine' || val === 'b' || val === 'w') ? val : 'both';
+          activePly = 0;
+          syncMistakes();
+        });
+        const listEl = $('rvMistakeList');
+        on(listEl, 'click', (ev) => {
+          const btn = ev.target && ev.target.closest ? ev.target.closest('.rv-growth-item') : null;
+          if (!btn || (listEl.contains && !listEl.contains(btn))) return;
+          const ply = parseInt(btn.getAttribute('data-ply'), 10);
+          if (!Number.isFinite(ply) || ply < 1) return;
+          activePly = ply;
+          // 统一定位到「走错之前」的局面：cursor = ply - 1，仍走宿主 navigate（会同步地址栏与棋盘）
+          if (typeof ctx.navigate === 'function') {
+            ctx.navigate(ply - 1);
+            // navigate 若先退出自由摆放并在旧游标下重绘，高亮可能被清除；落点正确后重新钉住当前项
+            if (ctx.cursor === ply - 1) {
+              activePly = ply;
+              syncMistakes();
+            }
+          } else {
+            syncMistakes();
+          }
+          // 键盘触发（Enter / 空格）后恢复焦点到重建后的当前项，鼠标点击不抢焦点
+          if (ev.detail === 0 && listEl.querySelector) {
+            const cur = listEl.querySelector('.rv-growth-item.is-active');
+            if (cur && cur.focus) cur.focus({ preventScroll: true });
+          }
+        });
+      }
+
       function applyAnalysis(data) {
         analysisData = data;
+        mistakes = collectMistakes();
+        activePly = 0;
+        ensureGrowthUI();
         const body = $('rvAnalysisBody');
         if (body) body.style.display = '';
         const btn = $('btnAnalyze');
@@ -18849,6 +20262,7 @@
         renderAnalysisSummary();
         drawAnalysisChart();
         renderMoveList();
+        syncMistakes();
       }
 
       function renderAnalysisSummary() {
@@ -18944,16 +20358,25 @@
       }
 
       function setupAnalysis() {
-        if (!ctx.review || !ctx.alive) return;
+        if (!ctx.alive) return;
         const card = $('rvAnalysisCard');
-        if (!global.FEATURES || !global.FEATURES.isOn('analysis')) {
+        const featureOn = !!(global.FEATURES
+          && typeof global.FEATURES.isOn === 'function'
+          && global.FEATURES.isOn('analysis'));
+        // 仍只在 FEATURE_ANALYSIS 且浏览器引擎可用时显示分析 / 关键手 UI
+        if (!featureOn || !engineReady()) {
           if (card) card.style.display = 'none';
           return;
         }
+        if (!ctx.review) return;
         if (card) card.style.display = '';
         if (analysisInit) return;
         analysisInit = true;
+        ensureGrowthUI();
         on($('btnAnalyze'), 'click', runAnalysis);
+        bindMistakeUI();
+        on(global, 'resize', scheduleArrowRedraw);
+        on(global, 'orientationchange', scheduleArrowRedraw);
         loadCachedAnalysis();
       }
 
@@ -18964,12 +20387,17 @@
     return {
       setupAnalysis,
       drawAnalysisChart,
+      syncMistakes,
+      refreshBoardArrows,
       get analysisData() { return analysisData; },
     };
   }
 
-  global.ReviewAnalysis = { init };
-})(window);
+  global.ReviewAnalysis = {
+    init,
+    _pure: { filterFindings, formatLoss, parseUsiSquares, TAG_TEXT, KEY_TAGS },
+  };
+})(typeof window !== 'undefined' ? window : global);
 
 /* ==== js/review-palette.js ==== */
 /**
@@ -19542,6 +20970,8 @@
         <div id="rvAnalysisBody" style="display:none;">
           <canvas class="rv-analysis-chart" id="rvEvalChart" aria-label="评估曲线"></canvas>
           <div class="rv-analysis-summary" id="rvAnalysisSummary"></div>
+          <!-- 复盘成长 A1：关键手 / 问题手（由 review-analysis.js 在特征开启且引擎可用时填充） -->
+          <div class="rv-growth" id="rvGrowth"></div>
           <div class="rv-analysis-hint">评估在浏览器本地完成；仅分析已结束棋谱，不提供实时支招。</div>
         </div>
       </div>
@@ -19804,9 +21234,14 @@
         esc,
         recordId,
         on,
+        navigate,
+        formatMove,
         get cursor() { return cursor; },
         get review() { return review; },
         get alive() { return alive; },
+        get positions() { return positions; },
+        get viewpoint() { return viewpoint; },
+        get freeMode() { return freeMode; },
       });
 
       async function load() {
@@ -20100,6 +21535,7 @@
         renderAnnotations();
         renderVariations();
         if (reviewAnalysis.analysisData) reviewAnalysis.drawAnalysisChart();
+        if (typeof reviewAnalysis.syncMistakes === 'function') reviewAnalysis.syncMistakes();
       }
 
       function renderMoveList() {
@@ -20399,6 +21835,7 @@
       on($('rvDisplayMode'), 'change', (e) => {
         displayMode = e.target.value;
         renderMoveList();
+        if (typeof reviewAnalysis.syncMistakes === 'function') reviewAnalysis.syncMistakes();
       });
 
       // 书签
@@ -20521,6 +21958,8 @@
         freeMode = true;
         $('btnFreePlace').classList.add('active');
         $('btnUndoFree').style.display = 'inline-block';
+        // 自由摆放时盘面不再是棋谱局面：收起问题手箭头与高亮
+        if (typeof reviewAnalysis.syncMistakes === 'function') reviewAnalysis.syncMistakes();
         toast('自由摆放已开启：可移动棋子 / 从驹台放入 / 双击升变；再次点击「自由摆放」退出（翻页会丢弃改动）');
       }
 
@@ -21765,6 +23204,7 @@ function currentViewpoint() {
 function playerMeta(p) {
   if (!p) return '';
   const parts = [];
+  if (p.rank && p.rank.label) parts.push(String(p.rank.label));
   if (p.level != null) parts.push(`Lv.${p.level}`);
   if (p.rating != null) parts.push(`ELO ${p.rating}`);
   const meta = parts.join(' · ');
@@ -23210,6 +24650,10 @@ function showResult(st) {
           // ⚠️ 2026-10-02 体验修复：终局也必须渲染一次——胜负横幅在 render() 内，
           // 此前直接 return 导致「进入感想战」吞掉了正式结果呈现（只剩一闪而过的 toast）。
           views.render(state);
+          // 升段/定级演出：只认服务端随终局 state 下发的本局结果；同一局重推/刷新不重播
+          if (global.RankUI && typeof global.RankUI.maybeCelebrate === 'function') {
+            global.RankUI.maybeCelebrate(state, mySeat);
+          }
           return;
         }
         if (global.PlayDemo.isActive()) global.PlayDemo.exit();

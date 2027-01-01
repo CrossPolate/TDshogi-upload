@@ -13,7 +13,7 @@
  * ⚠️ 迁移只负责结构与索引；不写业务数据。业务回填放到各自模块的幂等函数里。
  */
 
-const CURRENT_VERSION = 6;
+const CURRENT_VERSION = 7;
 
 const MIGRATIONS = [
   {
@@ -211,6 +211,33 @@ const MIGRATIONS = [
       const cols = new Set(db.prepare('PRAGMA table_info(seasons)').all().map((c) => c.name));
       if (!cols.has('status')) db.exec("ALTER TABLE seasons ADD COLUMN status TEXT NOT NULL DEFAULT 'open'");
       if (!cols.has('closedAt')) db.exec('ALTER TABLE seasons ADD COLUMN closedAt INTEGER');
+    },
+  },
+  {
+    version: 7,
+    name: 'study-shared-board',
+    up(db) {
+      // 研究收藏 → 异步共享研究板：描述、邀请码、条目作者与评论表。
+      // 条件式补列，保证旧库（v6 或更早）平滑升级且可重复执行。
+      const studyCols = new Set(db.prepare('PRAGMA table_info(studies)').all().map((c) => c.name));
+      if (!studyCols.has('description')) db.exec('ALTER TABLE studies ADD COLUMN description TEXT');
+      if (!studyCols.has('inviteCode')) db.exec('ALTER TABLE studies ADD COLUMN inviteCode TEXT');
+      const itemCols = new Set(db.prepare('PRAGMA table_info(study_items)').all().map((c) => c.name));
+      if (!itemCols.has('addedBy')) db.exec('ALTER TABLE study_items ADD COLUMN addedBy TEXT');
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS study_comments (
+          id        TEXT PRIMARY KEY,
+          studyId   TEXT NOT NULL,
+          recordId  TEXT,
+          ply       INTEGER NOT NULL DEFAULT 0,
+          authorId  TEXT NOT NULL,
+          body      TEXT NOT NULL,
+          createdAt INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_study_comments_study ON study_comments(studyId, createdAt);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_studies_invite
+          ON studies(inviteCode) WHERE inviteCode IS NOT NULL AND inviteCode <> '';
+      `);
     },
   },
 ];

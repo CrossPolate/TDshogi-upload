@@ -62,13 +62,15 @@
 
   function render(data, playerId) {
     const badge = data.isAccount ? '🔐 账号' : '👤 游客';
+    const rankBadge = global.RankUI && typeof global.RankUI.badgeHtml === 'function'
+      ? global.RankUI.badgeHtml(data.rank, { small: true }) : '';
     const dots = (data.recent || []).map((r) =>
       r === 'win' ? '<span class="hc-dot win">●</span>'
         : r === 'loss' ? '<span class="hc-dot loss">●</span>'
           : '<span class="hc-dot draw">●</span>'
     ).join('') || '<span style="color:var(--text-dim);font-size:11px;">暂无对局</span>';
     const rows = [];
-    rows.push(`<div class="hc-row"><span class="hc-name">${esc(data.name)}${data.title ? `（${esc(data.title)}）` : ''}</span><span class="hc-badge">${badge}</span></div>`);
+    rows.push(`<div class="hc-row"><span class="hc-name">${esc(data.name)}${rankBadge ? ` ${rankBadge}` : ''}${data.title ? `（${esc(data.title)}）` : ''}</span><span class="hc-badge">${badge}</span></div>`);
     rows.push(`<div class="hc-row stats"><span>Lv.${data.level ?? 0} · ELO <b>${data.rating}</b></span><span>${data.games} 局</span><span>胜率 <b>${data.winRate}%</b></span></div>`);
     if (data.style) rows.push(`<div class="hc-row"><span>⚔️ 棋风</span><span style="color:var(--gold-light);">${esc(data.style)}</span></div>`);
     if (data.createdAt) rows.push(`<div class="hc-row"><span>📅 注册于</span><span>${I18N.fmtDate(data.createdAt)}</span></div>`);

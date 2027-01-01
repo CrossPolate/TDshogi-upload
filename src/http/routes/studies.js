@@ -1,6 +1,11 @@
 'use strict';
 
-/** routes/studies.js — 开局统计（1.9，受 FEATURE_STUDIES 保护）。 */
+/**
+ * routes/studies.js — 开局统计 + 异步共享研究板（1.9，受 FEATURE_STUDIES 保护）。
+ *
+ * 权限口径全部在 src/studies/index.js；本文件只做账号身份解析、HTTP 状态映射
+ * 与 detail 条目的棋谱摘要 enrichment（按查看者 canView 过滤私有棋谱）。
+ */
 const features = require('../../features');
 const studies = require('../../studies');
 const rateLimit = require('../../ratelimit');
@@ -10,12 +15,31 @@ const records = require('../../records');
 module.exports = function registerStudies(app) {
   const gate = (res) => {
     if (!features.isOn('studies')) {
-      res.status(501).json({ ok: false, code: 'FEATURE_DISABLED', error: '开局统计尚未开放' });
+      res.status(501).json({ ok: false, code: 'FEATURE_DISABLED', error: '研究功能尚未开放' });
       return false;
     }
     return true;
   };
 
+  /** 邀请码来源：GET 用 query；POST 用 body（兼容 query / x-study-invite）。 */
+  const inviteOf = (req) => {
+    const b = req.body || {};
+    const q = req.query || {};
+    const h = req.headers || {};
+    const v = b.invite != null ? b.invite : (q.invite != null ? q.invite : h['x-study-invite']);
+    return v == null ? '' : String(v);
+  };
+
+  const fail = (res, r) => {
+    const code = r && r.code;
+    let status = 400;
+    if (code === 'FORBIDDEN') status = 403;
+    else if (code === 'AUTH') status = 401;
+    else if (code === 'NO_STUDY' || code === 'NO_RECORD' || code === 'NO_ITEM' || code === 'NO_COMMENT') status = 404;
+    return res.status(status).json({ ok: false, code: code || 'ERROR', error: (r && r.error) || '请求失败' });
+  };
+
+  // ---- 开局统计（只读，保留旧行为） ----
   app.get('/api/studies/openings', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
@@ -23,6 +47,7 @@ module.exports = function registerStudies(app) {
     res.json({ ok: true, ...studies.openingStats({ limit }) });
   });
 
+  // ---- 研究列表：自己的 + 公开的（私有无邀请码不会出现在列表） ----
   app.get('/api/studies', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
@@ -30,59 +55,141 @@ module.exports = function registerStudies(app) {
     res.json({ ok: true, studies: studies.list(actor) });
   });
 
+  // ---- 新建研究 ----
   app.post('/api/studies', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
     const actor = resolveAccount(req);
     if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
-    const r = studies.create(actor, req.body || {});
-    if (!r.ok) return res.status(400).json(r);
+    const body = req.body || {};
+    const r = studies.create(actor, {
+      title: body.title,
+      description: body.description,
+      visibility: body.visibility,
+    });
+    if (!r.ok) return fail(res, r);
     res.json(r);
   });
 
+  // ---- 详情：owner / 公开 / 持有效 invite 的查看者 ----
   app.get('/api/studies/:id', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
     const actor = resolveAccount(req);
-    const r = studies.detail(req.params.id, actor);
-    if (!r.ok) return res.status(r.code === 'FORBIDDEN' ? 403 : 404).json(r);
+    const r = studies.detail(req.params.id, actor, inviteOf(req));
+    if (!r.ok) return fail(res, r);
     r.items = (r.items || []).map((it) => {
       const rec = records.getRecord(it.recordId);
+      if (!rec) return { ...it, record: null };
+      // 查看者无权访问的私有棋谱：只给不可用占位，绝不返回标题 / 内容 / 棋谱摘要。
+      if (!records.canView(rec, { playerId: actor })) {
+        return { ...it, record: null, recordHidden: true };
+      }
       return {
         ...it,
-        record: rec ? { id: rec.id, names: rec.names, result: rec.result, moveCount: (rec.moves || []).length } : null,
+        record: {
+          id: rec.id,
+          names: rec.names,
+          result: rec.result,
+          moveCount: (rec.moves || []).length,
+        },
       };
     });
     res.json(r);
   });
 
+  // ---- owner 编辑标题 / 描述 / 可见性 ----
+  app.patch('/api/studies/:id', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!gate(res)) return;
+    const actor = resolveAccount(req);
+    if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
+    const body = req.body || {};
+    const r = studies.update(actor, req.params.id, {
+      title: body.title,
+      description: body.description,
+      visibility: body.visibility,
+    });
+    if (!r.ok) return fail(res, r);
+    res.json(r);
+  });
+
+  // ---- owner 轮换邀请码（旧码立即失效） ----
+  app.post('/api/studies/:id/invite/rotate', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!gate(res)) return;
+    const actor = resolveAccount(req);
+    if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
+    const r = studies.rotateInvite(actor, req.params.id);
+    if (!r.ok) return fail(res, r);
+    res.json(r);
+  });
+
+  // ---- 添加条目：owner 旧行为；受邀者需 invite + records.canView ----
   app.post('/api/studies/:id/items', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
     const actor = resolveAccount(req);
     if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
-    const r = studies.addItem(actor, req.params.id, req.body || {});
-    if (!r.ok) return res.status(400).json(r);
+    const body = req.body || {};
+    const r = studies.addItem(actor, req.params.id, {
+      recordId: body.recordId,
+      ply: body.ply,
+      note: body.note,
+      invite: inviteOf(req),
+    });
+    if (!r.ok) return fail(res, r);
     res.json(r);
   });
 
+  // ---- 删除条目：owner 任意；受邀者仅自己 addedBy ----
   app.delete('/api/studies/:id/items/:recordId', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
     const actor = resolveAccount(req);
     if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
-    const r = studies.removeItem(actor, req.params.id, req.params.recordId, req.query.ply || 0);
-    if (!r.ok) return res.status(400).json(r);
+    const body = req.body || {};
+    const ply = req.query.ply != null ? req.query.ply : (body.ply || 0);
+    const r = studies.removeItem(actor, req.params.id, req.params.recordId, ply);
+    if (!r.ok) return fail(res, r);
     res.json(r);
   });
 
+  // ---- 评论：可看研究且已登录 ----
+  app.post('/api/studies/:id/comments', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!gate(res)) return;
+    const actor = resolveAccount(req);
+    if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
+    const body = req.body || {};
+    const r = studies.addComment(actor, req.params.id, {
+      body: body.body,
+      recordId: body.recordId,
+      ply: body.ply,
+      invite: inviteOf(req),
+    });
+    if (!r.ok) return fail(res, r);
+    res.json(r);
+  });
+
+  app.delete('/api/studies/:id/comments/:commentId', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!gate(res)) return;
+    const actor = resolveAccount(req);
+    if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
+    const r = studies.removeComment(actor, req.params.id, req.params.commentId);
+    if (!r.ok) return fail(res, r);
+    res.json(r);
+  });
+
+  // ---- 删除研究：仅 owner ----
   app.delete('/api/studies/:id', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!gate(res)) return;
     const actor = resolveAccount(req);
     if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
     const r = studies.remove(actor, req.params.id);
-    if (!r.ok) return res.status(400).json(r);
+    if (!r.ok) return fail(res, r);
     res.json(r);
   });
 };

@@ -14,6 +14,7 @@
 const { readJson, asTable, writeJson } = require('./storage');
 const auth = require('./auth');
 const log = require('./logger');
+const ranks = require('./ranks');
 
 const START_RATING = 1500;
 const K = 32;
@@ -44,6 +45,10 @@ function defaultRating() {
     points: 0,    // 积分（F1）：与 ELO 独立，每完成一局 +1
     exp: 0,       // 等级经验（PLAN §K7）
     level: 0,     // 等级（由 exp 推导，冗余存储便于查询/编辑）
+    // 站内段位（ranks.js）：未满定级场次时保持空值，不参与 ELO/匹配
+    rankKey: null,
+    rankHighestKey: null,
+    rankProtect: 0,
     // 分时制评级（惰性创建；老数据没有也不影响总评级）
     categories: {},
     // 历史采样点（供个人页 ELO 走势图）：[{t, rating}]
@@ -169,6 +174,9 @@ function applyGameResult(playerA, playerB, winner, opts = {}) {
 
   const rA = a.rating;
   const rB = b.rating;
+  // 段位结算需要知道本局前的局数（完成第 10 场即定级）；先记下，别被下面的 games++ 吃掉
+  const gamesBeforeA = a.games;
+  const gamesBeforeB = b.games;
   const scoreA = winner === 'b' ? 1 : winner === '-' ? 0.5 : 0;
 
   const eA = expectedScore(rA, rB);
@@ -203,6 +211,10 @@ function applyGameResult(playerA, playerB, winner, opts = {}) {
   cb.history.push({ t: now, rating: cb.rating });
   trimHistory(ca); trimHistory(cb);
 
+  // 站内段位：只依赖总 ELO 与有效对局数，结果写回 a/b 并随结算返回给房间推送
+  const rankA = ranks.settle(a, { oldRating: rA, elo: a.rating, gamesBefore: gamesBeforeA, now });
+  const rankB = ranks.settle(b, { oldRating: rB, elo: b.rating, gamesBefore: gamesBeforeB, now });
+
   persist();
   return {
     deltaA: a.rating - rA,
@@ -210,6 +222,7 @@ function applyGameResult(playerA, playerB, winner, opts = {}) {
     category,
     deltaCategoryA: ca.rating - crA,
     deltaCategoryB: cb.rating - crB,
+    ranks: { b: rankA, w: rankB },
   };
 }
 
@@ -246,13 +259,16 @@ function leaderboard(playerId, limit = 10, category = 'overall') {
   const entries = Object.entries(ratings)
     .map(([id, r]) => ({ id, r, c: pick(r) }))
     .filter(({ c }) => c && c.games > 0)
-    .map(({ id, c }) => ({
+    .map(({ id, r, c }) => ({
       id,
       rating: c.rating,
       games: c.games,
       wins: c.wins,
       losses: c.losses,
       draws: c.draws,
+      // 段位按总 ELO 定义；分时制榜单的顺序由分时 ELO 决定，不混放总段位以免误导
+      // ⚠️ 不用 `rank`：leaderboard 的 self 用 `rank` 表示名次，沿用旧字段避免冲突
+      rankInfo: category === 'overall' ? ranks.view(r) : null,
     }))
     // 确定性 tiebreak：rating↓ → games↓ → wins↓ → id↑（否则同分名次随对象键序漂移、不稳定）
     .sort((x, y) => y.rating - x.rating || y.games - x.games || y.wins - x.wins
@@ -423,6 +439,7 @@ function profile(playerId) {
     winRate,
     exp: r.exp || 0,
     level: levelFromExp(r.exp || 0),
+    rank: ranks.view(r),
     history: r.history.slice(-50),
     categories: Object.fromEntries(Object.entries(CATEGORIES).map(([key, def]) => {
       const c = (r.categories && r.categories[key]) || defaultCategory();

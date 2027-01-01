@@ -955,6 +955,10 @@
           // ⚠️ 2026-10-02 体验修复：终局也必须渲染一次——胜负横幅在 render() 内，
           // 此前直接 return 导致「进入感想战」吞掉了正式结果呈现（只剩一闪而过的 toast）。
           views.render(state);
+          // 升段/定级演出：只认服务端随终局 state 下发的本局结果；同一局重推/刷新不重播
+          if (global.RankUI && typeof global.RankUI.maybeCelebrate === 'function') {
+            global.RankUI.maybeCelebrate(state, mySeat);
+          }
           return;
         }
         if (global.PlayDemo.isActive()) global.PlayDemo.exit();

@@ -230,7 +230,9 @@ module.exports = function applyGameplay(X) {
       };
       // ELO 结算（仅 rated 房间）
       if (room.rated && b && w && game.result) {
-        safe(() => ratings.applyGameResult(b.playerId, w.playerId, game.result, { timeControl: room.timeControl }), 'ELO 结算');
+        const eloResult = safe(() => ratings.applyGameResult(b.playerId, w.playerId, game.result, { timeControl: room.timeControl }), 'ELO 结算');
+        // 段位结果挂在房间上，随终局 state 下发给客户端（升段动画只认服务端权威结果）
+        if (eloResult && eloResult.ranks) room.rankChanges = eloResult.ranks;
       }
       // 对局经验（PLAN §K7）：完成一局双方 +1（含赛事对局；离开/断线判负同样算完成）
       try {
@@ -300,6 +302,7 @@ module.exports = function applyGameplay(X) {
           winnerId,
           recordId: record ? record.id : null,
           names: [b ? b.name : '先手', w ? w.name : '後手'],
+          rankChanges: room.rankChanges || null,
         },
       }), 'game_over 广播');
       safe(() => this._pushState(room), '终局 state 推送');
@@ -341,6 +344,7 @@ module.exports = function applyGameplay(X) {
         room.gameStartedAt = Date.now(); // P3：本局起点（durationSec 用，避免算成整个房龄）
         room.emptySince = null;
         room.recordId = null;
+        room.rankChanges = null;
         room.moveTimes = [];
         room.demo = null; // 再来一局：退出感想战，清空推演
         room.rematchVotes = {};

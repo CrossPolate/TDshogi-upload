@@ -1,8 +1,9 @@
 /**
  * practice.js — 同屏双人练习棋盘（View: `practice`，路由 `/practice` 与 `/practice.html`）
  *
- * 定位：没有对手时两个人共用一块屏幕，按标准将棋规则轮流走子。与在线评级**完全隔离**：
- *   - 不登录、不建房间、不匹配、不记战绩、不计分、不存棋谱、不调用 AI；
+ * 定位：没有对手时两个人共用一块屏幕，按标准将棋规则轮流走子；也可切到「挑战本地 AI」，
+ * 由本机 Web Worker 中的 Fairy-Stockfish WASM 选点（不计分）。与在线评级**完全隔离**：
+ *   - 不登录、不建房间、不匹配、不记战绩、不计分、不存棋谱；AI 只在浏览器本机运行；
  *   - 走法全部交给服务端规则引擎（`src/game.js`）判定：`POST /api/practice/state`
  *     重演着法返回局面 + 当前手番的合法落点；`POST /api/practice/move` 提交一手。
  *   - 服务端无持久状态：客户端持有服务端返回的着法序列 `moves` 与各步局面快照；
@@ -41,11 +42,12 @@
   };
 
   /** 动态文案查词典（I18N 未加载时原样返回，保证页面可用） */
-  function tr(text) {
+  function tr(text, vars) {
     try {
-      if (global.I18N && typeof global.I18N.t === 'function') return global.I18N.t(text);
+      if (global.I18N && typeof global.I18N.t === 'function') return global.I18N.t(text, vars);
     } catch (_) { /* 翻译失败不影响练习 */ }
-    return text;
+    if (!vars) return text;
+    return String(text).replace(/\{(\w+)\}/g, (m, k) => (vars[k] == null ? m : String(vars[k])));
   }
 
   function escapeHtml(value) {
@@ -110,7 +112,7 @@
     ${S.head({
       mode: 'practice',
       title: '练习棋盘',
-      subtitle: '同屏双人 · 标准将棋 · 不登录、不记战绩、不计分',
+      subtitle: '双人同屏或本地 AI 对弈 · 不登录、不记战绩、不计分',
       extra: '<div class="practice-turn" id="practiceTurn" role="status" aria-live="polite" data-turn="">正在准备棋盘…</div>',
     })}
     <div class="stage-layout">
@@ -130,6 +132,29 @@
           }),
         })}
         ${S.dock(`
+          <div class="practice-modes" role="group" aria-label="练习模式">
+            <button class="btn btn-ghost btn-sm practice-mode-btn active" data-practice-mode="duo" type="button" aria-pressed="true">双人同屏</button>
+            <button class="btn btn-ghost btn-sm practice-mode-btn" data-practice-mode="ai" type="button" aria-pressed="false">挑战本地 AI</button>
+          </div>
+          <div class="practice-ai-bar" id="practiceAiBar" hidden>
+            <label class="practice-ai-field" for="practiceAiLevel">难度
+              <select class="select practice-ai-select" id="practiceAiLevel">
+                <option value="novice">入门</option>
+                <option value="easy">初级</option>
+                <option value="normal">中级</option>
+                <option value="hard">高级</option>
+              </select>
+            </label>
+            <label class="practice-ai-field" for="practiceAiSide">执子
+              <select class="select practice-ai-select" id="practiceAiSide">
+                <option value="b">先手</option>
+                <option value="w">后手</option>
+              </select>
+            </label>
+            <button class="btn btn-ghost btn-sm practice-btn" id="practiceHint" type="button" disabled>提示</button>
+            <button class="btn btn-ghost btn-sm practice-btn practice-retry" id="practiceAiRetry" type="button" hidden>AI 重试</button>
+            <span class="practice-ai-note">本地引擎 · 不计分</span>
+          </div>
           <div class="stage-actions practice-controls" role="group" aria-label="练习操作">
             <button class="btn btn-ghost btn-sm practice-btn" id="practiceUndo" type="button" disabled>悔棋</button>
             <button class="btn btn-ghost btn-sm practice-btn" id="practiceRestart" type="button" disabled>重新开始</button>
@@ -162,7 +187,7 @@
           listClass: 'practice-moves', className: 'practice-record', labelledBy: 'practiceMovesTitle',
           headExtra: '<span class="stage-panel-hint">USI</span>',
         })}
-        <p class="stage-note">同屏双人轮流走子：点击棋子再点合法落点，持驹可打入；可悔棋、重新开始或翻转棋盘。练习局不登录、不记战绩、不计分、不保存棋谱，也不会匹配对手或调用 AI。</p>
+        <p class="stage-note">双人同屏时双方轮流走子；切到「挑战本地 AI」后你只走自己的一方，可选入门到高级、点「提示」参考一步，悔棋会一次退回你和 AI 各一手。AI 只在本机浏览器运行，练习局不登录、不记战绩、不计分、不保存棋谱，不参与匹配和排名。</p>
       </aside>
     </div>
   </main>`;
@@ -184,12 +209,52 @@
       let pendingPromotion = null;   // { usiMove, usiPromote }
       let requestSeq = 0;            // 状态请求序号：旧响应不覆盖新状态
       const snapshots = new Map();   // moveCount → 服务端 state（悔棋/重开用）
+      // ---- 本地 AI 陪练（practice-ai.js；全在本机浏览器运行，不写库/不计分） ----
+      let practiceMode = 'duo';      // 'duo' 同屏双人 | 'ai' 挑战本地 AI
+      let humanSide = 'b';           // AI 模式下玩家执子
+      let aiEpoch = 0;               // 每次重开/悔棋/切模式递增，作废旧异步 AI 结果
+      let aiTimer = null;
+      let aiError = '';
+      let aiRetryReady = false;
+      let engineHost = null;
 
       // ---------- 小工具 ----------
       function on(el, ev, fn) {
         if (!el || !el.addEventListener) return;
         el.addEventListener(ev, fn);
         teardown.push(() => { try { el.removeEventListener(ev, fn); } catch (_) { /* 忽略 */ } });
+      }
+
+      function aiSide() {
+        return global.PracticeAI ? global.PracticeAI.other(humanSide) : (humanSide === 'b' ? 'w' : 'b');
+      }
+
+      function sideLabel(color) {
+        if (practiceMode !== 'ai') return tr(SIDE_LABEL[color]);
+        const who = color === humanSide ? tr('你') : tr('本地 AI');
+        return `${who} · ${tr(SIDE_LABEL[color])}`;
+      }
+
+      function currentAiLevelKey() {
+        const el = $('practiceAiLevel');
+        return (el && el.value) || 'novice';
+      }
+
+      function clearAiTimer() {
+        if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+      }
+
+      function getEngine() {
+        if (!engineHost) {
+          if (!global.PracticeAI || typeof global.PracticeAI.createEngine !== 'function') {
+            throw new Error(tr('当前浏览器不支持本地 AI 引擎'));
+          }
+          engineHost = global.PracticeAI.createEngine(global);
+          teardown.push(() => {
+            if (engineHost) { try { engineHost.destroy(); } catch (_) { /* 已销毁 */ } engineHost = null; }
+          });
+        }
+        return engineHost;
       }
 
       /**
@@ -267,7 +332,7 @@
         fb.setCheck(state.checkSquares || []);
         fb.setLegalTargets(state.legalTargetsBySq || {});
         fb.setTurn(state.turn);
-        fb.setInteractive(!busy && !state.result);
+        fb.setInteractive(!busy && !state.result && (practiceMode !== 'ai' || state.turn === humanSide));
         fb.render();
       }
 
@@ -305,8 +370,8 @@
         const bottomEl = $('practiceBottom');
         if (topEl) topEl.dataset.color = topColor;
         if (bottomEl) bottomEl.dataset.color = bottomColor;
-        if ($('practiceTopLabel')) $('practiceTopLabel').textContent = tr(SIDE_LABEL[topColor]);
-        if ($('practiceBottomLabel')) $('practiceBottomLabel').textContent = tr(SIDE_LABEL[bottomColor]);
+        if ($('practiceTopLabel')) $('practiceTopLabel').textContent = sideLabel(topColor);
+        if ($('practiceBottomLabel')) $('practiceBottomLabel').textContent = sideLabel(bottomColor);
         const activeColor = state && !state.result ? state.turn : null;
         if (topEl) {
           topEl.classList.toggle('practice-player--active', activeColor === topColor);
@@ -384,18 +449,50 @@
 
         // 操作按钮
         const undoBtn = $('practiceUndo');
-        if (undoBtn) undoBtn.disabled = !state || busy || !state.moveCount;
+        if (undoBtn) {
+          let canUndo = false;
+          if (state && !busy) {
+            if (practiceMode === 'ai' && global.PracticeAI) {
+              canUndo = global.PracticeAI.undoPointer(state, humanSide, 'ai') !== null;
+            } else {
+              canUndo = !!state.moveCount;
+            }
+          }
+          undoBtn.disabled = !canUndo;
+        }
         const restartBtn = $('practiceRestart');
         if (restartBtn) restartBtn.disabled = !state || busy;
         if (flipBtn) flipBtn.disabled = !state || busy;
         const againBtn = $('practiceAgain');
         if (againBtn) againBtn.disabled = busy;
+        // 模式切换、AI 控件
+        document.querySelectorAll('[data-practice-mode]').forEach((btn) => {
+          const active = btn.getAttribute('data-practice-mode') === practiceMode;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+          btn.disabled = !state || busy;
+        });
+        const aiBar = $('practiceAiBar');
+        if (aiBar) aiBar.hidden = practiceMode !== 'ai';
+        const levelSel = $('practiceAiLevel');
+        if (levelSel) levelSel.disabled = busy;
+        const sideSel = $('practiceAiSide');
+        if (sideSel) {
+          sideSel.disabled = busy;
+          if (sideSel.value !== humanSide) sideSel.value = humanSide;
+        }
+        const hintBtn = $('practiceHint');
+        if (hintBtn) hintBtn.disabled = !(practiceMode === 'ai' && state && !state.result && !busy && state.turn === humanSide);
+        const retryBtn = $('practiceAiRetry');
+        if (retryBtn) retryBtn.hidden = !(practiceMode === 'ai' && aiRetryReady && !busy);
 
         // 状态行（未显式传消息时按局面推导）
         if (o.message) setStatus(o.message, !!o.error);
         else if (!state) setStatus(tr('正在准备棋盘…'), false);
         else if (state.result) setStatus(tr('对局结束，可悔棋或重新开始。'), false);
         else if (state.check) setStatus(tr('王手！请应将。'), false);
+        else if (practiceMode === 'ai' && state.turn === aiSide()) setStatus(tr('等待本地 AI 走子…'), false);
+        else if (practiceMode === 'ai') setStatus(tr('轮到你走子；需要参考可点「提示」。'), false);
         else setStatus(tr('点击棋子选择走法；点持驹可打入。'), false);
       }
 
@@ -430,6 +527,8 @@
             A.showCutin({ type: 'promote', charId: moverChar.id });
           }
         }
+        // AI 模式：轮到我方（人类）走时冻结交互；若轮到 AI，由 scheduleAiMove 自动落子
+        if (alive) scheduleAiMove();
       }
 
       /** 首次加载 / 兜底重新拉取：从初始局面取一份服务端快照 */
@@ -538,33 +637,52 @@
       // ---------- 悔棋 / 重开 / 翻转 ----------
       function undo() {
         if (!alive || busy || !state || !state.moveCount) return;
+        let targetCount;
+        if (practiceMode === 'ai' && global.PracticeAI) {
+          targetCount = global.PracticeAI.undoPointer(state, humanSide, 'ai');
+          if (targetCount === null) return;
+        } else {
+          targetCount = state.moveCount - 1;
+        }
+        // 作废在途/排队中的 AI 结果，避免悔棋后旧思考结果落回来
+        aiEpoch += 1;
+        clearAiTimer();
+        aiError = '';
+        aiRetryReady = false;
         pendingPromotion = null;
         hidePromotion();
-        const targetCount = state.moveCount - 1;
+        const message = practiceMode === 'ai' ? tr('已悔棋，轮到你重新考虑。') : tr('已悔棋。');
         const cached = snapshots.get(targetCount);
         if (cached) {
           // 快照来自服务端先前返回的局面：直接回退，零网络、零重演。
           for (const k of Array.from(snapshots.keys())) {
             if (k > targetCount) snapshots.delete(k);
           }
-          applyState(cached, { message: tr('已悔棋。') });
+          applyState(cached, { message });
           return;
         }
         // 兜底（理论上不会发生：每一手都存了快照）——请服务端按前缀重建。
-        requestState(state.moves.slice(0, -1), tr('已悔棋。'));
+        requestState(state.moves.slice(0, targetCount), message);
       }
 
       function restart() {
         if (!alive || busy) return;
+        aiEpoch += 1;
+        clearAiTimer();
+        aiError = '';
+        aiRetryReady = false;
         pendingPromotion = null;
         hidePromotion();
         const initial = snapshots.get(0);
+        const message = practiceMode === 'ai'
+          ? tr('已重新开始，你执{side}。', { side: tr(SIDE_LABEL[humanSide]) })
+          : tr('已重新开始，轮到先手行棋。');
         if (initial) {
           snapshots.clear();
-          applyState(initial, { message: tr('已重新开始，轮到先手行棋。') });
+          applyState(initial, { message });
           return;
         }
-        requestState([], tr('已重新开始，轮到先手行棋。'));
+        requestState([], message);
       }
 
       function flip() {
@@ -580,6 +698,83 @@
         renderChrome();
       }
 
+      // ---------- 本地 AI 陪练（单机 WASM；服务端只做规则校验） ----------
+      function scheduleAiMove(delay = 260) {
+        if (!alive || practiceMode !== 'ai' || !state || state.result || busy) return;
+        if (state.turn !== aiSide()) return;
+        const epoch = ++aiEpoch;
+        clearAiTimer();
+        aiTimer = setTimeout(() => {
+          aiTimer = null;
+          runAiMove(epoch);
+        }, delay);
+      }
+
+      async function runAiMove(epoch) {
+        if (!alive || epoch !== aiEpoch || practiceMode !== 'ai' || busy || !state || state.result) return;
+        if (state.turn !== aiSide()) return;
+        const snap = { moves: state.moves.slice(), moveCount: state.moveCount, turn: state.turn };
+        busy = true;
+        aiError = '';
+        aiRetryReady = false;
+        if (fb) fb.setInteractive(false);
+        renderChrome({ message: tr('本地 AI 思考中…') });
+        try {
+          const host = getEngine();
+          const levelKey = currentAiLevelKey();
+          const usi = await host.bestMove(snap.moves, levelKey);
+          if (!alive || epoch !== aiEpoch) return;
+          const data = await post('/move', { moves: snap.moves, usi });
+          if (!alive || epoch !== aiEpoch) return;
+          busy = false;
+          applyState(data.state);
+        } catch (err) {
+          if (!alive || epoch !== aiEpoch) return;
+          busy = false;
+          aiError = (err && err.message) || tr('本地 AI 暂时无法走子');
+          aiRetryReady = true;
+          paintBoard();
+          renderChrome({ message: tr('本地 AI 暂时无法走子：{msg}', { msg: aiError }), error: true });
+        }
+      }
+
+      async function requestHint() {
+        if (!alive || busy || practiceMode !== 'ai' || !state || state.result) return;
+        if (state.turn !== humanSide) return;
+        const epoch = aiEpoch;
+        const moves = state.moves.slice();
+        busy = true;
+        if (fb) fb.setInteractive(false);
+        renderChrome({ message: tr('正在计算提示…') });
+        try {
+          const usi = await getEngine().bestMove(moves, currentAiLevelKey());
+          if (!alive || epoch !== aiEpoch) return;
+          busy = false;
+          paintBoard();
+          renderChrome({ message: tr('提示：推荐着法 {m}（本地引擎建议，可自行决定）', { m: usi }), error: false });
+        } catch (err) {
+          if (!alive || epoch !== aiEpoch) return;
+          busy = false;
+          paintBoard();
+          renderChrome({ message: (err && err.message) || tr('提示计算失败，请稍后再试'), error: true });
+        }
+      }
+
+      function setPracticeMode(next) {
+        const m = next === 'ai' ? 'ai' : 'duo';
+        if (!alive || busy || !state || m === practiceMode) return;
+        practiceMode = m;
+        aiError = '';
+        aiRetryReady = false;
+        if (m === 'ai') {
+          const sideEl = $('practiceAiSide');
+          humanSide = sideEl && sideEl.value === 'w' ? 'w' : 'b';
+          viewpoint = humanSide;
+          if (fb) fb.setViewpoint(viewpoint);
+        }
+        restart();
+      }
+
       // ---------- 事件绑定 + 启动 ----------
       on($('practiceUndo'), 'click', () => undo());
       on($('practiceRestart'), 'click', () => restart());
@@ -589,6 +784,25 @@
       on($('practicePromoteYes'), 'click', () => choosePromotion(true));
       on($('practicePromoteNo'), 'click', () => choosePromotion(false));
       on($('practicePromoteCancel'), 'click', () => cancelPromotion());
+      document.querySelectorAll('[data-practice-mode]').forEach((btn) => {
+        on(btn, 'click', () => setPracticeMode(btn.getAttribute('data-practice-mode')));
+      });
+      on($('practiceHint'), 'click', () => requestHint());
+      on($('practiceAiRetry'), 'click', () => {
+        if (busy || practiceMode !== 'ai' || !state || state.result) return;
+        aiRetryReady = false;
+        scheduleAiMove(30);
+      });
+      on($('practiceAiSide'), 'change', () => {
+        if (busy || practiceMode !== 'ai' || !state) return;
+        const sideEl = $('practiceAiSide');
+        const next = sideEl && sideEl.value === 'w' ? 'w' : 'b';
+        if (next === humanSide) return;
+        humanSide = next;
+        viewpoint = humanSide;
+        if (fb) fb.setViewpoint(viewpoint);
+        restart();
+      });
 
       // 统一舞台：绑定模式切换条（练习 / 对弈 / 复盘 / 感想战）
       const stageCtl = global.Stage ? global.Stage.bind($('practicePage'), { mode: 'practice' }) : null;
@@ -614,6 +828,9 @@
 
       teardown.push(() => {
         if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
+        aiEpoch += 1;
+        clearAiTimer();
+        if (engineHost) { try { engineHost.destroy(); } catch (_) { /* 已销毁 */ } engineHost = null; }
         pendingPromotion = null;
         snapshots.clear();
         state = null;

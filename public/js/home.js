@@ -667,8 +667,8 @@
         return JSON.stringify({
           myId,
           myName: (g && g.name) || '',
-          list: list.map((r) => [r.id, r.name == null ? null : r.name, r.rating]),
-          self: self ? [self.rank, self.rating] : null,
+          list: list.map((r) => [r.id, r.name == null ? null : r.name, r.rating, r.rankInfo && r.rankInfo.key]),
+          self: self ? [self.rank, self.rating, self.rankInfo && self.rankInfo.key] : null,
         });
       }
 
@@ -690,10 +690,12 @@
         const g = (global.NAV && global.NAV.getGuest) ? global.NAV.getGuest() : guest;
         const myName = (g && g.name) || '';
         const selfLabel = myName ? `我 (${myName})` : '我';
+        const rankBadge = (r) => (global.RankUI && typeof global.RankUI.badgeHtml === 'function' && r && r.rankInfo
+          ? ' ' + global.RankUI.badgeHtml(r.rankInfo, { small: true }) : '');
         el.innerHTML = list.map((r, i) => `
       <div class="rank-row ${r.id === myId ? 'self' : ''}">
         <span class="rank-no ${i < 3 ? `top${i + 1}` : ''}">${i + 1}</span>
-        <span class="rank-name" data-player-id="${esc(r.id)}">${esc(r.id === myId ? selfLabel : (r.name || r.id))}</span>
+        <span class="rank-name" data-player-id="${esc(r.id)}">${esc(r.id === myId ? selfLabel : (r.name || r.id))}${rankBadge(r)}</span>
         <span class="rank-rating">${r.rating}</span>
       </div>
     `).join('');
@@ -701,7 +703,7 @@
           el.insertAdjacentHTML('beforeend', `
         <div class="rank-row self">
           <span class="rank-no">${lb.self.rank}</span>
-          <span class="rank-name">${esc(selfLabel)}</span>
+          <span class="rank-name">${esc(selfLabel)}${rankBadge(lb.self)}</span>
           <span class="rank-rating">${lb.self.rating}</span>
         </div>
       `);

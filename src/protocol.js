@@ -441,6 +441,7 @@ class Protocol {
       isAccount: !!card,
       rating: prof.rating,
       level: prof.level,                     // 等级系统（PLAN §K7）
+      rank: prof.rank,                       // 站内段位（ranks.js）
       games: prof.games,
       wins: prof.wins,
       losses: prof.losses,

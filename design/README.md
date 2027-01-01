@@ -6,6 +6,10 @@
 |---|---|---|
 |练习、对战、终局演示、复盘不一致|[棋局界面](stage.md) · `public/js/stage.js`|四个模式、观战、移动端、浅色、导航离开保护、棋钟与持驹|
 |棋谱手数、胜负、分享或回放不对|`src/records.js` → `src/http/routes/records.js` → `profile.js` / `records-console.js` / `gallery.js` → `review.js`|最近与全部棋谱一致；公开/私有、游客持有证明、正谱与推演分开、KIF/CSA 导出|
+|复盘只有曲线和计数，不知道哪几手错了、想回到错误发生前|[复盘成长](review-growth.md) · `analysis.js` → `review-analysis.js` → `review.js`|行棋方视角损失、推荐着只能取走前局面、将死/旧缓存/缺数据降级、游标与箭头同步；`FEATURE_ANALYSIS`|
+|没有真人对手或想练一步 / 检查练习不改变战绩|[棋局界面](stage.md) → `practice.js` → `practice-ai.js`|本地 WASM 只在浏览器运行；走法仍由 `/api/practice/*` 校验；悔棋退回到玩家上一次落子前；提示不自动落子；不写库不计分|
+|段位、升段演出或降段保护不对|[竞技段位](rank.md) · `src/ranks.js` → `ratings.js` → `rooms/state.js` / `public/js/rank.js`|ELO/匹配/等级不变；10 场定级；连续 3 场低于保护线才降；只升不降的历史最高；重复推送/刷新不重播、减少动态|
+|想和研究同一盘的棋友共享局面、补充条目和讨论|[共享研究](study.md) · `src/studies/` → `routes/studies.js` → `study.js`|owner/持邀请码编辑/公开评论者分离；邀请码轮换；私有棋谱脱敏；旧研究惰性补字段；XSS 转义与手机布局|
 |角色、头像、背景、皮肤冲突|[装扮契约](appearance.md) · `src/items/`|商城、后台、身份切换、WS 状态、个人页、角色寮、大厅、棋局和旧数据|
 |走子没反馈、声音重复、关不掉|`board.js` → `impact.css` / `sound.js`，`anime.js` → `anime.css`|仅权威新手发声；悔棋、翻转、重连、首帧、静音、低动态、终局|
 |手机遮挡或点击错格|`style.css` / `board.css` / `dojo.css` / `stage.css` + `board.js`|尺寸计算、坐标、触摸拖动、自动滚动、横竖屏、底部安全区，不能只缩小格子|

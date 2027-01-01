@@ -102,6 +102,77 @@
     return { blunders, mistakes, inaccuracies, moves };
   }
 
+  /** 规范化引擎评分：非有限值/空值返回 null，其余夹到 ±MATE_CP，防止旧缓存或异常数据把损失放大成天文数字 */
+  function validCp(v) {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(-MATE_CP, Math.min(MATE_CP, n));
+  }
+
+  /** 清洗 USI 着法字符串；空值、"none"/"(none)"/resign 等引擎占位符视为缺失 */
+  function cleanUsi(v) {
+    if (typeof v !== 'string') return '';
+    const s = v.trim();
+    if (!s || s === 'none' || s === 'resign' || s === '0000' || s.startsWith('(')) return '';
+    return s;
+  }
+
+  /** 走错前局面的推荐着法：优先 bestmove，缺失时退回 pv 的首个有效着法 */
+  function recommendedMove(pos) {
+    if (!pos || typeof pos !== 'object') return '';
+    const best = cleanUsi(pos.bestmove);
+    if (best) return best;
+    if (Array.isArray(pos.pv)) {
+      for (let i = 0; i < pos.pv.length; i += 1) {
+        const m = cleanUsi(pos.pv[i]);
+        if (m) return m;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 从既有分析结果派生逐手「问题手」（纯函数：不重算引擎、不修改 record/data、不改缓存结构）。
+   *
+   * positions 约定与 summarize/analyze 一致：positions[k] 是第 k 手走完后的局面，positions[0] 为初始局面；
+   * 第 ply 手（1-based）的损失 = 行棋方视角下「走前评分 - 走后评分」。推荐着法取走错前局面
+   * （positions[ply - 1]）的 bestmove / pv 首选，绝不取走后局面的 bestmove（那是对手的应手）。
+   * 将死评价在 analyze 里已折叠为 ±MATE_CP；这里再夹住输入与损失，避免 +MATE → -MATE 时溢出或夸大。
+   * 旧缓存缺少 bestmove/pv 时仍按损失列出，best 为空字符串由 UI 降级为「未记录」。
+   * 数据缺失（无 positions、空局面、cp 无效）时安全跳过/返回空数组，不抛错。
+   *
+   * @param {{ moves?: string[] }|null} record 棋谱（只读取 moves 取实战着法；缺失时 played 为空字符串）
+   * @param {{ positions?: Array<object> }|null} data analyze 输出或旧缓存
+   * @returns {Array<{ply:number,mover:'b'|'w',played:string,best:string,loss:number,tag:'inaccuracy'|'mistake'|'blunder'}>}
+   */
+  function deriveMistakes(record, data) {
+    const positions = data && Array.isArray(data.positions) ? data.positions : null;
+    if (!positions || positions.length < 2) return [];
+    const moves = Array.isArray(record && record.moves) ? record.moves : [];
+    const out = [];
+    for (let ply = 1; ply < positions.length; ply += 1) {
+      const before = positions[ply - 1];
+      const after = positions[ply];
+      if (!before || !after || typeof before !== 'object' || typeof after !== 'object') continue;
+      const a = moverCp(validCp(before.cp), ply);
+      const b = moverCp(validCp(after.cp), ply);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      const loss = Math.max(0, Math.min(MATE_CP, a - b));
+      const tag = classifyLoss(loss);
+      if (!tag) continue;
+      out.push({
+        ply,
+        mover: ply % 2 === 1 ? 'b' : 'w',
+        played: cleanUsi(moves[ply - 1]),
+        best: recommendedMove(before),
+        loss,
+        tag,
+      });
+    }
+    return out;
+  }
+
   function isSupported() {
     return typeof Worker !== 'undefined'
       && typeof SharedArrayBuffer !== 'undefined'
@@ -333,12 +404,15 @@
     DEFAULT_DEPTH,
     DEFAULT_MOVETIME,
     MAX_PLIES,
+    DEFAULT_SFEN,
+    EngineSession,
     parseInfo,
     toBlackCp,
     winRate,
     moverCp,
     classifyLoss,
     summarize,
+    deriveMistakes,
     isSupported,
     loadCached,
     saveCached,

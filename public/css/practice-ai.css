@@ -1,0 +1,53 @@
+/* practice-ai.css — 练习页本地 AI 陪练控件（2027-01） */
+.practice-modes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.practice-mode-btn.active {
+  color: var(--gold-light, #f1d992);
+  border-color: rgba(201, 162, 39, 0.6);
+  background: rgba(201, 162, 39, 0.14);
+}
+.practice-ai-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border, rgba(150, 160, 175, 0.22));
+  border-radius: 10px;
+  background: rgba(8, 14, 20, 0.22);
+  font-size: 12px;
+}
+.practice-ai-bar[hidden] { display: none !important; }
+.practice-ai-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim, #9aa6b2);
+  white-space: nowrap;
+}
+.practice-ai-select {
+  height: 30px;
+  padding: 2px 24px 2px 8px;
+  font-size: 12px;
+  width: auto;
+  min-width: 72px;
+}
+.practice-ai-note {
+  margin-left: auto;
+  color: var(--text-dim, #9aa6b2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.theme-light .practice-ai-bar { background: rgba(255, 255, 255, 0.35); }
+.theme-light .practice-mode-btn.active { color: #6a470f; }
+.practice-page .practice-retry[hidden] { display: none !important; }
+@media (max-width: 520px) {
+  .practice-ai-note { margin-left: 0; width: 100%; }
+  .practice-modes { gap: 6px; }
+}

@@ -49,8 +49,8 @@ module.exports = function applyState(X) {
         // title：称号（PLAN §R5）——注意 `ratings.profile()` **不含** title，它只存在于会话中
         // ⚠️ 2026-10-03 新功能：道具系统骨架 —— sprite（对战立绘，来自 items.skinFor）
         // ⚠️ 2026-10-08：bgm = 该玩家开局曲 URL（对局中可与对手 BGM 交替播放）
-        b: room.players.b ? { id: room.players.b.playerId, name: room.players.b.name, rating: profB.rating, level: profB.level, title: this._playerTitle(room.players.b.playerId), avatar: this._playerAvatar(room.players.b.playerId), sprite: itemsB.sprite || null, character: itemsB.character || null, bgm: itemsB.bgm || null, connected: room.players.b.connected !== false } : null,
-        w: room.players.w ? { id: room.players.w.playerId, name: room.players.w.name, rating: profW.rating, level: profW.level, title: this._playerTitle(room.players.w.playerId), avatar: this._playerAvatar(room.players.w.playerId), sprite: itemsW.sprite || null, character: itemsW.character || null, bgm: itemsW.bgm || null, connected: room.players.w.connected !== false } : null,
+        b: room.players.b ? { id: room.players.b.playerId, name: room.players.b.name, rating: profB.rating, level: profB.level, rank: profB.rank, title: this._playerTitle(room.players.b.playerId), avatar: this._playerAvatar(room.players.b.playerId), sprite: itemsB.sprite || null, character: itemsB.character || null, bgm: itemsB.bgm || null, connected: room.players.b.connected !== false } : null,
+        w: room.players.w ? { id: room.players.w.playerId, name: room.players.w.name, rating: profW.rating, level: profW.level, rank: profW.rank, title: this._playerTitle(room.players.w.playerId), avatar: this._playerAvatar(room.players.w.playerId), sprite: itemsW.sprite || null, character: itemsW.character || null, bgm: itemsW.bgm || null, connected: room.players.w.connected !== false } : null,
       };
       // §P1 R-d：当前手番方能否入玉宣言——前端据此决定是否亮出「入玉宣言」按钮。
       // 规则只在 `game.canDeclareNyugyoku()` 实现一处，前端不自己算点数；条件不满足时
@@ -79,6 +79,8 @@ module.exports = function applyState(X) {
       st.handicap = room.handicap || null;
       st.handicapLabel = room.handicapLabel || null;
       st.rated = room.rated !== false;
+      // 本局段位结算（仅供终局结果屏演出；评分/匹配仍只看 ELO）。重开新局时清空。
+      st.rankChanges = room.rankChanges || null;
       st.seat = null;
       // 观战者名单（对局页右列观众列表，PLAN §G v7）
       st.spectators = this._spectatorList(room);   // §R：带 id/等级的对象数组（按人去重）
