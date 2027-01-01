@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * routes/studies.js — 开局统计 + 异步共享研究板（1.9，受 FEATURE_STUDIES 保护）。
+ * routes/studies.js — 开局统计 + 异步共享研究板（1.9 / schema v8 变着记录，受 FEATURE_STUDIES 保护）。
  *
  * 权限口径全部在 src/studies/index.js；本文件只做账号身份解析、HTTP 状态映射
  * 与 detail 条目的棋谱摘要 enrichment（按查看者 canView 过滤私有棋谱）。
@@ -35,7 +35,9 @@ module.exports = function registerStudies(app) {
     let status = 400;
     if (code === 'FORBIDDEN') status = 403;
     else if (code === 'AUTH') status = 401;
-    else if (code === 'NO_STUDY' || code === 'NO_RECORD' || code === 'NO_ITEM' || code === 'NO_COMMENT') status = 404;
+    else if (code === 'NO_STUDY' || code === 'NO_RECORD' || code === 'NO_ITEM' || code === 'NO_COMMENT'
+      || code === 'NO_VARIATION') status = 404;
+    else if (code === 'VARIATION_LIMIT') status = 413;
     return res.status(status).json({ ok: false, code: code || 'ERROR', error: (r && r.error) || '请求失败' });
   };
 
@@ -178,6 +180,35 @@ module.exports = function registerStudies(app) {
     const actor = resolveAccount(req);
     if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
     const r = studies.removeComment(actor, req.params.id, req.params.commentId);
+    if (!r.ok) return fail(res, r);
+    res.json(r);
+  });
+
+  // ---- 变着记录：owner 或持有效 invite 的登录账号可加；校验全部在 studies/index.js ----
+  app.post('/api/studies/:id/variations', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!gate(res)) return;
+    const actor = resolveAccount(req);
+    if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
+    const body = req.body || {};
+    const r = studies.addVariation(actor, req.params.id, {
+      recordId: body.recordId,
+      basePly: body.basePly,
+      moves: body.moves,
+      note: body.note,
+      invite: inviteOf(req),
+    });
+    if (!r.ok) return fail(res, r);
+    res.json(r);
+  });
+
+  // ---- 删除变着记录：owner 任意；作者本人仅自己的 ----
+  app.delete('/api/studies/:id/variations/:variationId', rateLimit.expressMiddleware(rateLimit.heavy), (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!gate(res)) return;
+    const actor = resolveAccount(req);
+    if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
+    const r = studies.removeVariation(actor, req.params.id, req.params.variationId);
     if (!r.ok) return fail(res, r);
     res.json(r);
   });

@@ -683,10 +683,16 @@ function putStudy(st) {
   );
 }
 function deleteStudy(id) {
-  const r = getDb().prepare('DELETE FROM studies WHERE id = ?').run(id).changes;
-  getDb().prepare('DELETE FROM study_items WHERE studyId = ?').run(id);
-  getDb().prepare('DELETE FROM study_comments WHERE studyId = ?').run(id);
-  return r;
+  const db = getDb();
+  const run = db.transaction(() => {
+    const r = db.prepare('DELETE FROM studies WHERE id = ?').run(id).changes;
+    db.prepare('DELETE FROM study_items WHERE studyId = ?').run(id);
+    db.prepare('DELETE FROM study_comments WHERE studyId = ?').run(id);
+    // 删研究级联清理变着记录，避免留下孤儿行。
+    db.prepare('DELETE FROM study_variations WHERE studyId = ?').run(id);
+    return r;
+  });
+  return run();
 }
 function findStudyByInvite(inviteCode) {
   if (!inviteCode) return null;
@@ -714,8 +720,17 @@ function putStudyItem(item) {
   );
 }
 function deleteStudyItem(studyId, recordId, ply = 0) {
-  return getDb().prepare('DELETE FROM study_items WHERE studyId = ? AND recordId = ? AND ply = ?')
-    .run(studyId, recordId, Number(ply) || 0).changes;
+  const db = getDb();
+  const p = Number(ply) || 0;
+  const run = db.transaction(() => {
+    const n = db.prepare('DELETE FROM study_items WHERE studyId = ? AND recordId = ? AND ply = ?')
+      .run(studyId, recordId, p).changes;
+    // 删条目时级联删除其下变着：之后即使重新加回同 (recordId, ply) 条目，旧变着也不会复活。
+    db.prepare('DELETE FROM study_variations WHERE studyId = ? AND recordId = ? AND basePly = ?')
+      .run(studyId, recordId, p);
+    return n;
+  });
+  return run();
 }
 
 // 研究评论（schema v7）：recordId 可空（整篇研究评论）；ply 默认 0。
@@ -742,6 +757,53 @@ function putStudyComment(c) {
 }
 function deleteStudyComment(id) {
   return getDb().prepare('DELETE FROM study_comments WHERE id = ?').run(id).changes;
+}
+
+// 研究变着记录（schema v8）：依附于 (studyId, recordId, basePly) 条目；moves 以 JSON 数组存储。
+function mapStudyVariation(row) {
+  if (!row) return null;
+  let moves = [];
+  try {
+    const parsed = JSON.parse(row.moves);
+    if (Array.isArray(parsed)) moves = parsed.filter((m) => typeof m === 'string');
+  } catch (_) { moves = []; }
+  return {
+    id: row.id,
+    studyId: row.studyId,
+    recordId: row.recordId,
+    basePly: Number(row.basePly) || 0,
+    moves,
+    note: row.note || '',
+    authorId: row.authorId,
+    createdAt: row.createdAt,
+  };
+}
+function listStudyVariations(studyId) {
+  return getDb().prepare(`SELECT * FROM study_variations WHERE studyId = ?
+    ORDER BY createdAt ASC, rowid ASC`).all(studyId).map(mapStudyVariation);
+}
+function getStudyVariation(id) {
+  return mapStudyVariation(getDb().prepare('SELECT * FROM study_variations WHERE id = ?').get(id));
+}
+function putStudyVariation(v) {
+  const moves = Array.isArray(v.moves) ? v.moves : [];
+  getDb().prepare(`INSERT OR REPLACE INTO study_variations
+    (id, studyId, recordId, basePly, moves, note, authorId, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    v.id, v.studyId, v.recordId, Number(v.basePly) || 0, JSON.stringify(moves),
+    v.note || null, v.authorId, Number(v.createdAt) || Date.now()
+  );
+}
+function deleteStudyVariation(id) {
+  return getDb().prepare('DELETE FROM study_variations WHERE id = ?').run(id).changes;
+}
+function countStudyVariations(studyId) {
+  const row = getDb().prepare('SELECT COUNT(*) AS n FROM study_variations WHERE studyId = ?').get(studyId);
+  return row ? Number(row.n) || 0 : 0;
+}
+function deleteStudyVariationsForItem(studyId, recordId, basePly = 0) {
+  return getDb().prepare('DELETE FROM study_variations WHERE studyId = ? AND recordId = ? AND basePly = ?')
+    .run(studyId, recordId, Number(basePly) || 0).changes;
 }
 
 // ---------------- seasons：赛季快照（1.8） ----------------
@@ -1057,6 +1119,12 @@ module.exports = {
   getStudyComment,
   putStudyComment,
   deleteStudyComment,
+  listStudyVariations,
+  getStudyVariation,
+  putStudyVariation,
+  deleteStudyVariation,
+  countStudyVariations,
+  deleteStudyVariationsForItem,
   // seasons（1.8）
   putSeason,
   getSeason,

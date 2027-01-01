@@ -36,4 +36,13 @@
 
 ## 验收与边界
 
-`tests/studies.test.js` 10 项（开关、CRUD、私有不可见、邀请/轮换、权限分离、私有棋谱脱敏、旧数据兼容、v6→v7 迁移）；浏览器场景 `共享研究：创建、邀请协作、评论转义与权限分离`。仍是异步研究（非实时），无邮件/推送提醒，新文案暂未加入 en/ja 词典。邀请链接本身不设过期，泄露后由 owner 轮换。
+`tests/studies.test.js` 10 项（开关、CRUD、私有不可见、邀请/轮换、权限分离、私有棋谱脱敏、旧数据兼容、v6→v8 连续迁移与幂等）；浏览器场景 `共享研究：创建、邀请协作、评论转义与权限分离`（已含条目与变着记录）。仍是异步研究（非实时变化树），无邮件/推送提醒，新文案暂未加入 en/ja 词典。邀请链接本身不设过期，泄露后由 owner 轮换。
+
+## 变着记录（schema v8，2027-01 追加）
+
+- 定位：在共享研究板的条目（锚点 `recordId + basePly`）下保存**异步变着记录**，不是实时协作树，也不能在复盘棋盘自动演示整条变着；界面提供「查看锚点局面」深链 `/review?id=…&ply=basePly` 供对照。条目的 `ply` 即变着从原谱第 `basePly` 手之后开始（0 = 初始局面）。
+- 表 `study_variations(id PK, studyId, recordId, basePly, moves JSON 数组, note≤200, authorId, createdAt)`，索引 `(studyId, recordId, basePly, createdAt)`；`CURRENT_VERSION=8`，v7→v8 只新增表/索引，旧研究/条目/评论保留。删除研究或删除条目 `(studyId, recordId, ply)` 时级联删除对应变着；重新添加同一条目不会复活旧变着。
+- 校验（`src/studies/index.js`）：添加需 owner 或有效 invite 的登录账号；必须存在对应条目；`records.canView`（公开研究只能公开棋谱）；`basePly` 为 `0..原谱手数` 的整数；moves 接受 USI 数组或空白分隔字符串，1–120 手且格式合法；若 `basePly < 原谱手数`，首手必须与原谱下一手不同（必须分叉）；用 `record.startSfen`/默认初始局面经 `game.replayMoves` 回放「原谱前 basePly 手 + 变着」，必须合法且不得终局后继续；每研究最多 200 条变着（第 201 条 413 `VARIATION_LIMIT`）。note 超长截断 200。
+- 权限：查看沿用研究/棋谱可见性；`GET detail.variations` 只返回查看者可看棋谱且对应条目仍存在的记录（按 createdAt ASC，带 authorName/canDelete）；私密棋谱对无权查看者不返回其变着/moves/note。`POST /api/studies/:id/variations`（body `recordId, basePly, moves, note, invite?`）；`DELETE /api/studies/:id/variations/:variationId` 允许 owner 或作者本人（轮换邀请后原受邀作者仍可删自己的记录，与条目/评论一致）。仍由 `FEATURE_STUDIES` 控制、关闭返回 501。
+- 界面（`study.js`/`study.css`）：每条目下展示变着列表（作者、第 N 手后、USI 序列等宽可折行、备注与删除）；`canEdit` 且记录可见时显示可折叠的「添加变着记录」表单（moves + note），失败保留输入并在表单内显示原因；无权限不渲染管理按钮/表单；纯文本 `esc`、无 inline handler、沿用委托解绑。
+- 验收：`tests/study-variations.test.js`（11 项：开关、合法记录、非法/空/121 手/不分叉/缺条目/越界/终局后继续、邀请失效、作者/owner 删除、私有研究/私有棋谱不泄、删条目/删研究级联、200 条上限、v7→v8 幂等迁移、前端契约）；`tests/studies.test.js` 原用例（含迁移断言更新到 v8）全过；浏览器共享研究场景扩展为受邀者添加变着、XSS 转义、删除权限与 owner 可见。

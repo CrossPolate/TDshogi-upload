@@ -621,7 +621,7 @@ test('旧研究无新字段：可打开并惰性生成邀请码，旧条目 adde
   assert.strictEqual(studies.detail('st_legacy_1', legacyOther, rot.inviteCode).ok, true);
 });
 
-test('schema v6 → v7 条件迁移：补列、建评论表/索引、保留旧研究', () => {
+test('schema v6 → v8 连续迁移：补列、建评论/变着表/索引、保留旧研究，重复启动幂等', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdshogi-studies-mig-'));
   const file = path.join(dir, 'old.db');
   const old = new Database(file);
@@ -644,9 +644,9 @@ test('schema v6 → v7 条件迁移：补列、建评论表/索引、保留旧�
         VALUES ('st_old', 'rec1', 0, 'v6 旧条目', 0);
     `);
     const result = migrations.apply(old);
-    assert.strictEqual(result.to, 7);
+    assert.strictEqual(result.to, 8);
     assert.strictEqual(result.from, 6);
-    assert.deepStrictEqual(result.applied.map((x) => x.version), [7]);
+    assert.deepStrictEqual(result.applied.map((x) => x.version), [7, 8]);
 
     const studyCols = old.prepare('PRAGMA table_info(studies)').all().map((c) => c.name);
     assert.ok(studyCols.includes('description'));
@@ -655,19 +655,21 @@ test('schema v6 → v7 条件迁移：补列、建评论表/索引、保留旧�
     assert.ok(itemCols.includes('addedBy'));
     const tables = old.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
     assert.ok(tables.includes('study_comments'));
+    assert.ok(tables.includes('study_variations'));
     const indexes = old.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => r.name);
     assert.ok(indexes.includes('idx_study_comments_study'));
     assert.ok(indexes.includes('idx_studies_invite'));
+    assert.ok(indexes.includes('idx_study_variations_lookup'));
 
     const row = old.prepare('SELECT * FROM studies WHERE id = ?').get('st_old');
     assert.strictEqual(row.title, 'v6 旧研究');
     assert.strictEqual(row.inviteCode, null);
     assert.strictEqual(old.prepare('SELECT addedBy FROM study_items WHERE studyId = ?').get('st_old').addedBy, null);
 
-    // 重复 apply 幂等，不再执行 v7
+    // 重复 apply 幂等，不再执行 v7/v8
     const again = migrations.apply(old);
     assert.strictEqual(again.applied.length, 0);
-    assert.strictEqual(again.to, 7);
+    assert.strictEqual(again.to, 8);
   } finally {
     old.close();
     fs.rmSync(dir, { recursive: true, force: true });

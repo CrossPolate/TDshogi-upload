@@ -68,27 +68,65 @@
     return `<span class="${cls.join(' ')}" title="${esc(rankTitle(r))}">${esc(r.label || tr('定级中'))}</span>`;
   }
 
-  /** 个人页身份卡：徽章 + 一行说明（定级进度 / 最高段位 / 晋级所需 ELO） */
-  function renderProfileRank(badgeEl, subEl, rank) {
+  function formatRankDay(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n)) return '';
+    const d = new Date(n);
+    if (!Number.isFinite(d.getTime())) return '';
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${mm}-${dd}`;
+  }
+
+  /** 个人页身份卡：徽章 + 一行说明（保护提示 / 定级进度 / 最高段位 / 晋级所需 ELO）+ 最近段位历程 */
+  function renderProfileRank(badgeEl, subEl, rank, historyEl) {
     const r = normalize(rank);
     if (badgeEl) {
       badgeEl.className = ['rank-badge', 'rank-badge--lg', tierClass(r)].join(' ');
       badgeEl.textContent = r.label || tr('定级中');
       badgeEl.title = rankTitle(r);
     }
-    if (!subEl) return;
-    if (r.provisional) {
-      const left = Math.max(0, (r.gamesNeeded || 10) - (r.gamesPlayed || 0));
-      subEl.textContent = left > 0
-        ? tr('再完成 {n} 场计分对局后定级', { n: left })
-        : tr('第 10 场结算完成后定级');
+    if (subEl) {
+      if (r.provisional) {
+        const left = Math.max(0, (r.gamesNeeded || 10) - (r.gamesPlayed || 0));
+        subEl.textContent = left > 0
+          ? tr('再完成 {n} 场计分对局后定级', { n: left })
+          : tr('第 10 场结算完成后定级');
+      } else {
+        const parts = [];
+        const prot = r.protection;
+        // 保护提示完全由服务端派生字段驱动：低于降段线 + 已累计场次 + 剩余场次
+        if (prot && prot.losses > 0 && prot.atRisk === true) {
+          parts.push('⚠ ' + tr('当前低于降段线 {line}，已连续 {n} 场；若再连续 {left} 场低于该线，将降段。', {
+            line: prot.threshold, n: prot.losses, left: Math.max(0, Number(prot.remaining) || 0),
+          }));
+        }
+        if (r.highest && r.highest.label && r.highest.label !== r.label) parts.push(tr('最高 {label}', { label: r.highest.label }));
+        if (r.next) parts.push(tr('距{label}还需 {n} ELO', { label: r.next.label, n: r.next.need == null ? '—' : r.next.need }));
+        else parts.push(tr('已达当前最高段位'));
+        subEl.textContent = parts.join(' · ');
+      }
+    }
+    if (!historyEl) return;
+    const hist = (Array.isArray(r.history) ? r.history : [])
+      .filter((h) => h && h.direction).slice(-3).reverse();
+    if (!hist.length) {
+      historyEl.hidden = true;
+      historyEl.innerHTML = '';
+      if (historyEl.style) historyEl.style.display = 'none';
       return;
     }
-    const parts = [];
-    if (r.highest && r.highest.label && r.highest.label !== r.label) parts.push(tr('最高 {label}', { label: r.highest.label }));
-    if (r.next) parts.push(tr('距{label}还需 {n} ELO', { label: r.next.label, n: r.next.need == null ? '—' : r.next.need }));
-    else parts.push(tr('已达当前最高段位'));
-    subEl.textContent = parts.join(' · ');
+    const items = hist.map((h) => {
+      const label = h.direction === 'placed' ? tr('定级') : h.direction === 'up' ? tr('晋升') : h.direction === 'down' ? tr('降至') : '';
+      const detail = h.direction === 'down'
+        ? `${h.from || ''} → ${h.to || ''}`
+        : `${h.to || ''}`;
+      const day = formatRankDay(h.at);
+      return `<span class="rank-history-item is-${esc(h.direction)}">${day ? `<span class="rank-history-date">${esc(day)}</span>` : ''}<span>${esc(label)} ${esc(detail)}</span></span>`;
+    }).join('');
+    historyEl.innerHTML = `<span class="rank-history-label">${esc(tr('段位历程'))}</span>${items}`;
+    historyEl.hidden = false;
+    if (historyEl.style) historyEl.style.display = '';
   }
 
   function readSeen() {

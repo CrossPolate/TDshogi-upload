@@ -133,6 +133,7 @@
         if (host.getAttribute && host.getAttribute('data-rv-growth-built') === '1') return;
         if (host.setAttribute) host.setAttribute('data-rv-growth-built', '1');
         host.innerHTML = `
+          <div class="rv-growth-report" id="rvGrowthReport" hidden style="display:none;"></div>
           <div class="rv-growth-head">
             <div class="rv-growth-title">${esc(tr('关键手 / 问题手'))}</div>
             <div class="rv-growth-tools">
@@ -152,6 +153,65 @@
           <div class="rv-growth-empty" id="rvMistakeEmpty" hidden style="display:none;"></div>
           <div class="rv-growth-legend">${esc(tr('点击一项可定位到走错之前的局面；棋盘箭头：红色为实战着法，绿色为推荐着法。'))}</div>
         `;
+      }
+
+      /** 跨局复盘摘要：只读 AnalysisEngine 本机缓存并聚合；样本不足/混合配置/无缓存时降级 */
+      function renderGrowthReport() {
+        const box = $('rvGrowthReport');
+        if (!box) return;
+        const AE = global.AnalysisEngine;
+        let rep = null;
+        try {
+          if (AE && typeof AE.recentAnalyses === 'function' && typeof AE.buildGrowthReport === 'function') {
+            rep = AE.buildGrowthReport(AE.recentAnalyses(20));
+          }
+        } catch (_) { rep = null; }
+        if (!rep || !rep.games) {
+          box.hidden = true;
+          box.innerHTML = '';
+          if (box.style) box.style.display = 'none';
+          return;
+        }
+        const p100 = (k) => (rep.per100 && rep.per100[k] != null ? String(rep.per100[k]) : '—');
+        const phases = rep.phases || {};
+        const phaseHtml = ['opening', 'middle', 'endgame'].map((ph) => {
+          const label = ph === 'opening' ? tr('开局') : ph === 'middle' ? tr('中盘') : tr('残局');
+          const v = phases[ph] || { per100: null, moves: 0 };
+          return `<span class="rv-report-phase" title="${esc(tr('该阶段有效手数：{n}', { n: v.moves || 0 }))}"><span class="rv-report-k">${esc(label)}</span><b>${esc(v.per100 == null ? '—' : v.per100)}</b><span class="rv-report-unit">${esc(tr('/百手'))}</span></span>`;
+        }).join('');
+        let trendHtml = '';
+        const t = rep.trend || {};
+        if (t.direction) {
+          const tclass = t.direction === 'better' ? ' is-better' : t.direction === 'worse' ? ' is-worse' : '';
+          const word = t.direction === 'better' ? tr('较此前样本减少') : t.direction === 'worse' ? tr('较此前样本增多') : tr('与此前样本接近');
+          const change = t.changePct == null ? '—' : `${t.changePct > 0 ? '+' : ''}${t.changePct}%`;
+          trendHtml = `<span class="rv-report-trend${tclass}">${esc(tr('最近 {a} 局 vs 此前 {b} 局（按分析保存时间）：关键手每百手 {from} → {to}，{word}（{change}）。', { a: t.recentGames, b: t.earlierGames, from: t.earlierPer100, to: t.recentPer100, word, change }))}</span>`;
+        } else if (t.reason === 'mixed_config') {
+          trendHtml = `<span class="rv-report-trend is-muted">${esc(tr('趋势：本机分析使用的引擎/深度不一致，暂不跨局比较。'))}</span>`;
+        } else if (t.reason === 'insufficient') {
+          trendHtml = `<span class="rv-report-trend is-muted">${esc(tr('趋势：最近与此前两组各至少需要 3 局有效分析（当前共 {n} 局），样本不足暂不比较。', { n: rep.games }))}</span>`;
+        }
+        const config = rep.comparable
+          ? tr('引擎/深度一致（深度 {d}）', { d: rep.comparable.depth == null ? '—' : rep.comparable.depth })
+          : tr('多种引擎/深度混合，仅供参考');
+        box.innerHTML = `
+          <div class="rv-report-head">
+            <span class="rv-report-title">${esc(tr('本机复盘摘要'))}</span>
+            <span class="rv-report-sample">${esc(tr('近 {g} 局 · 有效 {m} 手', { g: rep.games, m: rep.moves }))}</span>
+            <span class="rv-report-config">${esc(config)}</span>
+          </div>
+          <div class="rv-report-metrics">
+            <span class="rv-report-main">${esc(tr('关键手密度'))} <b>${esc(p100('key'))}</b> ${esc(tr('/百手'))}</span>
+            <span>${esc(tr('恶手'))} ${Number(rep.blunders) || 0}</span>
+            <span>${esc(tr('失误'))} ${Number(rep.mistakes) || 0}</span>
+            <span>${esc(tr('不精确'))} ${Number(rep.inaccuracies) || 0}</span>
+          </div>
+          <div class="rv-report-phases">${phaseHtml}</div>
+          ${trendHtml ? `<div class="rv-report-trend-row">${trendHtml}</div>` : ''}
+          <div class="rv-report-note">${esc(tr('统计本机浏览器保存的最近 {n} 局分析（双方走子合计，按分析保存时间排序），不随设备同步，也不代表真实胜率或棋力评级。', { n: rep.games }))}</div>
+        `;
+        box.hidden = false;
+        if (box.style) box.style.display = '';
       }
 
       // ---- 棋盘箭头（轻量 SVG 覆盖层：红=实战着法，绿=推荐着法；不参与布局）----
@@ -379,6 +439,7 @@
         mistakes = collectMistakes();
         activePly = 0;
         ensureGrowthUI();
+        renderGrowthReport();
         const body = $('rvAnalysisBody');
         if (body) body.style.display = '';
         const btn = $('btnAnalyze');

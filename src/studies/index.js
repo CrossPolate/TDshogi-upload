@@ -1,22 +1,29 @@
 'use strict';
 
 /**
- * studies/ — 开局统计 + 异步共享研究板（1.9 / schema v7）。
+ * studies/ — 开局统计 + 异步共享研究板（1.9 / schema v8）。
  *
  * - 开局统计：只读公开棋谱的 meta.opening 标签聚合，保持原样。
  * - 研究板：私有/公开研究，owner 管理；持有 inviteCode 的登录成员可协作
  *   （查看私有研究、添加条目、删除自己的条目、评论）；公开研究任何登录账号可评论。
+ * - 变着记录（schema v8）：条目下异步补充的变着（非实时变化树）；owner 或持有效
+ *   invite 的登录成员可添加，owner 或作者本人可删除；棋谱可见性沿用 records.canView。
  * - 权限判断全部在此收敛，路由层只做身份解析与 HTTP 映射。
  */
 const crypto = require('crypto');
 const storage = require('../storage');
 const records = require('../records');
 const accounts = require('../accounts');
+const { replayMoves, STARTING_SFEN } = require('../game');
 
 const TITLE_MAX = 40;
 const DESC_MAX = 300;
 const NOTE_MAX = 200;
 const COMMENT_MAX = 500;
+const VARIATION_MAX_MOVES = 120;
+const VARIATION_LIMIT = 200;
+// 与 coords.parseUsiMove 一致的合法 USI：移动 "7g7f"/"8h2b+" 或打子 "P*5e"。
+const USI_RE = /^(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])$/;
 
 function openingStats({ limit = 12 } = {}) {
   const rows = storage.openingTagStats(1500)
@@ -187,12 +194,35 @@ function detail(id, actorId, invite = '') {
     canDelete: !!actorId && (owner || c.authorId === actorId),
   }));
 
+  // 变着记录：只返回查看者 records.canView 且对应条目 (recordId, ply) 仍存在的行；
+  // 私密棋谱对无权查看者整条过滤，绝不泄漏 moves / note。
+  const itemKeys = new Set(storage.listStudyItems(id).map((it) => `${it.recordId}\u0000${Number(it.ply) || 0}`));
+  const variations = storage.listStudyVariations(id)
+    .filter((v) => itemKeys.has(`${v.recordId}\u0000${v.basePly}`))
+    .filter((v) => {
+      const rec = records.getRecord(v.recordId);
+      if (!rec) return false;
+      return records.canView(rec, { playerId: actorId });
+    })
+    .map((v) => ({
+      id: v.id,
+      recordId: v.recordId,
+      basePly: v.basePly,
+      moves: Array.isArray(v.moves) ? v.moves.slice() : [],
+      note: v.note,
+      authorId: v.authorId,
+      authorName: authorName(v.authorId),
+      createdAt: v.createdAt,
+      canDelete: !!actorId && (owner || v.authorId === actorId),
+    }));
+
   const study = owner ? { ...st, inviteCode: st.inviteCode || null } : publicStudyView(st);
   return {
     ok: true,
     study,
     items,
     comments,
+    variations,
     mine: owner,
     canEdit: canEditItems(st, actorId, invite),
     canComment: canComment(st, actorId, invite),
@@ -348,6 +378,156 @@ function removeComment(actorId, studyId, commentId) {
   return { ok: true };
 }
 
+// ---------------- 变着记录 ----------------
+
+/**
+ * 解析并校验变着着法：接受数组或空白分隔字符串。
+ * @returns {{ok:true, moves:string[]}|{ok:false, code:string, error:string}}
+ */
+function normalizeVariationMoves(moves) {
+  let arr;
+  if (Array.isArray(moves)) {
+    for (const m of moves) {
+      if (typeof m !== 'string') {
+        return { ok: false, code: 'VALIDATION', error: '着法记录必须是合法的 USI 字符串' };
+      }
+    }
+    arr = moves.map((m) => m.trim());
+    if (arr.some((m) => !m)) {
+      return { ok: false, code: 'VALIDATION', error: '着法记录不能包含空走法' };
+    }
+  } else if (typeof moves === 'string') {
+    const s = moves.trim();
+    arr = s ? s.split(/\s+/) : [];
+  } else {
+    return { ok: false, code: 'VALIDATION', error: '着法记录必须是非空的 USI 数组或空白分隔字符串' };
+  }
+  if (arr.length < 1) {
+    return { ok: false, code: 'VALIDATION', error: '变着记录至少需要 1 手' };
+  }
+  if (arr.length > VARIATION_MAX_MOVES) {
+    return { ok: false, code: 'VALIDATION', error: `变着记录最多 ${VARIATION_MAX_MOVES} 手` };
+  }
+  for (let i = 0; i < arr.length; i += 1) {
+    if (!USI_RE.test(arr[i])) {
+      return { ok: false, code: 'VALIDATION', error: `第 ${i + 1} 个走法不是合法 USI：${arr[i]}` };
+    }
+  }
+  return { ok: true, moves: arr };
+}
+
+/**
+ * 添加变着记录：需 owner 或持有效 invite 的登录账号；对应条目必须存在；
+ * 首手必须与原谱下一手不同（除非锚点已在原谱末尾）；用原谱起点完整回放校验，
+ * 不能非法走法，也不能在终局后继续；每研究上限 200 条。
+ */
+function addVariation(actorId, studyId, { recordId, basePly, moves, note = '', invite = '' } = {}) {
+  const st = storage.getStudy(studyId);
+  if (!st) return { ok: false, code: 'NO_STUDY', error: '研究不存在' };
+  if (!actorId) return { ok: false, code: 'AUTH', error: '需要登录账号' };
+  const owner = isOwner(st, actorId);
+  const invited = !owner && inviteMatches(st, invite);
+  if (!owner && !invited) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      error: st.visibility === 'public' ? '需要邀请码才能编辑研究' : '只有作者或受邀成员能编辑研究',
+    };
+  }
+  const rec = records.getRecord(String(recordId == null ? '' : recordId).trim());
+  if (!rec) return { ok: false, code: 'NO_RECORD', error: '棋谱不存在' };
+  if (!records.canView(rec, { playerId: actorId })) {
+    return { ok: false, code: 'FORBIDDEN', error: '无权查看该棋谱' };
+  }
+  // 公开研究里的变着对所有人可见：只允许公开棋谱（owner 亦同）。
+  if (st.visibility === 'public' && rec.visibility !== 'public') {
+    return { ok: false, code: 'PRIVATE_RECORD', error: '公开研究只能添加公开棋谱的变着' };
+  }
+
+  const origMoves = Array.isArray(rec.moves) ? rec.moves.filter((m) => typeof m === 'string') : [];
+  const rawBase = typeof basePly === 'string' ? basePly.trim() : basePly;
+  if (
+    (typeof rawBase !== 'number' && typeof rawBase !== 'string')
+    || rawBase === ''
+    || (typeof rawBase === 'string' && !/^\d+$/.test(rawBase))
+    || !Number.isInteger(Number(rawBase))
+  ) {
+    return { ok: false, code: 'VALIDATION', error: 'basePly 必须是 0 到原谱手数之间的整数' };
+  }
+  const base = Number(rawBase);
+  if (base < 0 || base > origMoves.length) {
+    return { ok: false, code: 'VALIDATION', error: `basePly 必须在 0 到原谱手数（${origMoves.length}）之间` };
+  }
+  // 变着必须挂在已存在的条目 (studyId, recordId, basePly) 下。
+  const item = storage.getStudyItem(studyId, rec.id, base);
+  if (!item) return { ok: false, code: 'NO_ITEM', error: '对应条目不存在' };
+
+  const normalized = normalizeVariationMoves(moves);
+  if (!normalized.ok) return normalized;
+  const mv = normalized.moves;
+  if (base < origMoves.length && mv[0] === origMoves[base]) {
+    return { ok: false, code: 'VALIDATION', error: '变着首手必须与原谱下一手不同（必须分叉）' };
+  }
+  const startSfen = (typeof rec.startSfen === 'string' && rec.startSfen.trim())
+    ? rec.startSfen
+    : STARTING_SFEN;
+  const replay = replayMoves([...origMoves.slice(0, base), ...mv], startSfen);
+  if (!replay.ok) {
+    return { ok: false, code: 'VALIDATION', error: `变着不合法：${replay.error || '回放失败'}` };
+  }
+
+  if (storage.countStudyVariations(studyId) >= VARIATION_LIMIT) {
+    return { ok: false, code: 'VARIATION_LIMIT', error: `每个研究最多 ${VARIATION_LIMIT} 条变着记录` };
+  }
+
+  const v = {
+    id: `sv_${crypto.randomBytes(8).toString('hex')}`,
+    studyId,
+    recordId: rec.id,
+    basePly: base,
+    moves: mv,
+    note: String(note == null ? '' : note).trim().slice(0, NOTE_MAX),
+    authorId: actorId,
+    createdAt: Date.now(),
+  };
+  storage.putStudyVariation(v);
+  st.updatedAt = Date.now();
+  storage.putStudy(st);
+  return {
+    ok: true,
+    id: v.id,
+    variation: {
+      id: v.id,
+      recordId: v.recordId,
+      basePly: v.basePly,
+      moves: v.moves.slice(),
+      note: v.note,
+      authorId: v.authorId,
+      authorName: authorName(actorId),
+      createdAt: v.createdAt,
+      canDelete: true,
+    },
+  };
+}
+
+/** 删除变着记录：owner 可删任意；受邀成员只能删自己的（不要求当前仍持 invite）。 */
+function removeVariation(actorId, studyId, variationId) {
+  const st = storage.getStudy(studyId);
+  if (!st) return { ok: false, code: 'NO_STUDY', error: '研究不存在' };
+  if (!actorId) return { ok: false, code: 'AUTH', error: '需要登录账号' };
+  const v = storage.getStudyVariation(String(variationId == null ? '' : variationId));
+  if (!v || v.studyId !== studyId) {
+    return { ok: false, code: 'NO_VARIATION', error: '变着记录不存在' };
+  }
+  if (!isOwner(st, actorId) && v.authorId !== actorId) {
+    return { ok: false, code: 'FORBIDDEN', error: '只能删除自己的变着记录' };
+  }
+  storage.deleteStudyVariation(v.id);
+  st.updatedAt = Date.now();
+  storage.putStudy(st);
+  return { ok: true };
+}
+
 module.exports = {
   openingStats,
   list,
@@ -360,6 +540,8 @@ module.exports = {
   removeItem,
   addComment,
   removeComment,
+  addVariation,
+  removeVariation,
   // 供路由 / 测试复用的纯权限判断
   isOwner,
   canView,

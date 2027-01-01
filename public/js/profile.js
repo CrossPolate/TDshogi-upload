@@ -111,6 +111,7 @@
             <span class="rank-badge rank-tier-provisional" id="pRank">定级中</span>
             <span class="rank-sub" id="pRankSub">完成 10 场计分对局后定级</span>
           </div>
+          <div class="rank-history" id="pRankHistory" hidden></div>
           <div style="color:var(--text-dim);font-size:13px;margin-top:4px;" id="pRoleLabel">游客账号 · ID: <span id="pId"></span></div>
           <!-- 游客改名（免费，走 WS rename） -->
           <div style="display:flex;gap:8px;margin-top:12px;" id="renameRow">
@@ -769,7 +770,7 @@
           $('pRating').textContent = p.rating;
           // 站内段位（ranks.js）：徽章 + 定级进度 / 距下一段位所需 ELO
           if (global.RankUI && typeof global.RankUI.renderProfileRank === 'function') {
-            global.RankUI.renderProfileRank($('pRank'), $('pRankSub'), p.rank);
+            global.RankUI.renderProfileRank($('pRank'), $('pRankSub'), p.rank, $('pRankHistory'));
           }
           // 等级系统（PLAN §K7）：显示等级与当前经验，及距下一级的差额
           const lvEl = $('pLevel');

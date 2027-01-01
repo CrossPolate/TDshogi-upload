@@ -42,6 +42,34 @@
 
 .profile-rank-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .rank-sub { color: var(--text-dim, #9aa6b2); font-size: 12px; line-height: 1.5; }
+.rank-history {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-dim, #9aa6b2);
+}
+.rank-history[hidden] { display: none !important; }
+.rank-history-label { color: var(--text-dim, #9aa6b2); }
+.rank-history-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(150, 160, 175, 0.24));
+  background: rgba(255, 255, 255, 0.03);
+  white-space: nowrap;
+}
+.rank-history-date { opacity: 0.72; }
+.rank-history-item.is-up { color: var(--gold-light, #e8c46a); border-color: rgba(201, 162, 39, 0.38); }
+.rank-history-item.is-down { color: #d99c6f; border-color: rgba(190, 110, 60, 0.35); }
+.rank-history-item.is-placed { color: #a7dce6; border-color: rgba(120, 190, 205, 0.35); }
+.theme-light .rank-history-item.is-up { color: #7a560f; }
+.theme-light .rank-history-item.is-down { color: #8b4a16; }
+.theme-light .rank-history-item.is-placed { color: #275d69; }
 
 /* ---------- 终局升段 / 定级演出 ---------- */
 .rank-overlay {

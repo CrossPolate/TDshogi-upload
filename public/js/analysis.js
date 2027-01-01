@@ -209,6 +209,186 @@
     } catch (_) { return false; }
   }
 
+  // ---- 复盘成长 A2：本机跨局复盘摘要（只读 localStorage 缓存，不新增服务端数据） ----
+  const GROWTH_RECENT_LIMIT = 20;
+  const GROWTH_TREND_GROUP = 5;
+  const GROWTH_TREND_MIN_GAMES = 3;
+  const GROWTH_TREND_TOLERANCE = 0.1;
+  const GROWTH_PHASES = Object.freeze(['opening', 'middle', 'endgame']);
+
+  /** 实际落子序号 → 阶段：开局 1–30、中盘 31–80、残局 81+（按手数，不按局面数组下标） */
+  function phaseForPly(ply) {
+    const n = Math.floor(Number(ply) || 0);
+    if (n <= 0) return null;
+    if (n <= 30) return 'opening';
+    if (n <= 80) return 'middle';
+    return 'endgame';
+  }
+
+  function per100(count, moves) {
+    if (!Number.isFinite(count) || !Number.isFinite(moves) || moves <= 0) return null;
+    return Math.round((count / moves) * 1000) / 10;
+  }
+
+  /**
+   * 读取本机已分析缓存（tdshogi_analysis_v2_*），按缓存写入时间 createdAt 降序。
+   * 只做读取与结构校验；坏数据/旧版本/不可访问存储一律跳过，不修改缓存。
+   * 注意：createdAt 是分析结果保存时间，不是对局时间。
+   */
+  function recentAnalyses(limit = GROWTH_RECENT_LIMIT) {
+    const out = [];
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return out;
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith(CACHE_PREFIX)) continue;
+        let data;
+        try { data = JSON.parse(localStorage.getItem(k) || 'null'); } catch (_) { continue; }
+        if (!data || typeof data !== 'object' || !Array.isArray(data.positions) || data.positions.length < 2) continue;
+        out.push({
+          ...data,
+          recordId: data.recordId || k.slice(CACHE_PREFIX.length),
+          createdAt: Number.isFinite(Number(data.createdAt)) ? Number(data.createdAt) : 0,
+        });
+      }
+    } catch (_) { return []; }
+    out.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+    const cap = Math.max(1, Math.min(GROWTH_RECENT_LIMIT, Number(limit) || GROWTH_RECENT_LIMIT));
+    return out.slice(0, cap);
+  }
+
+  function aggregateGrowth(entries) {
+    const phases = {
+      opening: { moves: 0, key: 0 },
+      middle: { moves: 0, key: 0 },
+      endgame: { moves: 0, key: 0 },
+    };
+    let moves = 0;
+    let key = 0;
+    let blunders = 0;
+    let mistakes = 0;
+    let inaccuracies = 0;
+    for (const entry of entries) {
+      const positions = entry.positions;
+      const findings = deriveMistakes({ moves: [] }, entry);
+      const byPly = new Map(findings.map((m) => [m.ply, m]));
+      for (let ply = 1; ply < positions.length; ply += 1) {
+        const before = moverCp(validCp(positions[ply - 1] && positions[ply - 1].cp), ply);
+        const after = moverCp(validCp(positions[ply] && positions[ply].cp), ply);
+        // 只有相邻两个局面都有可比较评价的手数才进入分母
+        if (!Number.isFinite(before) || !Number.isFinite(after)) continue;
+        moves += 1;
+        const ph = phaseForPly(ply);
+        if (ph) phases[ph].moves += 1;
+        const f = byPly.get(ply);
+        if (!f) continue;
+        if (f.tag === 'blunder') blunders += 1;
+        else if (f.tag === 'mistake') mistakes += 1;
+        else if (f.tag === 'inaccuracy') inaccuracies += 1;
+        if (f.tag === 'blunder' || f.tag === 'mistake') {
+          key += 1;
+          if (ph) phases[ph].key += 1;
+        }
+      }
+    }
+    return {
+      games: entries.length,
+      moves,
+      key,
+      blunders,
+      mistakes,
+      inaccuracies,
+      per100: {
+        key: per100(key, moves),
+        blunder: per100(blunders, moves),
+        mistake: per100(mistakes, moves),
+      },
+      phases: Object.fromEntries(GROWTH_PHASES.map((ph) => [ph, {
+        moves: phases[ph].moves,
+        key: phases[ph].key,
+        per100: per100(phases[ph].key, phases[ph].moves),
+      }])),
+    };
+  }
+
+  /**
+   * 跨局复盘摘要（纯函数；不读取 DOM/存储）。输入为本机缓存条目数组。
+   * - 去重：同 recordId 只保留 createdAt 最新一条；无效条目忽略并按时间降序。
+   * - 分母：所有「相邻局面评分都可比较」的有效手数；每百手关键手 = 失误+恶手 ÷ 有效手数 × 100。
+   * - 趋势：最近最多 5 局对比此前最多 5 局，两组各至少 3 局且引擎/深度配置一致；
+   *   相对变化在 ±10% 内视为基本持平，否则标为样本变化参考（不是个人棋力或真实胜率）。
+   * - 阶段按实际手数 1–30 / 31–80 / 81+ 划分。
+   */
+  function buildGrowthReport(input) {
+    const raw = Array.isArray(input) ? input : [];
+    const normalized = raw.filter((e) => e && typeof e === 'object' && Array.isArray(e.positions) && e.positions.length >= 2)
+      .map((e, i) => ({
+        ...e,
+        recordId: e.recordId || `__anon_${i}`,
+        createdAt: Number.isFinite(Number(e.createdAt)) ? Number(e.createdAt) : 0,
+      }))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const seen = new Set();
+    const entries = [];
+    for (const e of normalized) {
+      if (seen.has(e.recordId)) continue;
+      seen.add(e.recordId);
+      entries.push(e);
+    }
+    const agg = aggregateGrowth(entries);
+    if (!entries.length) {
+      return { ...agg, trend: { direction: null, reason: 'empty' }, comparable: null, latestAt: null };
+    }
+    const configs = new Set(entries.map((e) => `${String(e.engine || 'unknown')}|${e.depth == null ? 'unknown' : String(e.depth)}`));
+    const comparable = configs.size === 1 ? { engine: entries[0].engine || null, depth: entries[0].depth == null ? null : entries[0].depth } : null;
+    const trend = {
+      direction: null,
+      reason: 'insufficient',
+      recentGames: 0,
+      earlierGames: 0,
+      recentPer100: null,
+      earlierPer100: null,
+      changePct: null,
+    };
+    if (entries.length < GROWTH_TREND_MIN_GAMES * 2) {
+      // 保留样本不足的状态
+    } else if (!comparable) {
+      trend.reason = 'mixed_config';
+    } else {
+      const recentCount = Math.min(GROWTH_TREND_GROUP, entries.length - GROWTH_TREND_MIN_GAMES);
+      const recentEntries = entries.slice(0, recentCount);
+      const earlierEntries = entries.slice(recentCount, recentCount + GROWTH_TREND_GROUP);
+      const recentAgg = aggregateGrowth(recentEntries);
+      const earlierAgg = aggregateGrowth(earlierEntries);
+      trend.recentGames = recentAgg.games;
+      trend.earlierGames = earlierAgg.games;
+      trend.recentPer100 = recentAgg.per100.key;
+      trend.earlierPer100 = earlierAgg.per100.key;
+      if (recentAgg.games < GROWTH_TREND_MIN_GAMES || earlierAgg.games < GROWTH_TREND_MIN_GAMES
+        || trend.recentPer100 == null || trend.earlierPer100 == null) {
+        trend.reason = 'insufficient';
+      } else {
+        let change;
+        if (trend.earlierPer100 === 0) {
+          change = trend.recentPer100 === 0 ? 0 : 1;
+        } else {
+          change = (trend.recentPer100 - trend.earlierPer100) / trend.earlierPer100;
+        }
+        trend.changePct = Math.round(change * 1000) / 10;
+        if (change <= -GROWTH_TREND_TOLERANCE) trend.direction = 'better';
+        else if (change >= GROWTH_TREND_TOLERANCE) trend.direction = 'worse';
+        else trend.direction = 'flat';
+        trend.reason = null;
+      }
+    }
+    return {
+      ...agg,
+      trend,
+      comparable,
+      latestAt: entries[0].createdAt || null,
+    };
+  }
+
   function workerUrl() {
     const base = (typeof document !== 'undefined' && document.baseURI) || (typeof location !== 'undefined' ? location.href : '');
     return new URL('analysis-worker.js', base).href;
@@ -413,6 +593,11 @@
     classifyLoss,
     summarize,
     deriveMistakes,
+    GROWTH_RECENT_LIMIT,
+    GROWTH_PHASES,
+    phaseForPly,
+    recentAnalyses,
+    buildGrowthReport,
     isSupported,
     loadCached,
     saveCached,

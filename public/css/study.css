@@ -1,5 +1,5 @@
 /* ============================================================
-   study.css — 研究板（共享研究 / 邀请协作 / 条目与评论）
+   study.css — 研究板（共享研究 / 邀请协作 / 条目、变着记录与评论）
    ------------------------------------------------------------
    接入方式（由主控统一处理）：
      · public/app.html 加入 <link rel="stylesheet" href="css/study.css">
@@ -427,6 +427,136 @@
   margin-top: 6px;
 }
 
+/* ---------- 变着记录（条目下异步补充，非实时变化树） ---------- */
+.study-vars {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  min-width: 0;
+}
+.study-vars-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.study-vars-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--gold-light);
+}
+.study-var-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+.study-var-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  min-width: 0;
+}
+.study-var {
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 65%, transparent);
+  min-width: 0;
+}
+.study-var-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-dim);
+  min-width: 0;
+}
+.study-var-author {
+  font-weight: 700;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.study-var-base { color: var(--gold-light); }
+.study-var-time { color: var(--text-dim); }
+.study-var-del { margin-left: auto; }
+.study-var-moves {
+  display: block;
+  margin-top: 4px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--bg-3, var(--bg));
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
+  /* 长 USI 序列不撑破条目/页面：允许在任意位置折行 */
+  overflow-x: hidden;
+}
+.study-var-note {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+.study-var-empty {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.study-var-add {
+  margin-top: 7px;
+  padding: 7px 9px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  min-width: 0;
+}
+.study-var-add-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-dim);
+  list-style-position: inside;
+  overflow-wrap: anywhere;
+}
+.study-var-add-summary:hover { color: var(--gold-light); }
+.study-var-add[open] .study-var-add-summary { color: var(--gold-light); margin-bottom: 7px; }
+.study-var-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.study-var-form .input { width: 100%; max-width: 100%; min-width: 0; }
+.study-var-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.study-var-error {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--red-light);
+  overflow-wrap: anywhere;
+}
+.study-var-error[hidden] { display: none !important; }
+
 .study-add-box {
   margin-top: 10px;
   padding: 10px 12px;
@@ -500,6 +630,7 @@
 .study-row .btn:focus-visible,
 .study-detail .btn:focus-visible,
 .study-detail a:focus-visible,
+.study-detail summary:focus-visible,
 .study-guest a:focus-visible {
   outline: 2px solid var(--gold-light);
   outline-offset: 2px;
@@ -537,6 +668,10 @@
   .study-invite-row .btn { flex: 1 1 auto; }
 
   .study-item-actions .btn { flex: 1 1 auto; }
+  .study-var-head { align-items: flex-start; }
+  .study-var-del { margin-left: 0; }
+  .study-var-add-summary { padding: 2px 0; }
+  .study-var-form-actions .btn { flex: 1 1 100%; width: 100%; }
   .study-comment-del { margin-left: 0; }
   .study-comment-form .btn { align-self: stretch; width: 100%; }
 

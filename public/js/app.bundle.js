@@ -744,6 +744,186 @@
     } catch (_) { return false; }
   }
 
+  // ---- 复盘成长 A2：本机跨局复盘摘要（只读 localStorage 缓存，不新增服务端数据） ----
+  const GROWTH_RECENT_LIMIT = 20;
+  const GROWTH_TREND_GROUP = 5;
+  const GROWTH_TREND_MIN_GAMES = 3;
+  const GROWTH_TREND_TOLERANCE = 0.1;
+  const GROWTH_PHASES = Object.freeze(['opening', 'middle', 'endgame']);
+
+  /** 实际落子序号 → 阶段：开局 1–30、中盘 31–80、残局 81+（按手数，不按局面数组下标） */
+  function phaseForPly(ply) {
+    const n = Math.floor(Number(ply) || 0);
+    if (n <= 0) return null;
+    if (n <= 30) return 'opening';
+    if (n <= 80) return 'middle';
+    return 'endgame';
+  }
+
+  function per100(count, moves) {
+    if (!Number.isFinite(count) || !Number.isFinite(moves) || moves <= 0) return null;
+    return Math.round((count / moves) * 1000) / 10;
+  }
+
+  /**
+   * 读取本机已分析缓存（tdshogi_analysis_v2_*），按缓存写入时间 createdAt 降序。
+   * 只做读取与结构校验；坏数据/旧版本/不可访问存储一律跳过，不修改缓存。
+   * 注意：createdAt 是分析结果保存时间，不是对局时间。
+   */
+  function recentAnalyses(limit = GROWTH_RECENT_LIMIT) {
+    const out = [];
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return out;
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith(CACHE_PREFIX)) continue;
+        let data;
+        try { data = JSON.parse(localStorage.getItem(k) || 'null'); } catch (_) { continue; }
+        if (!data || typeof data !== 'object' || !Array.isArray(data.positions) || data.positions.length < 2) continue;
+        out.push({
+          ...data,
+          recordId: data.recordId || k.slice(CACHE_PREFIX.length),
+          createdAt: Number.isFinite(Number(data.createdAt)) ? Number(data.createdAt) : 0,
+        });
+      }
+    } catch (_) { return []; }
+    out.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+    const cap = Math.max(1, Math.min(GROWTH_RECENT_LIMIT, Number(limit) || GROWTH_RECENT_LIMIT));
+    return out.slice(0, cap);
+  }
+
+  function aggregateGrowth(entries) {
+    const phases = {
+      opening: { moves: 0, key: 0 },
+      middle: { moves: 0, key: 0 },
+      endgame: { moves: 0, key: 0 },
+    };
+    let moves = 0;
+    let key = 0;
+    let blunders = 0;
+    let mistakes = 0;
+    let inaccuracies = 0;
+    for (const entry of entries) {
+      const positions = entry.positions;
+      const findings = deriveMistakes({ moves: [] }, entry);
+      const byPly = new Map(findings.map((m) => [m.ply, m]));
+      for (let ply = 1; ply < positions.length; ply += 1) {
+        const before = moverCp(validCp(positions[ply - 1] && positions[ply - 1].cp), ply);
+        const after = moverCp(validCp(positions[ply] && positions[ply].cp), ply);
+        // 只有相邻两个局面都有可比较评价的手数才进入分母
+        if (!Number.isFinite(before) || !Number.isFinite(after)) continue;
+        moves += 1;
+        const ph = phaseForPly(ply);
+        if (ph) phases[ph].moves += 1;
+        const f = byPly.get(ply);
+        if (!f) continue;
+        if (f.tag === 'blunder') blunders += 1;
+        else if (f.tag === 'mistake') mistakes += 1;
+        else if (f.tag === 'inaccuracy') inaccuracies += 1;
+        if (f.tag === 'blunder' || f.tag === 'mistake') {
+          key += 1;
+          if (ph) phases[ph].key += 1;
+        }
+      }
+    }
+    return {
+      games: entries.length,
+      moves,
+      key,
+      blunders,
+      mistakes,
+      inaccuracies,
+      per100: {
+        key: per100(key, moves),
+        blunder: per100(blunders, moves),
+        mistake: per100(mistakes, moves),
+      },
+      phases: Object.fromEntries(GROWTH_PHASES.map((ph) => [ph, {
+        moves: phases[ph].moves,
+        key: phases[ph].key,
+        per100: per100(phases[ph].key, phases[ph].moves),
+      }])),
+    };
+  }
+
+  /**
+   * 跨局复盘摘要（纯函数；不读取 DOM/存储）。输入为本机缓存条目数组。
+   * - 去重：同 recordId 只保留 createdAt 最新一条；无效条目忽略并按时间降序。
+   * - 分母：所有「相邻局面评分都可比较」的有效手数；每百手关键手 = 失误+恶手 ÷ 有效手数 × 100。
+   * - 趋势：最近最多 5 局对比此前最多 5 局，两组各至少 3 局且引擎/深度配置一致；
+   *   相对变化在 ±10% 内视为基本持平，否则标为样本变化参考（不是个人棋力或真实胜率）。
+   * - 阶段按实际手数 1–30 / 31–80 / 81+ 划分。
+   */
+  function buildGrowthReport(input) {
+    const raw = Array.isArray(input) ? input : [];
+    const normalized = raw.filter((e) => e && typeof e === 'object' && Array.isArray(e.positions) && e.positions.length >= 2)
+      .map((e, i) => ({
+        ...e,
+        recordId: e.recordId || `__anon_${i}`,
+        createdAt: Number.isFinite(Number(e.createdAt)) ? Number(e.createdAt) : 0,
+      }))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const seen = new Set();
+    const entries = [];
+    for (const e of normalized) {
+      if (seen.has(e.recordId)) continue;
+      seen.add(e.recordId);
+      entries.push(e);
+    }
+    const agg = aggregateGrowth(entries);
+    if (!entries.length) {
+      return { ...agg, trend: { direction: null, reason: 'empty' }, comparable: null, latestAt: null };
+    }
+    const configs = new Set(entries.map((e) => `${String(e.engine || 'unknown')}|${e.depth == null ? 'unknown' : String(e.depth)}`));
+    const comparable = configs.size === 1 ? { engine: entries[0].engine || null, depth: entries[0].depth == null ? null : entries[0].depth } : null;
+    const trend = {
+      direction: null,
+      reason: 'insufficient',
+      recentGames: 0,
+      earlierGames: 0,
+      recentPer100: null,
+      earlierPer100: null,
+      changePct: null,
+    };
+    if (entries.length < GROWTH_TREND_MIN_GAMES * 2) {
+      // 保留样本不足的状态
+    } else if (!comparable) {
+      trend.reason = 'mixed_config';
+    } else {
+      const recentCount = Math.min(GROWTH_TREND_GROUP, entries.length - GROWTH_TREND_MIN_GAMES);
+      const recentEntries = entries.slice(0, recentCount);
+      const earlierEntries = entries.slice(recentCount, recentCount + GROWTH_TREND_GROUP);
+      const recentAgg = aggregateGrowth(recentEntries);
+      const earlierAgg = aggregateGrowth(earlierEntries);
+      trend.recentGames = recentAgg.games;
+      trend.earlierGames = earlierAgg.games;
+      trend.recentPer100 = recentAgg.per100.key;
+      trend.earlierPer100 = earlierAgg.per100.key;
+      if (recentAgg.games < GROWTH_TREND_MIN_GAMES || earlierAgg.games < GROWTH_TREND_MIN_GAMES
+        || trend.recentPer100 == null || trend.earlierPer100 == null) {
+        trend.reason = 'insufficient';
+      } else {
+        let change;
+        if (trend.earlierPer100 === 0) {
+          change = trend.recentPer100 === 0 ? 0 : 1;
+        } else {
+          change = (trend.recentPer100 - trend.earlierPer100) / trend.earlierPer100;
+        }
+        trend.changePct = Math.round(change * 1000) / 10;
+        if (change <= -GROWTH_TREND_TOLERANCE) trend.direction = 'better';
+        else if (change >= GROWTH_TREND_TOLERANCE) trend.direction = 'worse';
+        else trend.direction = 'flat';
+        trend.reason = null;
+      }
+    }
+    return {
+      ...agg,
+      trend,
+      comparable,
+      latestAt: entries[0].createdAt || null,
+    };
+  }
+
   function workerUrl() {
     const base = (typeof document !== 'undefined' && document.baseURI) || (typeof location !== 'undefined' ? location.href : '');
     return new URL('analysis-worker.js', base).href;
@@ -948,6 +1128,11 @@
     classifyLoss,
     summarize,
     deriveMistakes,
+    GROWTH_RECENT_LIMIT,
+    GROWTH_PHASES,
+    phaseForPly,
+    recentAnalyses,
+    buildGrowthReport,
     isSupported,
     loadCached,
     saveCached,
@@ -5134,27 +5319,65 @@
     return `<span class="${cls.join(' ')}" title="${esc(rankTitle(r))}">${esc(r.label || tr('定级中'))}</span>`;
   }
 
-  /** 个人页身份卡：徽章 + 一行说明（定级进度 / 最高段位 / 晋级所需 ELO） */
-  function renderProfileRank(badgeEl, subEl, rank) {
+  function formatRankDay(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n)) return '';
+    const d = new Date(n);
+    if (!Number.isFinite(d.getTime())) return '';
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${mm}-${dd}`;
+  }
+
+  /** 个人页身份卡：徽章 + 一行说明（保护提示 / 定级进度 / 最高段位 / 晋级所需 ELO）+ 最近段位历程 */
+  function renderProfileRank(badgeEl, subEl, rank, historyEl) {
     const r = normalize(rank);
     if (badgeEl) {
       badgeEl.className = ['rank-badge', 'rank-badge--lg', tierClass(r)].join(' ');
       badgeEl.textContent = r.label || tr('定级中');
       badgeEl.title = rankTitle(r);
     }
-    if (!subEl) return;
-    if (r.provisional) {
-      const left = Math.max(0, (r.gamesNeeded || 10) - (r.gamesPlayed || 0));
-      subEl.textContent = left > 0
-        ? tr('再完成 {n} 场计分对局后定级', { n: left })
-        : tr('第 10 场结算完成后定级');
+    if (subEl) {
+      if (r.provisional) {
+        const left = Math.max(0, (r.gamesNeeded || 10) - (r.gamesPlayed || 0));
+        subEl.textContent = left > 0
+          ? tr('再完成 {n} 场计分对局后定级', { n: left })
+          : tr('第 10 场结算完成后定级');
+      } else {
+        const parts = [];
+        const prot = r.protection;
+        // 保护提示完全由服务端派生字段驱动：低于降段线 + 已累计场次 + 剩余场次
+        if (prot && prot.losses > 0 && prot.atRisk === true) {
+          parts.push('⚠ ' + tr('当前低于降段线 {line}，已连续 {n} 场；若再连续 {left} 场低于该线，将降段。', {
+            line: prot.threshold, n: prot.losses, left: Math.max(0, Number(prot.remaining) || 0),
+          }));
+        }
+        if (r.highest && r.highest.label && r.highest.label !== r.label) parts.push(tr('最高 {label}', { label: r.highest.label }));
+        if (r.next) parts.push(tr('距{label}还需 {n} ELO', { label: r.next.label, n: r.next.need == null ? '—' : r.next.need }));
+        else parts.push(tr('已达当前最高段位'));
+        subEl.textContent = parts.join(' · ');
+      }
+    }
+    if (!historyEl) return;
+    const hist = (Array.isArray(r.history) ? r.history : [])
+      .filter((h) => h && h.direction).slice(-3).reverse();
+    if (!hist.length) {
+      historyEl.hidden = true;
+      historyEl.innerHTML = '';
+      if (historyEl.style) historyEl.style.display = 'none';
       return;
     }
-    const parts = [];
-    if (r.highest && r.highest.label && r.highest.label !== r.label) parts.push(tr('最高 {label}', { label: r.highest.label }));
-    if (r.next) parts.push(tr('距{label}还需 {n} ELO', { label: r.next.label, n: r.next.need == null ? '—' : r.next.need }));
-    else parts.push(tr('已达当前最高段位'));
-    subEl.textContent = parts.join(' · ');
+    const items = hist.map((h) => {
+      const label = h.direction === 'placed' ? tr('定级') : h.direction === 'up' ? tr('晋升') : h.direction === 'down' ? tr('降至') : '';
+      const detail = h.direction === 'down'
+        ? `${h.from || ''} → ${h.to || ''}`
+        : `${h.to || ''}`;
+      const day = formatRankDay(h.at);
+      return `<span class="rank-history-item is-${esc(h.direction)}">${day ? `<span class="rank-history-date">${esc(day)}</span>` : ''}<span>${esc(label)} ${esc(detail)}</span></span>`;
+    }).join('');
+    historyEl.innerHTML = `<span class="rank-history-label">${esc(tr('段位历程'))}</span>${items}`;
+    historyEl.hidden = false;
+    if (historyEl.style) historyEl.style.display = '';
   }
 
   function readSeen() {
@@ -15423,6 +15646,7 @@
             <span class="rank-badge rank-tier-provisional" id="pRank">定级中</span>
             <span class="rank-sub" id="pRankSub">完成 10 场计分对局后定级</span>
           </div>
+          <div class="rank-history" id="pRankHistory" hidden></div>
           <div style="color:var(--text-dim);font-size:13px;margin-top:4px;" id="pRoleLabel">游客账号 · ID: <span id="pId"></span></div>
           <!-- 游客改名（免费，走 WS rename） -->
           <div style="display:flex;gap:8px;margin-top:12px;" id="renameRow">
@@ -16081,7 +16305,7 @@
           $('pRating').textContent = p.rating;
           // 站内段位（ranks.js）：徽章 + 定级进度 / 距下一段位所需 ELO
           if (global.RankUI && typeof global.RankUI.renderProfileRank === 'function') {
-            global.RankUI.renderProfileRank($('pRank'), $('pRankSub'), p.rank);
+            global.RankUI.renderProfileRank($('pRank'), $('pRankSub'), p.rank, $('pRankHistory'));
           }
           // 等级系统（PLAN §K7）：显示等级与当前经验，及距下一级的差额
           const lvEl = $('pLevel');
@@ -17244,13 +17468,15 @@
 'use strict';
 
 /**
- * study.js — 开局统计 + 异步共享研究板（1.9 / schema v7）。
+ * study.js — 开局统计 + 异步共享研究板（1.9 / schema v8）。
  *
  * - 开局统计：只读公开棋谱摘要列，保持旧行为。
  * - 研究板：我的/公开筛选、新建研究、详情、owner 编辑与邀请码管理、
- *   条目（作者/备注/手数/复盘）增删、评论增删；mount 读取 URL `study` / `invite` 自动打开。
+ *   条目（作者/备注/手数/复盘/查看锚点局面）增删、变着记录（列表/折叠添加/删除）、
+ *   评论增删；mount 读取 URL `study` / `invite` 自动打开。
  * - 权限完全以服务端 detail 返回的 mine / canEdit / canComment / items[].canDelete /
- *   comments[].canDelete 为准，前端不自行推断；游客只看到登录引导。
+ *   comments[].canDelete / variations[].canDelete 为准，前端不自行推断；游客只看到登录引导。
+ * - 变着记录是异步补充（不是实时变化树）：界面称「变着记录」，备注/走法/作者均 esc 转义。
  * - 样式在 public/css/study.css；新文案走现有 tr，不改 i18n.js。
  */
 (function (global) {
@@ -17288,7 +17514,7 @@
       <div class="pz-head">
         <div>
           <div class="pz-title">共享研究板</div>
-          <div class="pz-sub">把棋谱整理成研究，邀请好友异步补充条目与评论；公开研究所有人可看，私密研究仅自己与持邀请链接的成员可见。</div>
+          <div class="pz-sub">把棋谱整理成研究，邀请好友异步补充条目、变着记录与评论；公开研究所有人可看，私密研究仅自己与持邀请链接的成员可见。</div>
         </div>
       </div>
 
@@ -17502,8 +17728,65 @@
             ${it.note ? `<div class="study-item-note">${esc(it.note)}</div>` : ''}
             <div class="study-item-actions">
               ${!hidden && r ? `<a class="btn btn-ghost btn-sm" href="/review?id=${encodeURIComponent(r.id)}${it.ply ? `&ply=${encodeURIComponent(it.ply)}` : ''}">${esc(tr('复盘'))}</a>` : ''}
+              ${!hidden && r ? `<a class="btn btn-ghost btn-sm" href="/review?id=${encodeURIComponent(r.id)}&ply=${encodeURIComponent(Number(it.ply) || 0)}">${esc(tr('查看锚点局面'))}</a>` : ''}
               ${it.canDelete ? `<button class="btn btn-ghost btn-sm study-danger" data-study-item-del="${esc(it.recordId)}" data-ply="${esc(it.ply || 0)}" type="button">${esc(tr('移除'))}</button>` : ''}
             </div>
+            ${!hidden && r ? variationsHtml(it) : ''}
+          </div>`;
+      }
+
+      function variationsFor(it) {
+        const list = (detailData && detailData.variations) || [];
+        const rid = String(it.recordId || '');
+        const ply = Number(it.ply) || 0;
+        return list.filter((v) => String(v.recordId) === rid && (Number(v.basePly) || 0) === ply);
+      }
+
+      function variationHtml(v) {
+        const moves = Array.isArray(v.moves) ? v.moves.join(' ') : '';
+        return `
+          <div class="study-var" data-study-var-id="${esc(v.id)}">
+            <div class="study-var-head">
+              <span class="study-var-author">${esc(v.authorName || tr('用户'))}</span>
+              <span class="study-var-base">${esc(tr('第 {n} 手后', { n: Number(v.basePly) || 0 }))}</span>
+              <span class="study-var-time">${esc(formatTime(v.createdAt))}</span>
+              ${v.canDelete ? `<button class="btn btn-ghost btn-sm study-danger study-var-del" data-study-var-del="${esc(v.id)}" type="button">${esc(tr('删除'))}</button>` : ''}
+            </div>
+            <code class="study-var-moves">${esc(moves)}</code>
+            ${v.note ? `<div class="study-var-note">${esc(v.note)}</div>` : ''}
+          </div>`;
+      }
+
+      function variationsHtml(it) {
+        const vars = variationsFor(it);
+        const canAdd = !!(detailData && detailData.canEdit);
+        return `
+          <div class="study-vars" data-study-vars-record="${esc(it.recordId)}" data-study-vars-ply="${esc(Number(it.ply) || 0)}">
+            <div class="study-vars-head">
+              <span class="study-vars-title">${esc(tr('变着记录'))}</span>
+              <span class="study-var-count">${vars.length}</span>
+            </div>
+            ${vars.length
+              ? `<div class="study-var-list">${vars.map(variationHtml).join('')}</div>`
+              : `<div class="study-var-empty">${esc(tr('还没有变着记录。'))}</div>`}
+            ${canAdd ? `
+              <details class="study-var-add">
+                <summary class="study-var-add-summary">${esc(tr('添加变着记录'))}</summary>
+                <div class="study-var-form" data-study-var-record="${esc(it.recordId)}" data-study-var-ply="${esc(Number(it.ply) || 0)}">
+                  <label class="study-field">
+                    <span class="study-field-label">${esc(tr('变着走法（USI，空白分隔，1–120 手）'))}</span>
+                    <textarea class="input study-textarea study-var-moves-input" rows="2" maxlength="1600" placeholder="${esc(tr('例如：2g2f 8c8d 2f2e（首手须与原谱下一手不同）'))}" aria-label="${esc(tr('变着走法（USI）'))}"></textarea>
+                  </label>
+                  <label class="study-field">
+                    <span class="study-field-label">${esc(tr('备注（可选，≤200 字）'))}</span>
+                    <input class="input study-var-note-input" maxlength="200" placeholder="${esc(tr('这条变着的思路（可选）'))}" aria-label="${esc(tr('变着备注（可选）'))}">
+                  </label>
+                  <div class="study-var-form-actions">
+                    <button class="btn btn-primary btn-sm" data-study-var-submit type="button">${esc(tr('添加变着记录'))}</button>
+                  </div>
+                  <div class="study-var-error" role="alert" hidden></div>
+                </div>
+              </details>` : ''}
           </div>`;
       }
 
@@ -17573,7 +17856,7 @@
               ${inviteLink ? `
                 <div class="study-invite-box">
                   <div class="study-section-title">${esc(tr('邀请协作'))}</div>
-                  <div class="study-invite-hint">${esc(tr('持链接的登录成员可查看此研究、添加条目（仅自己可看的棋谱）与评论；轮换后旧链接立即失效。'))}</div>
+                  <div class="study-invite-hint">${esc(tr('持链接的登录成员可查看此研究、添加条目、变着记录与评论（条目仅限自己可看的棋谱，公开研究仅公开棋谱）；轮换后旧链接立即失效。'))}</div>
                   <div class="study-invite-row">
                     <input class="input study-invite-input" id="studyInviteLink" readonly value="${esc(inviteLink)}" aria-label="${esc(tr('邀请链接'))}">
                     <button class="btn btn-primary btn-sm" data-study-copy-invite type="button">${esc(tr('复制链接'))}</button>
@@ -17594,7 +17877,7 @@
                   <input class="input study-add-note" id="studyNote" maxlength="200" placeholder="${esc(tr('备注（可选）'))}" aria-label="${esc(tr('备注（可选）'))}">
                   <button class="btn btn-primary btn-sm" id="studyAddItem" type="button">${esc(tr('添加条目'))}</button>
                 </div>
-                <div class="study-add-hint">${esc(tr('受邀成员只能添加自己有权查看的棋谱；公开研究仅可添加公开棋谱。'))}</div>
+                <div class="study-add-hint">${esc(tr('受邀成员只能添加自己有权查看的棋谱；公开研究仅可添加公开棋谱。条目下可继续添加合法变着记录。'))}</div>
               </div>` : ''}
           </section>
 
@@ -17700,7 +17983,7 @@
 
       async function deleteStudy(id) {
         if (!id) return;
-        if (!global.confirm(tr('确认删除这个研究？删除后条目与评论一并移除，无法恢复。'))) return;
+        if (!global.confirm(tr('确认删除这个研究？删除后条目、变着记录与评论一并移除，无法恢复。'))) return;
         try {
           await apiSend('DELETE', `/api/studies/${encodeURIComponent(id)}`);
           toast(tr('研究已删除'));
@@ -17772,6 +18055,51 @@
         } catch (e) { toast(e.message); }
       }
 
+      // 变着记录：失败时不重渲染，保留已输入的走法与备注，并在表单内提示原因。
+      async function addVariation(form) {
+        if (!openId || !detailData || !detailData.canEdit || !form) return;
+        const recordId = form.getAttribute('data-study-var-record') || '';
+        const basePly = Number(form.getAttribute('data-study-var-ply')) || 0;
+        const movesEl = form.querySelector('.study-var-moves-input');
+        const noteEl = form.querySelector('.study-var-note-input');
+        const errEl = form.querySelector('.study-var-error');
+        const moves = movesEl ? movesEl.value : '';
+        const note = noteEl ? noteEl.value : '';
+        const showError = (msg) => {
+          if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+          toast(msg);
+        };
+        if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+        if (!moves.trim()) return showError(tr('请输入变着走法（USI）'));
+        try {
+          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/variations`, {
+            recordId, basePly, moves, note, invite: openInvite,
+          });
+          if (!alive) return;
+          toast(tr('变着记录已添加'));
+          await refreshDetail();
+        } catch (e) {
+          if (!alive) return;
+          const msg = (e.status === 403 && detailData && !detailData.mine)
+            ? tr('邀请码已失效或无权添加变着记录')
+            : e.message;
+          showError(msg);
+        }
+      }
+
+      async function removeVariation(variationId) {
+        if (!openId || !variationId) return;
+        if (!global.confirm(tr('确认删除这条变着记录？'))) return;
+        try {
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/variations/${encodeURIComponent(variationId)}`);
+          if (!alive) return;
+          toast(tr('变着记录已删除'));
+          await refreshDetail();
+        } catch (e) {
+          if (alive) toast(e.message);
+        }
+      }
+
       async function addComment() {
         if (!openId || !detailData || !detailData.canComment) return;
         const body = ($('studyCommentBody') && $('studyCommentBody').value || '').trim();
@@ -17823,6 +18151,10 @@
         const itemDel = t.closest('[data-study-item-del]');
         if (itemDel) return removeItem(itemDel.getAttribute('data-study-item-del'), itemDel.getAttribute('data-ply'));
         if (t.closest('#studyAddItem')) return addItem();
+        const varSubmit = t.closest('[data-study-var-submit]');
+        if (varSubmit) return addVariation(varSubmit.closest('.study-var-form'));
+        const varDel = t.closest('[data-study-var-del]');
+        if (varDel) return removeVariation(varDel.getAttribute('data-study-var-del'));
         if (t.closest('#studyCommentSend')) return addComment();
         const commentDel = t.closest('[data-comment-del]');
         if (commentDel) return removeComment(commentDel.getAttribute('data-comment-del'));
@@ -20008,6 +20340,7 @@
         if (host.getAttribute && host.getAttribute('data-rv-growth-built') === '1') return;
         if (host.setAttribute) host.setAttribute('data-rv-growth-built', '1');
         host.innerHTML = `
+          <div class="rv-growth-report" id="rvGrowthReport" hidden style="display:none;"></div>
           <div class="rv-growth-head">
             <div class="rv-growth-title">${esc(tr('关键手 / 问题手'))}</div>
             <div class="rv-growth-tools">
@@ -20027,6 +20360,65 @@
           <div class="rv-growth-empty" id="rvMistakeEmpty" hidden style="display:none;"></div>
           <div class="rv-growth-legend">${esc(tr('点击一项可定位到走错之前的局面；棋盘箭头：红色为实战着法，绿色为推荐着法。'))}</div>
         `;
+      }
+
+      /** 跨局复盘摘要：只读 AnalysisEngine 本机缓存并聚合；样本不足/混合配置/无缓存时降级 */
+      function renderGrowthReport() {
+        const box = $('rvGrowthReport');
+        if (!box) return;
+        const AE = global.AnalysisEngine;
+        let rep = null;
+        try {
+          if (AE && typeof AE.recentAnalyses === 'function' && typeof AE.buildGrowthReport === 'function') {
+            rep = AE.buildGrowthReport(AE.recentAnalyses(20));
+          }
+        } catch (_) { rep = null; }
+        if (!rep || !rep.games) {
+          box.hidden = true;
+          box.innerHTML = '';
+          if (box.style) box.style.display = 'none';
+          return;
+        }
+        const p100 = (k) => (rep.per100 && rep.per100[k] != null ? String(rep.per100[k]) : '—');
+        const phases = rep.phases || {};
+        const phaseHtml = ['opening', 'middle', 'endgame'].map((ph) => {
+          const label = ph === 'opening' ? tr('开局') : ph === 'middle' ? tr('中盘') : tr('残局');
+          const v = phases[ph] || { per100: null, moves: 0 };
+          return `<span class="rv-report-phase" title="${esc(tr('该阶段有效手数：{n}', { n: v.moves || 0 }))}"><span class="rv-report-k">${esc(label)}</span><b>${esc(v.per100 == null ? '—' : v.per100)}</b><span class="rv-report-unit">${esc(tr('/百手'))}</span></span>`;
+        }).join('');
+        let trendHtml = '';
+        const t = rep.trend || {};
+        if (t.direction) {
+          const tclass = t.direction === 'better' ? ' is-better' : t.direction === 'worse' ? ' is-worse' : '';
+          const word = t.direction === 'better' ? tr('较此前样本减少') : t.direction === 'worse' ? tr('较此前样本增多') : tr('与此前样本接近');
+          const change = t.changePct == null ? '—' : `${t.changePct > 0 ? '+' : ''}${t.changePct}%`;
+          trendHtml = `<span class="rv-report-trend${tclass}">${esc(tr('最近 {a} 局 vs 此前 {b} 局（按分析保存时间）：关键手每百手 {from} → {to}，{word}（{change}）。', { a: t.recentGames, b: t.earlierGames, from: t.earlierPer100, to: t.recentPer100, word, change }))}</span>`;
+        } else if (t.reason === 'mixed_config') {
+          trendHtml = `<span class="rv-report-trend is-muted">${esc(tr('趋势：本机分析使用的引擎/深度不一致，暂不跨局比较。'))}</span>`;
+        } else if (t.reason === 'insufficient') {
+          trendHtml = `<span class="rv-report-trend is-muted">${esc(tr('趋势：最近与此前两组各至少需要 3 局有效分析（当前共 {n} 局），样本不足暂不比较。', { n: rep.games }))}</span>`;
+        }
+        const config = rep.comparable
+          ? tr('引擎/深度一致（深度 {d}）', { d: rep.comparable.depth == null ? '—' : rep.comparable.depth })
+          : tr('多种引擎/深度混合，仅供参考');
+        box.innerHTML = `
+          <div class="rv-report-head">
+            <span class="rv-report-title">${esc(tr('本机复盘摘要'))}</span>
+            <span class="rv-report-sample">${esc(tr('近 {g} 局 · 有效 {m} 手', { g: rep.games, m: rep.moves }))}</span>
+            <span class="rv-report-config">${esc(config)}</span>
+          </div>
+          <div class="rv-report-metrics">
+            <span class="rv-report-main">${esc(tr('关键手密度'))} <b>${esc(p100('key'))}</b> ${esc(tr('/百手'))}</span>
+            <span>${esc(tr('恶手'))} ${Number(rep.blunders) || 0}</span>
+            <span>${esc(tr('失误'))} ${Number(rep.mistakes) || 0}</span>
+            <span>${esc(tr('不精确'))} ${Number(rep.inaccuracies) || 0}</span>
+          </div>
+          <div class="rv-report-phases">${phaseHtml}</div>
+          ${trendHtml ? `<div class="rv-report-trend-row">${trendHtml}</div>` : ''}
+          <div class="rv-report-note">${esc(tr('统计本机浏览器保存的最近 {n} 局分析（双方走子合计，按分析保存时间排序），不随设备同步，也不代表真实胜率或棋力评级。', { n: rep.games }))}</div>
+        `;
+        box.hidden = false;
+        if (box.style) box.style.display = '';
       }
 
       // ---- 棋盘箭头（轻量 SVG 覆盖层：红=实战着法，绿=推荐着法；不参与布局）----
@@ -20254,6 +20646,7 @@
         mistakes = collectMistakes();
         activePly = 0;
         ensureGrowthUI();
+        renderGrowthReport();
         const body = $('rvAnalysisBody');
         if (body) body.style.display = '';
         const btn = $('btnAnalyze');

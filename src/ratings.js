@@ -49,6 +49,7 @@ function defaultRating() {
     rankKey: null,
     rankHighestKey: null,
     rankProtect: 0,
+    rankHistory: [],   // 最近段位变化（最多 20 条，ranks.js 维护）
     // 分时制评级（惰性创建；老数据没有也不影响总评级）
     categories: {},
     // 历史采样点（供个人页 ELO 走势图）：[{t, rating}]

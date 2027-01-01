@@ -13,7 +13,7 @@
  * ⚠️ 迁移只负责结构与索引；不写业务数据。业务回填放到各自模块的幂等函数里。
  */
 
-const CURRENT_VERSION = 7;
+const CURRENT_VERSION = 8;
 
 const MIGRATIONS = [
   {
@@ -237,6 +237,28 @@ const MIGRATIONS = [
         CREATE INDEX IF NOT EXISTS idx_study_comments_study ON study_comments(studyId, createdAt);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_studies_invite
           ON studies(inviteCode) WHERE inviteCode IS NOT NULL AND inviteCode <> '';
+      `);
+    },
+  },
+  {
+    version: 8,
+    name: 'study-variations',
+    up(db) {
+      // 共享研究板「变着记录」：异步补充的变着（不是实时变化树），
+      // 依附于 (studyId, recordId, basePly) 条目，删条目/删研究时级联清理。
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS study_variations (
+          id        TEXT PRIMARY KEY,
+          studyId   TEXT NOT NULL,
+          recordId  TEXT NOT NULL,
+          basePly   INTEGER NOT NULL DEFAULT 0,
+          moves     TEXT NOT NULL,
+          note      TEXT,
+          authorId  TEXT NOT NULL,
+          createdAt INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_study_variations_lookup
+          ON study_variations(studyId, recordId, basePly, createdAt);
       `);
     },
   },

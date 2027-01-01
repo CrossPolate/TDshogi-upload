@@ -23,6 +23,13 @@
 - 去重：`localStorage` 键 `tdshogi_rank_seen_v1` 记录 `roomId:seat:rank.at:newKey:direction`（另有内存去重）；重连重复推送、刷新同一局不重播，重赛新 `at` 可再次播放。刷新不重新请求服务端。
 - 可关闭（按钮/遮罩/Esc，6.5 秒自动关闭）；`prefers-reduced-motion` 下关闭动画。动画异常不影响对局结果。
 
+## 段位历程与保护提示（2027-01 追加）
+
+- `ranks.settle()` 只在真正发生 `placed / up / down` 时追加 `rankHistory` 事件：`{ at, direction, from, fromKey, to, toKey, elo }`；同段位结算、仅保护计数增减不写历史；`rankHistory` 封顶 20 条（保留最新）。旧账号无该字段时视图返回空数组，不伪造历史。
+- `ranks.view()` 额外返回 `rating`（当前总 ELO，供提示比对）和最近 5 条 `history`；`protection` 增加 `atRisk`（服务端按真实规则计算：当前 rating < `threshold`，最低段位/定级中为不适用）。
+- 个人页 `renderProfileRank(badgeEl, subEl, rank, historyEl)`：仅当 `protection.losses > 0 && protection.atRisk === true` 才在副标题显示“当前低于降段线 1570，已连续 1 场；若再连续 2 场低于该线，将降段”；`historyEl` 显示最近 3 条（本地日期 + 定级/晋升/降至）。服务端下发的字段是唯一计算来源，前端不重算保护规则。
+- 回归：`tests/ranks.test.js` 新增历程写入/封顶/旧数据空历史、`atRisk` 边界；浏览器段位场景覆盖保护提示、历程渲染与升段演出一次播放。管理端直接改 ELO 后已有段位与保护提示可能暂时滞后，下一次计分结算校正。
+
 ## 验收
 
 `tests/ranks.test.js`（映射、边界、定级、升段、三场降段保护、最低段位、旧数据、ELO 接入与排行榜隔离）；浏览器场景 `段位：个人页徽章与升段、定级演出只播一次`（含手机 390×844 不溢出）。仍待真实玩家分布校准段位阈值；动画为界面驱动，没有实机 iOS/Safari 验证。

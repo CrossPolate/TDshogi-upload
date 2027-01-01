@@ -1,13 +1,15 @@
 'use strict';
 
 /**
- * study.js — 开局统计 + 异步共享研究板（1.9 / schema v7）。
+ * study.js — 开局统计 + 异步共享研究板（1.9 / schema v8）。
  *
  * - 开局统计：只读公开棋谱摘要列，保持旧行为。
  * - 研究板：我的/公开筛选、新建研究、详情、owner 编辑与邀请码管理、
- *   条目（作者/备注/手数/复盘）增删、评论增删；mount 读取 URL `study` / `invite` 自动打开。
+ *   条目（作者/备注/手数/复盘/查看锚点局面）增删、变着记录（列表/折叠添加/删除）、
+ *   评论增删；mount 读取 URL `study` / `invite` 自动打开。
  * - 权限完全以服务端 detail 返回的 mine / canEdit / canComment / items[].canDelete /
- *   comments[].canDelete 为准，前端不自行推断；游客只看到登录引导。
+ *   comments[].canDelete / variations[].canDelete 为准，前端不自行推断；游客只看到登录引导。
+ * - 变着记录是异步补充（不是实时变化树）：界面称「变着记录」，备注/走法/作者均 esc 转义。
  * - 样式在 public/css/study.css；新文案走现有 tr，不改 i18n.js。
  */
 (function (global) {
@@ -45,7 +47,7 @@
       <div class="pz-head">
         <div>
           <div class="pz-title">共享研究板</div>
-          <div class="pz-sub">把棋谱整理成研究，邀请好友异步补充条目与评论；公开研究所有人可看，私密研究仅自己与持邀请链接的成员可见。</div>
+          <div class="pz-sub">把棋谱整理成研究，邀请好友异步补充条目、变着记录与评论；公开研究所有人可看，私密研究仅自己与持邀请链接的成员可见。</div>
         </div>
       </div>
 
@@ -259,8 +261,65 @@
             ${it.note ? `<div class="study-item-note">${esc(it.note)}</div>` : ''}
             <div class="study-item-actions">
               ${!hidden && r ? `<a class="btn btn-ghost btn-sm" href="/review?id=${encodeURIComponent(r.id)}${it.ply ? `&ply=${encodeURIComponent(it.ply)}` : ''}">${esc(tr('复盘'))}</a>` : ''}
+              ${!hidden && r ? `<a class="btn btn-ghost btn-sm" href="/review?id=${encodeURIComponent(r.id)}&ply=${encodeURIComponent(Number(it.ply) || 0)}">${esc(tr('查看锚点局面'))}</a>` : ''}
               ${it.canDelete ? `<button class="btn btn-ghost btn-sm study-danger" data-study-item-del="${esc(it.recordId)}" data-ply="${esc(it.ply || 0)}" type="button">${esc(tr('移除'))}</button>` : ''}
             </div>
+            ${!hidden && r ? variationsHtml(it) : ''}
+          </div>`;
+      }
+
+      function variationsFor(it) {
+        const list = (detailData && detailData.variations) || [];
+        const rid = String(it.recordId || '');
+        const ply = Number(it.ply) || 0;
+        return list.filter((v) => String(v.recordId) === rid && (Number(v.basePly) || 0) === ply);
+      }
+
+      function variationHtml(v) {
+        const moves = Array.isArray(v.moves) ? v.moves.join(' ') : '';
+        return `
+          <div class="study-var" data-study-var-id="${esc(v.id)}">
+            <div class="study-var-head">
+              <span class="study-var-author">${esc(v.authorName || tr('用户'))}</span>
+              <span class="study-var-base">${esc(tr('第 {n} 手后', { n: Number(v.basePly) || 0 }))}</span>
+              <span class="study-var-time">${esc(formatTime(v.createdAt))}</span>
+              ${v.canDelete ? `<button class="btn btn-ghost btn-sm study-danger study-var-del" data-study-var-del="${esc(v.id)}" type="button">${esc(tr('删除'))}</button>` : ''}
+            </div>
+            <code class="study-var-moves">${esc(moves)}</code>
+            ${v.note ? `<div class="study-var-note">${esc(v.note)}</div>` : ''}
+          </div>`;
+      }
+
+      function variationsHtml(it) {
+        const vars = variationsFor(it);
+        const canAdd = !!(detailData && detailData.canEdit);
+        return `
+          <div class="study-vars" data-study-vars-record="${esc(it.recordId)}" data-study-vars-ply="${esc(Number(it.ply) || 0)}">
+            <div class="study-vars-head">
+              <span class="study-vars-title">${esc(tr('变着记录'))}</span>
+              <span class="study-var-count">${vars.length}</span>
+            </div>
+            ${vars.length
+              ? `<div class="study-var-list">${vars.map(variationHtml).join('')}</div>`
+              : `<div class="study-var-empty">${esc(tr('还没有变着记录。'))}</div>`}
+            ${canAdd ? `
+              <details class="study-var-add">
+                <summary class="study-var-add-summary">${esc(tr('添加变着记录'))}</summary>
+                <div class="study-var-form" data-study-var-record="${esc(it.recordId)}" data-study-var-ply="${esc(Number(it.ply) || 0)}">
+                  <label class="study-field">
+                    <span class="study-field-label">${esc(tr('变着走法（USI，空白分隔，1–120 手）'))}</span>
+                    <textarea class="input study-textarea study-var-moves-input" rows="2" maxlength="1600" placeholder="${esc(tr('例如：2g2f 8c8d 2f2e（首手须与原谱下一手不同）'))}" aria-label="${esc(tr('变着走法（USI）'))}"></textarea>
+                  </label>
+                  <label class="study-field">
+                    <span class="study-field-label">${esc(tr('备注（可选，≤200 字）'))}</span>
+                    <input class="input study-var-note-input" maxlength="200" placeholder="${esc(tr('这条变着的思路（可选）'))}" aria-label="${esc(tr('变着备注（可选）'))}">
+                  </label>
+                  <div class="study-var-form-actions">
+                    <button class="btn btn-primary btn-sm" data-study-var-submit type="button">${esc(tr('添加变着记录'))}</button>
+                  </div>
+                  <div class="study-var-error" role="alert" hidden></div>
+                </div>
+              </details>` : ''}
           </div>`;
       }
 
@@ -330,7 +389,7 @@
               ${inviteLink ? `
                 <div class="study-invite-box">
                   <div class="study-section-title">${esc(tr('邀请协作'))}</div>
-                  <div class="study-invite-hint">${esc(tr('持链接的登录成员可查看此研究、添加条目（仅自己可看的棋谱）与评论；轮换后旧链接立即失效。'))}</div>
+                  <div class="study-invite-hint">${esc(tr('持链接的登录成员可查看此研究、添加条目、变着记录与评论（条目仅限自己可看的棋谱，公开研究仅公开棋谱）；轮换后旧链接立即失效。'))}</div>
                   <div class="study-invite-row">
                     <input class="input study-invite-input" id="studyInviteLink" readonly value="${esc(inviteLink)}" aria-label="${esc(tr('邀请链接'))}">
                     <button class="btn btn-primary btn-sm" data-study-copy-invite type="button">${esc(tr('复制链接'))}</button>
@@ -351,7 +410,7 @@
                   <input class="input study-add-note" id="studyNote" maxlength="200" placeholder="${esc(tr('备注（可选）'))}" aria-label="${esc(tr('备注（可选）'))}">
                   <button class="btn btn-primary btn-sm" id="studyAddItem" type="button">${esc(tr('添加条目'))}</button>
                 </div>
-                <div class="study-add-hint">${esc(tr('受邀成员只能添加自己有权查看的棋谱；公开研究仅可添加公开棋谱。'))}</div>
+                <div class="study-add-hint">${esc(tr('受邀成员只能添加自己有权查看的棋谱；公开研究仅可添加公开棋谱。条目下可继续添加合法变着记录。'))}</div>
               </div>` : ''}
           </section>
 
@@ -457,7 +516,7 @@
 
       async function deleteStudy(id) {
         if (!id) return;
-        if (!global.confirm(tr('确认删除这个研究？删除后条目与评论一并移除，无法恢复。'))) return;
+        if (!global.confirm(tr('确认删除这个研究？删除后条目、变着记录与评论一并移除，无法恢复。'))) return;
         try {
           await apiSend('DELETE', `/api/studies/${encodeURIComponent(id)}`);
           toast(tr('研究已删除'));
@@ -529,6 +588,51 @@
         } catch (e) { toast(e.message); }
       }
 
+      // 变着记录：失败时不重渲染，保留已输入的走法与备注，并在表单内提示原因。
+      async function addVariation(form) {
+        if (!openId || !detailData || !detailData.canEdit || !form) return;
+        const recordId = form.getAttribute('data-study-var-record') || '';
+        const basePly = Number(form.getAttribute('data-study-var-ply')) || 0;
+        const movesEl = form.querySelector('.study-var-moves-input');
+        const noteEl = form.querySelector('.study-var-note-input');
+        const errEl = form.querySelector('.study-var-error');
+        const moves = movesEl ? movesEl.value : '';
+        const note = noteEl ? noteEl.value : '';
+        const showError = (msg) => {
+          if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+          toast(msg);
+        };
+        if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
+        if (!moves.trim()) return showError(tr('请输入变着走法（USI）'));
+        try {
+          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/variations`, {
+            recordId, basePly, moves, note, invite: openInvite,
+          });
+          if (!alive) return;
+          toast(tr('变着记录已添加'));
+          await refreshDetail();
+        } catch (e) {
+          if (!alive) return;
+          const msg = (e.status === 403 && detailData && !detailData.mine)
+            ? tr('邀请码已失效或无权添加变着记录')
+            : e.message;
+          showError(msg);
+        }
+      }
+
+      async function removeVariation(variationId) {
+        if (!openId || !variationId) return;
+        if (!global.confirm(tr('确认删除这条变着记录？'))) return;
+        try {
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/variations/${encodeURIComponent(variationId)}`);
+          if (!alive) return;
+          toast(tr('变着记录已删除'));
+          await refreshDetail();
+        } catch (e) {
+          if (alive) toast(e.message);
+        }
+      }
+
       async function addComment() {
         if (!openId || !detailData || !detailData.canComment) return;
         const body = ($('studyCommentBody') && $('studyCommentBody').value || '').trim();
@@ -580,6 +684,10 @@
         const itemDel = t.closest('[data-study-item-del]');
         if (itemDel) return removeItem(itemDel.getAttribute('data-study-item-del'), itemDel.getAttribute('data-ply'));
         if (t.closest('#studyAddItem')) return addItem();
+        const varSubmit = t.closest('[data-study-var-submit]');
+        if (varSubmit) return addVariation(varSubmit.closest('.study-var-form'));
+        const varDel = t.closest('[data-study-var-del]');
+        if (varDel) return removeVariation(varDel.getAttribute('data-study-var-del'));
         if (t.closest('#studyCommentSend')) return addComment();
         const commentDel = t.closest('[data-comment-del]');
         if (commentDel) return removeComment(commentDel.getAttribute('data-comment-del'));

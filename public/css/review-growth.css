@@ -7,6 +7,71 @@
    所有选择器以 .rv-growth-* / .rv-arrow-layer 为前缀，不触碰既有复盘布局与移动端断点。
    ============================================================ */
 
+/* ---- 复盘成长 A2：本机跨局摘要（只读本机分析缓存，不是在线棋力/胜率） ---- */
+.rv-growth-report {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(201, 162, 39, 0.055);
+  min-width: 0;
+}
+.rv-growth-report[hidden] { display: none !important; }
+.rv-report-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+}
+.rv-report-title { font-size: 13px; font-weight: 800; color: var(--gold-light); }
+.rv-report-sample { font-size: 12px; color: var(--text); }
+.rv-report-config { margin-left: auto; font-size: 11px; color: var(--text-dim); }
+.rv-report-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.rv-report-main { color: var(--text); }
+.rv-report-main b { color: var(--gold-light); font-size: 15px; }
+.rv-report-phases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 8px;
+}
+.rv-report-phase {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.rv-report-k { color: var(--text-dim); }
+.rv-report-phase b { color: var(--gold-light); }
+.rv-report-unit { color: var(--text-dim); font-size: 11px; }
+.rv-report-trend-row { margin-top: 8px; font-size: 12px; line-height: 1.65; }
+.rv-report-trend { color: var(--text); }
+.rv-report-trend.is-better { color: #6bc79a; }
+.rv-report-trend.is-worse { color: #e0a36f; }
+.rv-report-trend.is-muted { color: var(--text-dim); }
+.rv-report-note { margin-top: 8px; font-size: 11px; line-height: 1.65; color: var(--text-dim); }
+.theme-light .rv-growth-report { background: rgba(201, 162, 39, 0.07); }
+.theme-light .rv-report-phase { background: rgba(255, 255, 255, 0.35); }
+.theme-light .rv-report-trend.is-better { color: #1f7a54; }
+.theme-light .rv-report-trend.is-worse { color: #9b4e18; }
+@media (max-width: 640px) {
+  .rv-growth-report { padding: 10px; }
+  .rv-report-config { margin-left: 0; width: 100%; }
+}
+
 .rv-growth {
   margin-top: 14px;
   padding-top: 12px;

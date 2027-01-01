@@ -175,3 +175,90 @@ test('ELO 结算接入：10 场有效对局后 profile 返回段位，其余档�
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) { /* 留给系统临时目录清理 */ }
   }
 });
+
+test('段位历程：定级/升段/降段写入，保护计数变化不写入，旧数据空历史', () => {
+  const e = entry({ rating: 1610, games: 10 });
+  let r = ranks.settle(e, { oldRating: 1598, elo: 1610, gamesBefore: 9, now: 100 });
+  assert.strictEqual(r.direction, 'placed');
+  assert.strictEqual(e.rankHistory.length, 1);
+  assert.deepStrictEqual(e.rankHistory[0], {
+    at: 100, direction: 'placed', from: null, fromKey: null, to: '初段', toKey: 'dan1', elo: 1610,
+  });
+  assert.strictEqual(r.rank.rating, 1610);
+  assert.deepStrictEqual(r.rank.history, e.rankHistory);
+
+  // 升段 → 写入一条 up
+  e.rating = 1705; e.games = 11;
+  r = ranks.settle(e, { oldRating: 1610, elo: 1705, gamesBefore: 10, now: 200 });
+  assert.strictEqual(r.direction, 'up');
+  assert.strictEqual(e.rankHistory.length, 2);
+  assert.deepStrictEqual(e.rankHistory[1], {
+    at: 200, direction: 'up', from: '初段', fromKey: 'dan1', to: '二段', toKey: 'dan2', elo: 1705,
+  });
+
+  // 同段位结算（含保护计数变化）不写历史
+  e.rating = 1702; e.games = 12;
+  r = ranks.settle(e, { oldRating: 1705, elo: 1702, gamesBefore: 11, now: 250 });
+  assert.strictEqual(r.direction, 'same');
+  assert.strictEqual(e.rankHistory.length, 2);
+
+  // 连续 3 场低于保护线 → 降段并写入 down
+  for (let i = 0; i < 2; i += 1) {
+    e.rating = 1665 - i; e.games += 1;
+    r = ranks.settle(e, { oldRating: e.rating + 1, elo: e.rating, gamesBefore: e.games - 1, now: 300 + i });
+    assert.strictEqual(r.direction, 'same');
+    assert.strictEqual(e.rankHistory.length, 2);
+  }
+  e.rating = 1662; e.games += 1;
+  r = ranks.settle(e, { oldRating: 1664, elo: 1662, gamesBefore: e.games - 1, now: 400 });
+  assert.strictEqual(r.direction, 'down');
+  assert.strictEqual(e.rankKey, 'dan1');
+  assert.strictEqual(e.rankHighestKey, 'dan2');
+  assert.strictEqual(e.rankHistory.length, 3);
+  assert.deepStrictEqual(e.rankHistory[2], {
+    at: 400, direction: 'down', from: '二段', fromKey: 'dan2', to: '初段', toKey: 'dan1', elo: 1662,
+  });
+  assert.strictEqual(r.rank.history.length, 3);
+
+  // 旧数据无 rankHistory：不伪造历史
+  const legacy = ranks.view(entry({ rating: 1600, games: 20 }));
+  assert.deepStrictEqual(legacy.history, []);
+});
+
+test('段位历程封顶 20 条，view 只返回最近 5 条', () => {
+  const oldEvents = Array.from({ length: 20 }, (_, i) => ({
+    at: i + 1, direction: 'up', from: '五级', fromKey: 'kyu5', to: '四级', toKey: 'kyu4', elo: 1200 + i,
+  }));
+  const e = entry({
+    rating: 1612, games: 22, rankKey: 'kyu1', rankHighestKey: 'kyu1', rankHistory: oldEvents,
+  });
+  const r = ranks.settle(e, { oldRating: 1542, elo: 1612, gamesBefore: 21, now: 5000 });
+  assert.strictEqual(r.direction, 'up');
+  assert.strictEqual(e.rankHistory.length, 20);
+  assert.strictEqual(e.rankHistory[0].at, 2, '最旧一条被截断');
+  assert.strictEqual(e.rankHistory[19].at, 5000);
+  assert.strictEqual(e.rankHistory[19].direction, 'up');
+  assert.strictEqual(r.rank.history.length, 5);
+  assert.strictEqual(r.rank.history[4].at, 5000);
+});
+
+test('保护提示数据由规则派生：atRisk 仅在真实低于保护线时为 true，最低段位不适用', () => {
+  const risk = ranks.view(entry({ rating: 1568, games: 30, rankKey: 'dan1', rankHighestKey: 'dan1', rankProtect: 1 }));
+  assert.strictEqual(risk.protection.atRisk, true);
+  assert.strictEqual(risk.protection.threshold, 1570);
+  assert.strictEqual(risk.protection.losses, 1);
+  assert.strictEqual(risk.protection.remaining, 2);
+  assert.strictEqual(risk.rating, 1568);
+
+  const above = ranks.view(entry({ rating: 1570, games: 30, rankKey: 'dan1', rankProtect: 2 }));
+  assert.strictEqual(above.protection.atRisk, false);
+  const recovered = ranks.view(entry({ rating: 1575, games: 30, rankKey: 'dan1', rankProtect: 0 }));
+  assert.strictEqual(recovered.protection.atRisk, false);
+  assert.strictEqual(recovered.protection.losses, 0);
+  const lowest = ranks.view(entry({ rating: 900, games: 30, rankKey: 'kyu5' }));
+  assert.strictEqual(lowest.protection, null);
+  const provisional = ranks.view(entry({ rating: 1500, games: 3 }));
+  assert.strictEqual(provisional.protection, null);
+  assert.strictEqual(provisional.rating, 1500);
+  assert.deepStrictEqual(provisional.history, []);
+});

@@ -16,6 +16,8 @@
 const PROVISIONAL_GAMES = 10;
 const DEMOTION_BUFFER = 30;
 const DEMOTION_STREAK = 3;
+const RANK_HISTORY_CAP = 20;
+const RANK_HISTORY_VIEW = 5;
 
 /** 从低到高；min 为进入该段位的总 ELO 下限，上界由下一项 min-1 推导。 */
 const RANKS = Object.freeze([
@@ -67,6 +69,11 @@ function view(entry) {
   const e = entry && typeof entry === 'object' ? entry : {};
   const games = Math.max(0, intOr(e.games, 0));
   const storedRank = getRank(e.rankKey);
+  const rating = Number(e.rating);
+  const ratingOut = Number.isFinite(rating) ? rating : null;
+  const history = (Array.isArray(e.rankHistory) ? e.rankHistory : [])
+    .filter((h) => h && typeof h === 'object' && h.direction)
+    .slice(-RANK_HISTORY_VIEW);
   if (!storedRank && games < PROVISIONAL_GAMES) {
     return {
       key: null,
@@ -79,6 +86,8 @@ function view(entry) {
       next: null,
       protection: null,
       stored: false,
+      rating: ratingOut,
+      history,
     };
   }
   const current = storedRank || rankForElo(e.rating);
@@ -88,7 +97,6 @@ function view(entry) {
   const highest = storedHighest && rankIndex(storedHighest.key) >= idx ? storedHighest : current;
   const hasProtection = idx > 0;
   const losses = Math.max(0, Math.min(DEMOTION_STREAK, intOr(e.rankProtect, 0)));
-  const rating = Number(e.rating);
   return {
     key: current.key,
     label: current.label,
@@ -108,9 +116,22 @@ function view(entry) {
       threshold: current.min - DEMOTION_BUFFER,
       losses,
       remaining: Math.max(0, DEMOTION_STREAK - losses),
+      // 由服务端按真实规则派生：当前总 ELO 是否已低于降段线 + 已累计的保护场次
+      atRisk: Number.isFinite(rating) ? rating < (current.min - DEMOTION_BUFFER) : false,
     } : null,
     stored: !!storedRank,
+    rating: ratingOut,
+    history,
   };
+}
+
+/** 记录一次真正发生的段位变化（定级/升段/降段）；同段位结算和保护计数变化不写入。 */
+function recordHistory(entry, event) {
+  if (!Array.isArray(entry.rankHistory)) entry.rankHistory = [];
+  entry.rankHistory.push(event);
+  if (entry.rankHistory.length > RANK_HISTORY_CAP) {
+    entry.rankHistory = entry.rankHistory.slice(-RANK_HISTORY_CAP);
+  }
 }
 
 function unchanged(entry, now, oldRating, elo) {
@@ -160,6 +181,10 @@ function settle(entry, opts = {}) {
     entry.rankHighestKey = placed.key;
     entry.rankProtect = 0;
     entry.rankUpdatedAt = now;
+    recordHistory(entry, {
+      at: now, direction: 'placed', from: null, fromKey: null,
+      to: placed.label, toKey: placed.key, elo,
+    });
     return {
       direction: 'placed',
       changed: true,
@@ -218,6 +243,13 @@ function settle(entry, opts = {}) {
   entry.rankHighestKey = highest.key;
   entry.rankProtect = protect;
   if (direction !== 'same') entry.rankUpdatedAt = now;
+  if (direction === 'up' || direction === 'down') {
+    recordHistory(entry, {
+      at: now, direction,
+      from: prev ? prev.label : null, fromKey: prev ? prev.key : null,
+      to: nextRank.label, toKey: nextRank.key, elo,
+    });
+  }
 
   return {
     direction,
