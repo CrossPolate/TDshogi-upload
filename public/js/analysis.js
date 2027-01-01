@@ -394,16 +394,54 @@
     return new URL('analysis-worker.js', base).href;
   }
 
+  function cancelledError(message) {
+    return Object.assign(new Error(message || '本地引擎已取消'), { code: 'ENGINE_CANCELLED' });
+  }
+
   class EngineSession {
     constructor() {
       this.worker = null;
       this.lines = [];
       this.waiters = [];
       this.current = null;
+      this._ready = null;
       this.dead = false;
     }
 
+    /** 只释放一次 worker；终止后迟到的 message/error 一律忽略 */
+    _releaseWorker() {
+      const w = this.worker;
+      this.worker = null;
+      if (!w) return;
+      try { w.postMessage({ cmd: 'quit' }); } catch (_) { /* 已失效 */ }
+      try { w.terminate(); } catch (_) { /* 已失效 */ }
+    }
+
+    /** 清掉所有未决等待（启动/协议行/分析）及其定时器，供销毁与失败共用 */
+    _rejectPending(err) {
+      const ready = this._ready;
+      this._ready = null;
+      if (ready) {
+        clearTimeout(ready.timer);
+        ready.reject(err);
+      }
+      const cur = this.current;
+      this.current = null;
+      if (cur) {
+        clearTimeout(cur.timer);
+        cur.reject(err);
+      }
+      const waiters = this.waiters;
+      this.waiters = [];
+      for (const w of waiters) {
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
+      this.lines = [];
+    }
+
     start(timeoutMs = 30000) {
+      if (this.dead) return Promise.reject(cancelledError());
       if (!isSupported()) {
         return Promise.reject(Object.assign(new Error('当前浏览器不支持本地 WASM 引擎'), { code: 'ENGINE_UNSUPPORTED' }));
       }
@@ -418,17 +456,22 @@
         { code: 'ENGINE_UNAVAILABLE' }
       ));
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(Object.assign(new Error('本机引擎初始化超时'), { code: 'ENGINE_TIMEOUT' })), timeoutMs);
-        this._ready = { resolve, reject, timer };
+        const ready = { resolve, reject, timer: null };
+        ready.timer = setTimeout(() => {
+          if (this._ready !== ready) return;
+          this._fail(Object.assign(new Error('本机引擎初始化超时'), { code: 'ENGINE_TIMEOUT' }));
+        }, timeoutMs);
+        this._ready = ready;
       });
     }
 
     _onMessage(d) {
+      if (this.dead) return;
       if (d.t === 'ready') {
         if (this._ready) {
-          clearTimeout(this._ready.timer);
           const r = this._ready;
           this._ready = null;
+          clearTimeout(r.timer);
           r.resolve(this);
         }
         return;
@@ -467,24 +510,10 @@
     }
 
     _fail(err) {
+      if (this.dead) return;
       this.dead = true;
-      if (this._ready) {
-        clearTimeout(this._ready.timer);
-        const r = this._ready;
-        this._ready = null;
-        r.reject(err);
-      }
-      if (this.current) {
-        const c = this.current;
-        this.current = null;
-        clearTimeout(c.timer);
-        c.reject(err);
-      }
-      for (const w of this.waiters) {
-        clearTimeout(w.timer);
-        w.reject(err);
-      }
-      this.waiters = [];
+      this._releaseWorker();
+      this._rejectPending(err);
     }
 
     send(line) {
@@ -492,13 +521,20 @@
     }
 
     waitLine(predicate, timeoutMs = 8000) {
+      if (this.dead) return Promise.reject(cancelledError());
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(Object.assign(new Error('引擎响应超时'), { code: 'ENGINE_TIMEOUT' })), timeoutMs);
-        this.waiters.push({ predicate, resolve, reject, timer });
+        const waiter = { predicate, resolve, reject, timer: null };
+        waiter.timer = setTimeout(() => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(Object.assign(new Error('引擎响应超时'), { code: 'ENGINE_TIMEOUT' }));
+        }, timeoutMs);
+        this.waiters.push(waiter);
       });
     }
 
     analyzePosition(startSfen, moves, opts = {}) {
+      if (this.dead) return Promise.reject(cancelledError());
       const depth = Math.max(1, Math.min(30, Number(opts.depth) || DEFAULT_DEPTH));
       const movetime = Math.max(50, Math.min(5000, Number(opts.movetime) || DEFAULT_MOVETIME));
       const position = moves && moves.length
@@ -506,20 +542,21 @@
         : `position sfen ${startSfen}`;
       this.send(position);
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          if (this.current) this.current = null;
-          this.send('stop');
-          reject(Object.assign(new Error('引擎分析超时'), { code: 'ENGINE_TIMEOUT' }));
+        const entry = { resolve, reject, timer: null, info: null };
+        entry.timer = setTimeout(() => {
+          if (this.current !== entry) return;
+          // 超时后旧引擎可能迟到吐出本次 bestmove；废弃会话，避免污染下一次分析
+          this._fail(Object.assign(new Error('引擎分析超时'), { code: 'ENGINE_TIMEOUT' }));
         }, Math.max(2000, movetime * 5 + 2000));
-        this.current = { resolve, reject, timer, info: null };
+        this.current = entry;
         this.send(`go depth ${depth} movetime ${movetime}`);
       });
     }
 
     destroy() {
       this.dead = true;
-      try { if (this.worker) { this.worker.postMessage({ cmd: 'quit' }); this.worker.terminate(); } } catch (_) {}
-      this.worker = null;
+      this._releaseWorker();
+      this._rejectPending(cancelledError());
     }
   }
 
@@ -530,27 +567,37 @@
     if (moves.length > MAX_PLIES) {
       throw Object.assign(new Error(`棋谱超过 ${MAX_PLIES} 手，暂不分析`), { code: 'RECORD_TOO_LONG' });
     }
+    const signal = opts && opts.signal;
+    const aborted = () => !!(signal && signal.aborted);
+    if (aborted()) throw cancelledError('分析已取消');
     const cached = loadCached(recordId);
     if (cached && !opts.force) return cached;
     const session = new EngineSession();
+    const onAbort = () => { session.destroy(); };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     try {
       await session.start();
+      if (aborted()) throw cancelledError('分析已取消');
       // 必须用 usi：走法和局面都是将棋记法，uci 模式下引擎会**静默忽略**它们，只分析开局
       const usiok = session.waitLine((l) => l === 'usiok', 8000);
       session.send('usi');
       await usiok;
+      if (aborted()) throw cancelledError('分析已取消');
       session.send('setoption name UCI_Variant value shogi');
       const readyok = session.waitLine((l) => l === 'readyok', 8000);
       session.send('isready');
       await readyok;
+      if (aborted()) throw cancelledError('分析已取消');
 
       const startSfen = record.startSfen || DEFAULT_SFEN;
       const positions = [];
       for (let ply = 0; ply <= moves.length; ply += 1) {
+        if (aborted()) throw cancelledError('分析已取消');
         const r = await session.analyzePosition(startSfen, moves.slice(0, ply), {
           depth: opts.depth || DEFAULT_DEPTH,
           movetime: opts.movetime || DEFAULT_MOVETIME,
         });
+        if (aborted()) throw cancelledError('分析已取消');
         const side = ply % 2 === 0 ? 'b' : 'w';
         const score = r.info && r.info.score ? r.info.score : null;
         positions.push({
@@ -563,6 +610,7 @@
         });
         if (typeof opts.onProgress === 'function') opts.onProgress(ply + 1, moves.length + 1);
       }
+      if (aborted()) throw cancelledError('分析已取消');
       const data = {
         recordId,
         engine: 'Fairy-Stockfish WASM',
@@ -575,6 +623,7 @@
       saveCached(recordId, data);
       return data;
     } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
       session.destroy();
     }
   }

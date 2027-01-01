@@ -21,13 +21,21 @@ module.exports = function registerStudies(app) {
     return true;
   };
 
-  /** 邀请码来源：GET 用 query；POST 用 body（兼容 query / x-study-invite）。 */
+  /**
+   * 邀请码来源：GET 用 query；POST 用 body（兼容 query / x-study-invite）。
+   * 按 body → query → header 取第一个非空值；显式空串（常见表单默认值）继续回退，
+   * 显式非空错误邀请码仍按原值参与校验，不静默改用其他来源。
+   */
   const inviteOf = (req) => {
     const b = req.body || {};
     const q = req.query || {};
     const h = req.headers || {};
-    const v = b.invite != null ? b.invite : (q.invite != null ? q.invite : h['x-study-invite']);
-    return v == null ? '' : String(v);
+    for (const v of [b.invite, q.invite, h['x-study-invite']]) {
+      if (v == null) continue;
+      const s = String(v);
+      if (s !== '') return s;
+    }
+    return '';
   };
 
   const fail = (res, r) => {
@@ -151,7 +159,7 @@ module.exports = function registerStudies(app) {
     const actor = resolveAccount(req);
     if (!actor) return res.status(401).json({ ok: false, code: 'AUTH', error: '需要登录账号' });
     const body = req.body || {};
-    const ply = req.query.ply != null ? req.query.ply : (body.ply || 0);
+    const ply = req.query.ply != null ? req.query.ply : body.ply;
     const r = studies.removeItem(actor, req.params.id, req.params.recordId, ply);
     if (!r.ok) return fail(res, r);
     res.json(r);

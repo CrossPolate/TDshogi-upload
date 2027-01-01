@@ -1,6 +1,12 @@
-/* 图集只换图源；行列定位、翻转、缩放、打击动画仍归各自的层。 */
+/* 图集只换图源；行列定位、翻转、缩放、打击动画仍归各自的层。
+   内置五套皮肤按 data-piece-skin 强制对应图源；自定义/旧上传皮肤（item-*）不在此列，
+   由棋子内联图源回退渲染。:not(.shop-piece-cell) 必须保留：商城卡片与装扮槽缩略图
+   各自写死商品图源，不能跟随当前装备皮肤串图。 */
 html[data-piece-skin="ryoko"] .piece-img:not(.shop-piece-cell) { background-image: url('../pieces/ryoko.png') !important; }
 html[data-piece-skin="kinki"] .piece-img:not(.shop-piece-cell) { background-image: url('../pieces/kinki.png') !important; }
+html[data-piece-skin="minase"] .piece-img:not(.shop-piece-cell) { background-image: url('../pieces/minase.png') !important; }
+html[data-piece-skin="kaisei"] .piece-img:not(.shop-piece-cell) { background-image: url('../pieces/kaisei.png') !important; }
+html[data-piece-skin="yuji"] .piece-img:not(.shop-piece-cell) { background-image: url('../pieces/yuji.png') !important; }
 html[data-board-skin="kaya"] .shogi-board {
   background-image: linear-gradient(120deg,#fff3aa40,#ae540b2b),url('../img/kaya.webp');
   box-shadow: inset 0 0 2px 1px #fff2bc,0 4px #91512d,0 9px 18px #10070542;

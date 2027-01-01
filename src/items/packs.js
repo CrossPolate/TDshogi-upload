@@ -164,7 +164,7 @@ function checkImage(info, type, label, warnings) {
   if (type === 'pieces') {
     const ratio = w / h;
     if (w < 64 || h < 64 || w > 4096 || h > 4096) return `${label} 尺寸需在 64–4096（当前 ${w}×${h}）`;
-    if (ratio < 1.96 || ratio > 2.04) return `${label} 必须为 2:1 图集（8 列 × 4 行，推荐 512×256，当前 ${w}×${h}）`;
+    if (ratio < 1.96 || ratio > 2.04) return `${label} 必须为 2:1 图集（8 列 × 4 行，推荐 1024×512、每格 128px；旧 512×256 仍兼容，当前 ${w}×${h}）`;
     if (w % 8 !== 0) warnings.push(`${label} 宽度 ${w} 不能被 8 整除，棋子格可能不是正方形`);
     return null;
   }

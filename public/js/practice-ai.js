@@ -71,6 +71,10 @@
   /**
    * 创建按需启动的本地引擎宿主。同一实例顺序调用 bestMove（practice.js 用 busy 互斥，
    * 不会同时发起两个分析）。首次调用才下载/启动 worker，失败会清空会话可重试。
+   *
+   * cancel()：作废当前 bestMove（立即以 ENGINE_CANCELLED 拒绝）并销毁引擎会话；
+   * 宿主可继续复用（下一次 bestMove 重建会话）。destroy() 同 cancel()，用于页面卸载。
+   * 旧会话/旧调用迟到失败只清理自身，不能清掉或复用新会话。
    */
   function createEngine(globalObj) {
     const g = globalObj || (typeof window !== 'undefined' ? window : {});
@@ -78,58 +82,101 @@
     if (!AE || typeof AE.EngineSession !== 'function' || typeof AE.DEFAULT_SFEN !== 'string') {
       throw error('ENGINE_UNSUPPORTED', '当前浏览器不支持本地 AI 引擎');
     }
-    let session = null;
+    let session = null;   // 已完成握手、可复用的会话
+    let booting = null;   // 正在启动握手的会话（尚未就绪）
+    let active = null;    // 在途 bestMove：{ id, abort }
+    let seq = 0;
 
-    async function ensure() {
+    function cancelled() {
+      return error('ENGINE_CANCELLED', '本地 AI 已取消');
+    }
+
+    function dispose(s) {
+      if (!s) return;
+      try { s.destroy(); } catch (_) { /* 已销毁 */ }
+      if (session === s) session = null;
+      if (booting === s) booting = null;
+    }
+
+    async function ensure(aborted) {
       if (session && !session.dead) return session;
+      if (session) session = null;
       const s = new AE.EngineSession();
+      booting = s;
       try {
         await s.start();
+        if (aborted()) throw cancelled();
         const usiok = s.waitLine((l) => l === 'usiok', 8000);
         s.send('usi');
         await usiok;
+        if (aborted()) throw cancelled();
         s.send('setoption name UCI_Variant value shogi');
         const readyok = s.waitLine((l) => l === 'readyok', 8000);
         s.send('isready');
         await readyok;
+        if (aborted()) throw cancelled();
       } catch (e) {
-        try { s.destroy(); } catch (_) { /* 已销毁 */ }
+        dispose(s);
         throw e;
       }
+      if (booting === s) booting = null;
+      if (s.dead) throw error('ENGINE_UNAVAILABLE', '本地 AI 引擎不可用');
       session = s;
       return session;
     }
 
-    async function bestMove(moves, levelKey) {
+    function bestMove(moves, levelKey) {
       const lvl = levelFor(levelKey);
       const list = Array.isArray(moves) ? moves.slice() : [];
-      let s;
-      try {
-        s = await ensure();
-      } catch (e) {
-        session = null;
-        throw e;
+      if (active) {
+        // 同一 EngineSession 只能有一个分析；调用方应先 cancel() 或等待上一次结束
+        return Promise.reject(error('ENGINE_BUSY', '本地 AI 正在思考，请稍候'));
       }
-      let r;
-      try {
-        r = await s.analyzePosition(AE.DEFAULT_SFEN, list, { depth: lvl.depth, movetime: lvl.movetime });
-      } catch (e) {
-        if (s && s.dead) session = null;
-        throw e;
+      const id = ++seq;
+      let rejectGuard;
+      const guard = new Promise((_, reject) => { rejectGuard = reject; });
+      const aborted = () => id !== seq;
+      active = { id, abort() { rejectGuard(cancelled()); } };
+
+      const work = (async () => {
+        const s = await ensure(aborted);
+        if (aborted()) throw cancelled();
+        let r;
+        try {
+          r = await s.analyzePosition(AE.DEFAULT_SFEN, list, { depth: lvl.depth, movetime: lvl.movetime });
+        } catch (e) {
+          // 只清理仍是当前会话的死会话；旧调用迟到失败不能清掉新会话
+          if (s && s.dead && session === s) session = null;
+          throw e;
+        }
+        if (aborted()) throw cancelled();
+        const m = cleanBestmove(r && r.bestmove);
+        if (!m) throw error('ENGINE_NO_MOVE', '本地引擎没有返回合法着法');
+        return m;
+      })();
+      // cancel 后底层等待可能迟到才拒绝；这里吞掉自身 promise，避免出现未处理拒绝
+      work.catch(() => {});
+      return Promise.race([work, guard]).finally(() => {
+        if (active && active.id === id) active = null;
+      });
+    }
+
+    function cancel() {
+      seq += 1;
+      if (active) {
+        const current = active;
+        active = null;
+        try { current.abort(); } catch (_) { /* 已结束 */ }
       }
-      const m = cleanBestmove(r && r.bestmove);
-      if (!m) throw error('ENGINE_NO_MOVE', '本地引擎没有返回合法着法');
-      return m;
+      dispose(session);
+      dispose(booting);
     }
 
     function destroy() {
-      if (session) {
-        try { session.destroy(); } catch (_) { /* 已销毁 */ }
-        session = null;
-      }
+      cancel();
     }
 
-    return { bestMove, destroy };
+    return { bestMove, cancel, destroy };
   }
 
   return { LEVELS, levelFor, other, undoPointer, cleanBestmove, createEngine };

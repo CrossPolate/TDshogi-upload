@@ -962,3 +962,49 @@ test('前端 study.js/study.css 契约：变着记录文案、esc 转义、无 i
   // SPA 卸载：事件监听通过 teardown 解绑
   assert.ok(js.includes('collection.addEventListener(\'click\', onClick)') && js.includes('collection.removeEventListener(\'click\', onClick)'), '点击事件应可随 SPA 卸载解绑');
 });
+
+test('锚点规范化统一：条目与变着一致裁剪 recordId、接受同一数字字符串，非法 ply 均拒绝', () => {
+  const ownerId = 'e'.repeat(24);
+  const otherId = 'f'.repeat(24);
+  const rec = records.saveRecord({
+    moves: ORIG_MOVES,
+    names: ['先手', '后手'],
+    playerIds: { b: ownerId, w: otherId },
+    visibility: 'private',
+  });
+  const st = studies.create(ownerId, { title: '锚点规范化统一', visibility: 'private' }).study;
+
+  // 同一种输入写法（首尾空白 recordId + 带空白数字字符串 ply），条目与变着都应解析到 (rec.id, 1)
+  const add = studies.addItem(ownerId, st.id, { recordId: `  ${rec.id}  `, ply: ' 1 ', note: '一手锚点' });
+  assert.strictEqual(add.ok, true, JSON.stringify(add));
+  const v = studies.addVariation(ownerId, st.id, {
+    recordId: `  ${rec.id}  `, basePly: ' 1 ', moves: ['8c8d'], note: '同锚点变着',
+  });
+  assert.strictEqual(v.ok, true, JSON.stringify(v));
+  assert.strictEqual(v.variation.basePly, 1);
+  assert.strictEqual(v.variation.recordId, rec.id);
+  assert.deepStrictEqual(
+    studies.detail(st.id, ownerId, '').items.map((it) => [it.recordId, it.ply]),
+    [[rec.id, 1]],
+  );
+
+  // 非法手数在条目新增/删除与变着上同一口径拒绝，且不误删已有锚点及其变着
+  for (const bad of ['abc', '1.5', 1.5, -1, '2x', true, [1]]) {
+    const item = studies.addItem(ownerId, st.id, { recordId: rec.id, ply: bad, note: '坏锚点' });
+    assert.strictEqual(item.ok, false, `非法条目 ply=${JSON.stringify(bad)} 应被拒`);
+    assert.strictEqual(item.code, 'VALIDATION');
+    const del = studies.removeItem(ownerId, st.id, rec.id, bad);
+    assert.strictEqual(del.ok, false, `非法删除 ply=${JSON.stringify(bad)} 应被拒`);
+    assert.strictEqual(del.code, 'VALIDATION');
+  }
+  assert.ok(storage.getStudyItem(st.id, rec.id, 1), '非法输入不得删除已有锚点');
+  assert.ok(storage.getStudyVariation(v.variation.id), '非法输入不得级联删除已有变着');
+  assert.strictEqual(studies.detail(st.id, ownerId, '').items[0].note, '一手锚点', '非法输入不得覆盖已有备注');
+
+  // 删除同样裁剪 recordId 并接受数字字符串手数；条目与其变着一并清理
+  const del = studies.removeItem(ownerId, st.id, `  ${rec.id}  `, ' 1 ');
+  assert.strictEqual(del.ok, true, JSON.stringify(del));
+  assert.strictEqual(storage.getStudyItem(st.id, rec.id, 1), null);
+  assert.strictEqual(storage.getStudyVariation(v.variation.id), null);
+  assert.strictEqual(storage.countStudyVariations(st.id), 0);
+});

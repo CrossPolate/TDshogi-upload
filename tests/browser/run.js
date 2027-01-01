@@ -174,6 +174,112 @@ scenario('段位：个人页徽章与升段、定级演出只播一次', { page:
   assert.strictEqual(await black.eval('document.querySelector("#rankOverlay").hidden'), true, '降段只轻提示，不弹出升段演出');
 });
 
+scenario('装扮：账号换装、SPA 跨页保持、登出清理与重新登录恢复', { env: { FEATURE_ANIME: '1' }, page: { width: 1440, height: 900 } }, async ({ black, server }) => {
+  const base = `http://127.0.0.1:${server.port}`;
+  const username = 'wardrobe01';
+  const password = 'Zx9-kkqqw1';
+  const reg = await fetch(`${base}/api/register`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  const account = await reg.json();
+  assert.strictEqual(reg.status, 200, '注册账号失败');
+
+  await black.eval(`localStorage.setItem('tdshogi_guest', ${JSON.stringify(JSON.stringify({ id: account.token, name: account.account.username, avatar: null }))})`);
+  await black.goto('/profile#items');
+  await black.wait('location.pathname === "/profile" && !!document.querySelector("#itemsCard") && !!document.querySelector("#itemsShopGrid .shop-card") && document.querySelector("#itemsBody").style.display !== "none"', '账号装扮页加载');
+
+  // 账号逐槽换装（棋盘 / 棋子 / 名片）
+  await black.click('#itemsShopGrid [data-equip="board_sumi"]');
+  await black.wait('document.documentElement.getAttribute("data-board-skin") === "sumi" && document.querySelector("#itemsSlots").innerText.includes("墨染棋盘")', '账号换装棋盘');
+  await black.click('#itemsShopGrid [data-equip="pieces_ryoko"]');
+  await black.wait('document.documentElement.getAttribute("data-piece-skin") === "ryoko" && document.querySelector("#itemsSlots").innerText.includes("绫子棋子")', '账号换装棋子');
+  await black.click('#itemsShopGrid [data-equip="namecard_hero"]');
+  await black.wait('document.querySelector("#profileHead").getAttribute("data-namecard") === "on" && document.querySelector("#profileHead").style.getPropertyValue("--namecard-bg").includes("/img/hero-shogi.jpg") && document.querySelector("#itemsSlots").innerText.includes("金光落子")', '账号换装名片');
+
+  // SPA 切到首页：不刷新文档（同文档标记保留），皮肤仍跨页生效
+  await black.eval('window.__tdWardrobeSpaDoc = true');
+  await black.click('.brand');
+  await black.wait('window.__tdWardrobeSpaDoc === true && location.pathname === "/" && !!document.querySelector("#classicHero, #animeLobby")', 'SPA 切到首页（同一文档）');
+  assert.strictEqual(await black.eval('document.documentElement.getAttribute("data-board-skin") === "sumi" && document.documentElement.getAttribute("data-piece-skin") === "ryoko"'), true, '离开个人页后皮肤仍跨页生效');
+
+  // SPA 回个人页：重新加载快照后名片与装备栏保持账号装扮
+  await black.click('.nav-user');
+  await black.wait('window.__tdWardrobeSpaDoc === true && location.pathname === "/profile" && !!document.querySelector("#profileHead") && document.querySelector("#profileHead").getAttribute("data-namecard") === "on" && document.querySelector("#profileHead").style.getPropertyValue("--namecard-bg").includes("/img/hero-shogi.jpg")', 'SPA 回个人页恢复名片（同一文档）');
+  await black.click('.tab[data-tab="items"]');
+  await black.wait('document.querySelector("#itemsSlots").innerText.includes("墨染棋盘") && document.querySelector("#itemsSlots").innerText.includes("绫子棋子") && document.querySelector("#itemsSlots").innerText.includes("金光落子")', '装扮栏仍展示账号装备');
+
+  // 登出：回到游客装扮引导，旧账号皮肤与名片全部清掉
+  await black.click('.tab[data-tab="overview"]');
+  await black.click('#btnLogout');
+  await black.wait(`(() => {
+    try {
+      const g = JSON.parse(localStorage.getItem('tdshogi_guest') || 'null');
+      return !!g && typeof g.id === 'string' && !g.id.includes('.')
+        && document.documentElement.getAttribute('data-board-skin') === null
+        && document.documentElement.getAttribute('data-piece-skin') === null
+        && !!document.querySelector('#profileHead') && !document.querySelector('#profileHead').hasAttribute('data-namecard')
+        && !document.querySelector('#profileHead').style.getPropertyValue('--namecard-bg')
+        && document.querySelector('#itemsGuest').style.display === 'block'
+        && document.querySelector('#itemsBody').style.display === 'none';
+    } catch (_) { return false; }
+  })()`, '登出后清理账号装扮并回游客引导', 15000);
+  assert.strictEqual(await black.eval('document.querySelector("#accountNotLogged").style.display !== "none" && document.querySelector("#accountLogged").style.display === "none"'), true, '登出后账号区回到登录表单');
+
+  // 重新登录：按服务端账号装备恢复皮肤、名片与装扮栏
+  await black.type('#loginUsername', username);
+  await black.type('#loginPassword', password);
+  await black.click('#btnLogin');
+  await black.wait(`(() => {
+    try {
+      const g = JSON.parse(localStorage.getItem('tdshogi_guest') || 'null');
+      return !!g && typeof g.id === 'string' && g.id.includes('.')
+        && document.documentElement.getAttribute('data-board-skin') === 'sumi'
+        && document.documentElement.getAttribute('data-piece-skin') === 'ryoko'
+        && !!document.querySelector('#profileHead') && document.querySelector('#profileHead').getAttribute('data-namecard') === 'on'
+        && document.querySelector('#profileHead').style.getPropertyValue('--namecard-bg').includes('/img/hero-shogi.jpg');
+    } catch (_) { return false; }
+  })()`, '重新登录后恢复账号装备外观', 15000);
+  await black.click('.tab[data-tab="items"]');
+  await black.wait('document.querySelector("#itemsSlots").innerText.includes("墨染棋盘") && document.querySelector("#itemsSlots").innerText.includes("绫子棋子") && document.querySelector("#itemsSlots").innerText.includes("金光落子")', '重新登录后装扮栏恢复账号装备');
+
+  // 五套棋子：商城预览各用本套图集，不随当前装备皮肤串图；五张图集实际解码为 1024×512
+  const skins = { '金棋楷书': 'kinki', '绫子棋子': 'ryoko', '水无濑·双字': 'minase', '解星特明·单字': 'kaisei', '佑字肃·单字': 'yuji' };
+  const checkPiecePreviews = async (equipped) => {
+    const cards = await black.eval(`[...document.querySelectorAll('#itemsShopGrid .shop-card[data-kind="pieces"]')].map((card) => ({
+        name: card.querySelector('.shop-card-name').textContent.trim(),
+        bg: getComputedStyle(card.querySelector('.shop-piece-cell')).backgroundImage,
+      }))`);
+    assert.deepStrictEqual(cards.map((card) => card.name).sort(), Object.keys(skins).sort(), '商城应陈列五套不同的棋子图集');
+    for (const { name, bg } of cards) {
+      assert.ok(skins[name], `未知棋子商品：${name}`);
+      assert.ok(bg.includes(`/pieces/${skins[name]}.png`), `已装备 ${equipped} 时「${name}」预览串图：${bg}`);
+    }
+  };
+  await checkPiecePreviews('ryoko');
+  const decoded = await black.eval(`Promise.all(${JSON.stringify(Object.values(skins))}.map((s) => new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(s + ':' + img.naturalWidth + 'x' + img.naturalHeight);
+    img.onerror = () => reject(new Error('图集加载失败：' + s));
+    img.src = '/pieces/' + s + '.png';
+  })))`);
+  assert.deepStrictEqual(decoded, ['kinki:1024x512', 'ryoko:1024x512', 'minase:1024x512', 'kaisei:1024x512', 'yuji:1024x512'], '五张图集都应按 1024×512 实际解码');
+  await black.click('#itemsShopGrid [data-equip="pieces_yuji"]');
+  await black.wait('document.documentElement.getAttribute("data-piece-skin") === "yuji" && document.querySelector("#itemsSlots").innerText.includes("佑字肃·单字")', '账号换装佑字肃棋子');
+  await checkPiecePreviews('yuji');
+
+  // 切到练习页：新字体图集样式与图片加载生效到真实棋盘
+  await black.goto('/practice');
+  const pieceBg = 'getComputedStyle(document.querySelector("#practiceBoard .cell .piece-img")).backgroundImage';
+  await black.wait(`!!document.querySelector("#practiceBoard .cell .piece-img") && document.documentElement.getAttribute("data-piece-skin") === "yuji" && ${pieceBg}.includes("/pieces/yuji.png")`, '练习棋盘使用新字体图集');
+  assert.strictEqual(await black.eval(`(async () => {
+    const img = new Image();
+    const ok = await new Promise((r) => { img.onload = () => r(true); img.onerror = () => r(false); img.src = ${pieceBg}.replace(/^.*url\\(["']?/, '').replace(/["']?\\)$/, ''); });
+    return ok ? img.naturalWidth + 'x' + img.naturalHeight : '';
+  })()`), '1024x512', '练习棋盘图集应实际加载为 1024×512');
+  assert.ok(await black.eval('[...document.querySelectorAll("#practiceBoard .piece-img")].every((el) => getComputedStyle(el).backgroundImage.includes("/pieces/yuji.png"))'), '练习棋盘全部棋子使用佑字肃图集');
+});
+
 scenario('复盘成长：关键手定位走错前局面并画出实战与推荐箭头', { env: { FEATURE_ANALYSIS: '1' }, page: { width: 1440, height: 900 } }, async ({ black, white }) => {
   const both = [black, white];
   await move(black, '7g7f', both);
@@ -199,8 +305,9 @@ scenario('复盘成长：关键手定位走错前局面并画出实战与推荐�
   await black.eval(`AnalysisEngine.saveCached(${JSON.stringify(recordId)}, ${JSON.stringify(data)})`);
   const older = { ...data, recordId: 'growth-other-record', createdAt: data.createdAt - 86400000 };
   await black.eval(`AnalysisEngine.saveCached(${JSON.stringify(older.recordId)}, ${JSON.stringify(older)})`);
+  await black.eval('window.__tdCacheReload = true');
   await black.eval('location.reload()');
-  await black.wait('!!document.querySelector("#rvGrowth") && document.querySelectorAll(".rv-growth-item").length === 2', '关键手列表出现');
+  await black.wait('typeof window.__tdCacheReload === "undefined" && !!document.querySelector("#rvGrowth") && document.querySelectorAll(".rv-growth-item").length === 2', '关键手列表出现（已切换新文档）');
   assert.ok(await black.eval(`(() => { const b = document.querySelector('#rvGrowthReport'); if (!b || b.hidden) return false; const t = b.textContent.replace(/\\s+/g, ' '); return t.includes('本机复盘摘要') && t.includes('近 2 局') && t.includes('有效 6 手') && t.includes('66.7') && t.includes('开局') && t.includes('样本不足') && t.includes('双方走子合计'); })()`), '本机复盘摘要展示样本、密度、阶段与样本不足提示');
   assert.ok(await black.eval(`!!document.querySelector('.rv-growth-item.rv-growth-mistake[data-ply="2"]') && !!document.querySelector('.rv-growth-item.rv-growth-blunder[data-ply="3"]') && document.querySelector('.rv-growth-item[data-ply="2"] .rv-growth-played').textContent.includes('３四歩') && document.querySelector('.rv-growth-item[data-ply="2"] .rv-growth-best').textContent.includes('３三角')`), '显示失误、恶手与实战/推荐着法');
   await black.click('.rv-growth-item[data-ply="3"]');
@@ -208,6 +315,40 @@ scenario('复盘成长：关键手定位走错前局面并画出实战与推荐�
   assert.ok(await black.eval(`document.querySelector('.rv-arrow-layer svg').children.length >= 2`), '绘制实战与推荐箭头');
   await black.click('#btnNext');
   await black.wait(`!document.querySelector('.rv-arrow-layer') && !document.querySelector('.rv-growth-item.is-active')`, '离开问题手局面后自动收起');
+});
+
+scenario('复盘引擎：真实本地引擎分析三手短谱并写入缓存', { env: { FEATURE_ANALYSIS: '1' }, page: { width: 1440, height: 900 } }, async ({ black, white }) => {
+  const both = [black, white];
+  await move(black, '7g7f', both);
+  await move(white, '3c3d', both);
+  await move(black, '8h2b+', both);
+  await white.click('#btnResign');
+  await black.wait('!!document.querySelector("#demoBar") && document.querySelector("#demoBar").checkVisibility() && !!document.querySelector("#btnDemoClaim")', '终局并落谱');
+  await black.goto('/profile#records');
+  await black.wait('!!document.querySelector(".record-item[data-href]")', '棋谱列表');
+  await black.click('.record-item[data-href]');
+  await black.wait('!!new URLSearchParams(location.search).get("id") && !!document.querySelector("#btnAnalyze") && document.querySelector("#rvAnalysisCard").style.display !== "none" && !document.querySelector("#btnAnalyze").disabled', '进入复盘且本地引擎分析可用');
+  const recordId = await black.eval('new URLSearchParams(location.search).get("id")');
+  assert.strictEqual(await black.eval(`AnalysisEngine.loadCached(${JSON.stringify(recordId)}) === null`), true, '新棋谱无缓存，必须真实运行引擎');
+
+  await black.click('#btnAnalyze');
+  await black.wait('document.querySelector("#rvAnalysisState").textContent.trim() === "已完成" && !document.querySelector("#rvAnalysisState").classList.contains("err") && document.querySelector("#rvAnalysisBody").style.display !== "none" && document.querySelector("#btnAnalyze").textContent.trim() === "已完成"', '真实本地引擎完成短谱分析', 60000);
+
+  const cached = await black.eval(`AnalysisEngine.loadCached(${JSON.stringify(recordId)})`);
+  assert.ok(cached, '真实分析结果应写入本地缓存');
+  assert.strictEqual(cached.recordId, recordId);
+  assert.strictEqual(cached.engine, 'Fairy-Stockfish WASM');
+  assert.strictEqual(cached.depth, 12);
+  assert.strictEqual(cached.positions.length, 4, '三手棋谱应分析初始局面 + 3 手');
+  assert.deepStrictEqual(cached.positions.map((p) => p.ply), [0, 1, 2, 3]);
+  assert.ok(cached.positions.every((p) => Number.isFinite(p.cp) && typeof p.bestmove === 'string' && p.bestmove.length > 0), '每个局面都有评估与推荐着');
+  assert.ok(cached.summary && typeof cached.summary === 'object', '真实分析应生成摘要');
+  assert.ok(await black.eval(`(() => { const t = document.querySelector('#rvAnalysisSummary').textContent; return t.includes('共 3 手') && t.includes('深度 12') && !!document.querySelector('#rvAnalysisBody #rvGrowth'); })()`), '分析摘要与关键手区域已渲染');
+
+  // 刷新后从缓存恢复界面，保留已完成状态与结果
+  await black.eval('window.__tdAnalysisReload = true');
+  await black.send('Page.reload');
+  await black.wait('typeof window.__tdAnalysisReload === "undefined" && !!document.querySelector("#btnAnalyze") && document.querySelector("#btnAnalyze").textContent.trim() === "已完成" && document.querySelector("#rvAnalysisSummary").textContent.includes("共 3 手") && document.querySelector("#rvAnalysisBody").style.display !== "none"', '刷新后从缓存恢复分析结果（已切换新文档）');
 });
 
 scenario('本地 AI 陪练：自动应手、提示、悔棋与执后手切换', { env: { FEATURE_ANALYSIS: '1' }, page: { width: 1440, height: 900 } }, async ({ black }) => {
@@ -436,4 +577,74 @@ scenario('离线页：保留对局网址，重试或网络恢复后回到对局'
   await network(false);
   await boardReady(a, '网络恢复后自动回到对局');
   await move(black, '2g2f', both);
+});
+
+scenario('打击风格：设置切换与刷新、复合手、轻量、关闭与不重播', { page: { width: 1440, height: 900 } }, async ({ black, white }) => {
+  const both = [black, white], hits = () => black.eval('window.__imp.length');
+  const animNames = (a) => String(a || '').split(',').map((x) => x.trim());
+  const last = async (n) => { await black.wait(`window.__imp && window.__imp.length === ${n}`, `打击事件 #${n}`); return black.eval(`window.__imp[${n - 1}]`); };
+  const open = async () => { await black.click('#settingsToggle'); await black.wait('!!document.querySelector("#settingsMask.show select[data-set-key=impactStyle]")', '设置面板'); };
+  const close = async () => { await black.click('#settingsMask .settings-close'); await black.wait('!document.querySelector("#settingsMask.show")', '关闭设置'); };
+  const field = (key, expr) => black.eval(`(() => { const el = document.querySelector('#settingsMask [data-set-key="${key}"]'); ${expr}; return { value: el.type === 'checkbox' ? el.checked : el.value, stored: Settings.get(${JSON.stringify(key)}) }; })()`);
+  const pick = (key, value) => field(key, `el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('change', { bubbles: true }))`);
+  const check = (key, on) => field(key, `if (el.checked !== ${on}) el.click()`);
+  // 在 shogi-impact 同步现场读取本手属性、动画与装饰层；首手内再触发同盘重绘检查不重播、不重建当前层
+  const install = () => black.eval(`(() => {
+    window.__imp = []; window.__replay = null;
+    document.addEventListener('shogi-impact', (e) => {
+      const b = e.target.closest('.shogi-board') || document.querySelector('.shogi-board');
+      const enter = b.querySelector('.cell.anim-enter'), pa = enter && enter.querySelector('.piece-anim');
+      const snap = { kind: e.detail.kind, capture: !!e.detail.capture, promote: !!e.detail.promote, drop: !!e.detail.drop, captureLevel: e.detail.captureLevel,
+        style: b.dataset.impactStyle || null, quality: b.dataset.impactQuality || null, anim: pa ? getComputedStyle(pa).animationName : null, enterCls: enter ? enter.className : null,
+        layers: [...b.querySelectorAll('.impact-layer')].map((n) => n.dataset.impact).sort(), shards: b.querySelectorAll('.impact-layer .impact-shard').length };
+      window.__imp.push(snap);
+      if (window.__imp.length === 1) {
+        const layer = b.querySelector('.impact-layer'), count = b.querySelectorAll('.impact-layer').length, n = window.__imp.length;
+        Settings.set('highlightLastMove', false); Settings.set('highlightLastMove', true);
+        window.__replay = { extra: window.__imp.length - n, same: !!layer && layer.isConnected && b.querySelector('.impact-layer') === layer && b.querySelectorAll('.impact-layer').length === count };
+      }
+    });
+  })()`);
+  await install();
+  // 默认 classic；切 cartoon 后实际下一手用卡通动画，切风格本身不发事件
+  await open();
+  const panel = await black.eval(`(() => { const s = document.querySelector('#settingsMask select[data-set-key=impactStyle]'); return { value: s.value, options: [...s.options].map((o) => o.value) }; })()`);
+  assert.deepStrictEqual(panel, { value: 'classic', options: ['classic', 'cartoon', 'anime'] }, '打击风格三项且默认 classic');
+  await close();
+  await move(black, '7g7f', both); let s = await last(1);
+  assert.deepStrictEqual([s.style, s.quality, s.kind, s.layers], ['classic', 'full', 'move', ['move', 'vacate']], '经典风格默认 full 并保留 move/vacate 层');
+  assert.ok(s.anim && !animNames(s.anim).some((n) => /^td-(pop|ray)/.test(n)), `经典风格沿用原有落子动画：${s.anim}`);
+  assert.deepStrictEqual(await black.eval('window.__replay'), { extra: 0, same: true }, '同盘重绘不重播、不重建当前层');
+  await open(); assert.deepStrictEqual(await pick('impactStyle', 'cartoon'), { value: 'cartoon', stored: 'cartoon' }); assert.strictEqual(await hits(), 1, '切换风格本身不发事件'); await close();
+  await move(white, '3c3d', both); s = await last(2);
+  assert.deepStrictEqual([s.style, s.quality, s.kind, s.layers], ['cartoon', 'full', 'move', ['move', 'vacate']], '卡通风格属性与层');
+  assert.ok(animNames(s.anim).includes('td-pop-land') && /anim-enter/.test(s.enterCls) && !/anim-(drop|promote)/.test(s.enterCls), `卡通普通走子应为 td-pop-land：${s.anim}`);
+  // 切 anime 后刷新：设置保留；普通走子验 td-ray-land，再验吃子+升变复合手单事件
+  await open(); assert.deepStrictEqual(await pick('impactStyle', 'anime'), { value: 'anime', stored: 'anime' }); assert.strictEqual(await hits(), 2, '切换风格本身不发事件'); await close();
+  await black.eval('window.__tdImpactReload = true'); await black.send('Page.reload');
+  await black.wait('typeof window.__tdImpactReload === "undefined" && !!document.querySelector(".cell[data-sq] *")', '刷新后回到对局', 15000);
+  await boardReady(black, '刷新后回到对局'); await install(); await open();
+  assert.strictEqual(await black.eval(`document.querySelector('#settingsMask select[data-set-key=impactStyle]').value`), 'anime', '刷新后打击风格仍为 anime');
+  await close();
+  await move(black, '2g2f', both); s = await last(1);
+  assert.deepStrictEqual([s.style, s.quality, s.kind, s.layers], ['anime', 'full', 'move', ['move', 'vacate']], '二次元普通走子属性与层');
+  assert.ok(animNames(s.anim).includes('td-ray-land'), `二次元普通走子应为 td-ray-land：${s.anim}`);
+  await move(white, '8c8d', both); await move(black, '8h2b+', both); s = await last(3);
+  assert.deepStrictEqual([s.style, s.quality, s.kind, s.capture, s.promote, !!s.anim, s.layers], ['anime', 'full', 'move', true, true, true, ['promote', 'vacate']], '升变+吃子单手单事件并保留 promote/vacate 层');
+  // lite：吃子碎金减量，打入保留 drop 层；改质量本身不发事件
+  await open(); assert.deepStrictEqual(await pick('fxQuality', 'lite'), { value: 'lite', stored: 'lite' }); assert.strictEqual(await hits(), 3, '改特效质量本身不发事件'); await close();
+  await move(white, '3a2b', both); s = await last(4);
+  const fullShards = s.captureLevel >= 3 ? 10 : s.captureLevel === 2 ? 8 : 6;
+  assert.deepStrictEqual([s.style, s.quality, s.kind, s.capture, s.shards, s.layers], ['anime', 'lite', 'move', true, Math.max(3, Math.ceil(fullShards / 2)), ['capture', 'vacate']], '轻量吃子保留层且碎金减量');
+  await move(black, 'B*5e', both); s = await last(5);
+  assert.deepStrictEqual([s.style, s.quality, s.kind, s.drop, s.layers, /anim-enter/.test(s.enterCls) && /anim-drop/.test(s.enterCls)], ['anime', 'lite', 'drop', true, ['drop'], true], '轻量打入单事件并保留 drop 层');
+  // animateMoves 关闭与系统减少动态：跳过层/动画类，但每手仍恰好一次 shogi-impact
+  await open(); assert.deepStrictEqual(await check('animateMoves', false), { value: false, stored: false }); await close();
+  await move(white, '8d8e', both); s = await last(6);
+  assert.deepStrictEqual([s.kind, s.layers, s.anim, s.enterCls], ['move', [], null, null], '关闭走子特效不建层不加动画类'); assert.strictEqual(await hits(), 6, '关闭时每手仍恰好一次事件');
+  await open(); assert.deepStrictEqual(await check('animateMoves', true), { value: true, stored: true }); await close();
+  await black.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] }); await black.wait('matchMedia("(prefers-reduced-motion: reduce)").matches', '系统减少动态生效');
+  await move(black, '5g5f', both); s = await last(7);
+  assert.deepStrictEqual([s.kind, s.layers, s.anim, s.enterCls], ['move', [], null, null], '系统减少动态跳过层与动画'); assert.strictEqual(await hits(), 7, '减少动态时每手仍恰好一次事件');
+  await black.send('Emulation.setEmulatedMedia', { features: [] }); await black.wait('!matchMedia("(prefers-reduced-motion: reduce)").matches', '恢复动态');
 });

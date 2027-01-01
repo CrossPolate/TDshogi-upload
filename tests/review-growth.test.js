@@ -686,3 +686,55 @@ test('review-analysis 源码不含 inline 事件处理器（CSP）', () => {
   assert.ok(!/<script/i.test(src));
   assert.ok(!/\beval\s*\(/.test(src));
 });
+
+test('复盘卸载：取消在途分析信号，取消/迟到的结果都不写界面', async (t) => {
+  cleanupGlobals(t);
+  const { record, data, playbackPositions } = analyzeData();
+
+  // 场景 1：卸载时中止信号，底层按取消拒绝 → 不进入错误/重试态、不渲染
+  const h = createHarness({ review: record, positions: playbackPositions, cached: null });
+  h.readyResolve();
+  await flush();
+  let captured = null;
+  global.AnalysisEngine.analyze = (rec, opts) => new Promise((resolve, reject) => {
+    captured = { opts, resolve, reject };
+    if (opts && opts.signal) {
+      opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('本地引擎已取消'), { code: 'ENGINE_CANCELLED' })), { once: true });
+    }
+  });
+  h.fire(h.get('btnAnalyze'), 'click', {});
+  assert.ok(captured && captured.opts && captured.opts.signal, '分析应传入可取消信号');
+  assert.strictEqual(captured.opts.signal.aborted, false);
+  assert.strictEqual(h.get('btnAnalyze').disabled, true);
+  assert.ok(h.get('rvAnalysisState').textContent.includes('分析中'));
+  const listBefore = h.get('rvMistakeList').innerHTML;
+  h.setAlive(false);
+  h.api.dispose();
+  assert.strictEqual(captured.opts.signal.aborted, true, '复盘卸载应取消在途分析');
+  await flush();
+  await flush();
+  assert.strictEqual(h.api.analysisData, null, '取消不得应用半成品');
+  assert.strictEqual(h.get('rvMistakeList').innerHTML, listBefore);
+  assert.strictEqual(h.get('rvAnalysisBody').style.display, 'none');
+  assert.strictEqual(h.get('rvAnalysisState').classList.contains('err'), false, '卸载后的取消失败不得显示错误态');
+  assert.notStrictEqual(h.get('btnAnalyze').textContent, '重试');
+
+  // 场景 2：底层忽略取消、迟到返回完整结果 → 卸载后仍不得写入页面
+  const h2 = createHarness({ review: record, positions: playbackPositions, cached: null });
+  h2.readyResolve();
+  await flush();
+  let resolveLate = null;
+  global.AnalysisEngine.analyze = () => new Promise((resolve) => { resolveLate = resolve; });
+  h2.fire(h2.get('btnAnalyze'), 'click', {});
+  assert.strictEqual(typeof resolveLate, 'function');
+  h2.setAlive(false);
+  h2.api.dispose();
+  resolveLate(data);
+  await flush();
+  await flush();
+  assert.strictEqual(h2.api.analysisData, null);
+  assert.strictEqual(h2.get('rvMistakeList').innerHTML, '');
+  assert.strictEqual(h2.get('rvAnalysisBody').style.display, 'none');
+  assert.strictEqual(h2.get('btnAnalyze').disabled, true, '卸载后迟到结果不得把按钮改成已完成');
+  assert.strictEqual(h2.get('btnAnalyze').textContent, '分析中…');
+});

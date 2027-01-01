@@ -228,23 +228,50 @@ module.exports = function applyGameplay(X) {
           return null;
         }
       };
-      // ELO 结算（仅 rated 房间）
-      if (room.rated && b && w && game.result) {
-        const eloResult = safe(() => ratings.applyGameResult(b.playerId, w.playerId, game.result, { timeControl: room.timeControl }), 'ELO 结算');
+      // ---- 评分结算：ELO/段位 + 双方经验/积分 ----
+      // 三类改动放进一个 ratings 事务：
+      //  · 批次末尾**一次同步强制写盘**：写失败整批回滚，内存/磁盘都不留半结算，也不下发假的升段结果；
+      //  · 批次内每个副作用独立兜错：ELO 失败不阻断经验/积分；一方经验的异常不连累另一方；
+      //  · 常规非终局改动（每日登录经验、赛季积分等）仍走去抖合并写，不因结算而整表频繁写。
+      // ELO 结算仅 rated 房间；经验（PLAN §K7）与积分（F1）对完成一局双方各 +1，含赛事/让子/私人/判负。
+      const rated = !!(room.rated && b && w && game.result);
+      const rewardTargets = [];
+      if (b && b.playerId) rewardTargets.push({ seat: 'b', playerId: b.playerId });
+      if (w && w.playerId) rewardTargets.push({ seat: 'w', playerId: w.playerId });
+      let eloResult = null;
+      // 再兜一层：即使事务入口本身抛异常，也只能判本次评级失败，绝不阻断后面的棋谱保存/广播。
+      const ratingOutcome = safe(() => ratings.batch(() => {
+        if (rated) {
+          const res = safe(
+            () => ratings.applyGameResult(b.playerId, w.playerId, game.result, { timeControl: room.timeControl }),
+            'ELO 结算',
+          );
+          if (res && res.ok === false) {
+            log.error('rooms', 'ELO 结算未生效（对局已结束，无法重试）', { roomId: room.id, error: res.error, code: res.code });
+          } else if (res && res.ranks) {
+            eloResult = res;
+          }
+        }
+        for (const target of rewardTargets) {
+          const expRes = safe(() => ratings.addExp(target.playerId, 1, 'game'), `经验结算(${target.seat})`);
+          if (expRes && expRes.ok === false) {
+            log.error('rooms', `经验结算未生效(${target.seat})`, { roomId: room.id, playerId: target.playerId, error: expRes.error, code: expRes.code });
+          }
+          const ptsRes = safe(() => ratings.addPoints(target.playerId, 1), `积分结算(${target.seat})`);
+          if (ptsRes && ptsRes.ok === false) {
+            log.error('rooms', `积分结算未生效(${target.seat})`, { roomId: room.id, playerId: target.playerId, error: ptsRes.error, code: ptsRes.code });
+          }
+        }
+      }), '评级结算批次');
+      if (ratingOutcome && ratingOutcome.ok) {
         // 段位结果挂在房间上，随终局 state 下发给客户端（升段动画只认服务端权威结果）
-        if (eloResult && eloResult.ranks) room.rankChanges = eloResult.ranks;
+        room.rankChanges = (eloResult && eloResult.ranks) ? eloResult.ranks : null;
+      } else {
+        room.rankChanges = null;
+        log.error('rooms', '评级结算落盘失败，本局 ELO/经验/积分已整批回滚（对局已结束，无法重试）', {
+          roomId: room.id, err: ratingOutcome && ratingOutcome.error, code: ratingOutcome && ratingOutcome.code,
+        });
       }
-      // 对局经验（PLAN §K7）：完成一局双方 +1（含赛事对局；离开/断线判负同样算完成）
-      try {
-        if (b) ratings.addExp(b.playerId, 1, 'game');
-        if (w) ratings.addExp(w.playerId, 1, 'game');
-      } catch (_) {}
-      // 积分（F1，与 ELO 独立）：每完成一局双方各 +1。口径与经验一致——
-      // 胜/负/和、让子局、判负/弃权均计，「再来一局」每局各计 1。**只在服务端累计**，前端只显示。
-      try {
-        if (b) ratings.addPoints(b.playerId, 1);
-        if (w) ratings.addPoints(w.playerId, 1);
-      } catch (_) {}
       // 保存棋谱
       // ⚠️ 赛事棋谱**强制公开**（T6/需求 12）——判定放在这里、而不是靠调用方传参：
       // 只要这局属于某个赛事，就必须能被所有人查看（赛事详情页要展示全部对局）。

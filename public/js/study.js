@@ -97,8 +97,22 @@
       let openId = null;
       let openInvite = '';
       let detailData = null;
+      let detailSeq = 0;
+      let listReq = 0;
       let allStudies = [];
       let filter = 'all';
+
+      /** 当前渲染中的详情视图快照（研究 id + 请求代次 + 数据对象）；旧表单一律不可操作。 */
+      function currentDetailView() {
+        if (!alive || !openId || !detailData) return null;
+        if (!detailData.study || detailData.study.id !== openId) return null;
+        return { id: openId, data: detailData, seq: detailSeq };
+      }
+
+      /** 是否仍停留在发起操作时的同一次详情视图（校验 id、请求代次与渲染数据对象）。 */
+      function isCurrentDetailView(view) {
+        return !!view && alive && openId === view.id && detailSeq === view.seq && detailData === view.data;
+      }
 
       // ---------------- 请求封装（身份放请求头，避免写进 URL/日志） ----------------
       function authHeaders(extra) {
@@ -217,13 +231,14 @@
           if ($('studyCreateRow')) $('studyCreateRow').hidden = false;
           if ($('studyGuest')) $('studyGuest').hidden = true;
         }
+        const req = ++listReq;
         try {
           const d = await apiGet('/api/studies');
-          if (!alive) return;
+          if (!alive || req !== listReq) return;
           allStudies = d.studies || [];
           renderList();
         } catch (e) {
-          if (alive) $('studyStudies').innerHTML = `<div class="fr-empty">${esc(e.message)}</div>`;
+          if (alive && req === listReq) $('studyStudies').innerHTML = `<div class="fr-empty">${esc(e.message)}</div>`;
         }
       }
 
@@ -440,27 +455,31 @@
 
       async function openStudy(id, invite) {
         if (!id) return;
+        const targetId = String(id);
         if (invite !== undefined) openInvite = String(invite || '');
-        if (!openId || openId !== id) detailData = null;
-        openId = id;
+        if (!openId || openId !== targetId) {
+          detailData = null;
+        }
+        openId = targetId;
+        const req = ++detailSeq;
         try {
           const q = openInvite ? `?invite=${encodeURIComponent(openInvite)}` : '';
-          const d = await apiGet(`/api/studies/${encodeURIComponent(id)}${q}`);
-          if (!alive) return;
-          openId = id;
+          const d = await apiGet(`/api/studies/${encodeURIComponent(targetId)}${q}`);
+          // 关闭 / 切换 / 同研究更新请求之后才返回的详情：过期响应不得重开或覆盖当前研究
+          if (!alive || req !== detailSeq || openId !== targetId) return;
           renderDetail(d);
           if (d.mine) {
             // owner 不需要把邀请码留在地址栏；轮换/复制都以详情返回的最新码为准。
             openInvite = '';
-            syncUrl(id, '');
+            syncUrl(targetId, '');
           } else {
-            syncUrl(id, openInvite);
+            syncUrl(targetId, openInvite);
           }
         } catch (e) {
-          if (!alive) return;
+          if (!alive || req !== detailSeq || openId !== targetId) return;
           renderDetailError(e.status === 403 ? tr('无权查看该研究（可能是私密研究，或邀请码已失效）。') : e.message);
           if (e.status === 403) {
-            if (openId) syncUrl(openId, '');
+            if (openId === targetId) syncUrl(targetId, '');
             // 私有邀请访问失败时不要把失效邀请码继续留在 URL 里
           }
         }
@@ -470,12 +489,20 @@
         if (!openId) return;
         await openStudy(openId, openInvite);
       }
-      async function refreshAll() {
+
+      /**
+       * 写操作完成后：刷新列表；仅当用户仍停留在被写研究时才刷新详情，
+       * 避免旧写结果把其他研究重新加载/覆盖成过期视图。
+       */
+      async function refreshAfterWrite(view) {
+        if (!alive) return;
         await loadStudies();
+        if (!isCurrentDetailView(view)) return;
         await refreshDetail();
       }
 
       function closeDetail() {
+        detailSeq += 1;
         openId = null;
         openInvite = '';
         detailData = null;
@@ -491,27 +518,33 @@
         if (!title) return toast(tr('请输入研究标题'));
         const description = ($('studyDescription') && $('studyDescription').value || '').trim();
         const visibility = ($('studyVisibility') && $('studyVisibility').value) || 'private';
+        const seqAtStart = detailSeq;
         try {
           const d = await apiSend('POST', '/api/studies', { title, description, visibility });
+          if (!alive) return;
           toast(tr('研究已创建'));
           if ($('studyTitle')) $('studyTitle').value = '';
           if ($('studyDescription')) $('studyDescription').value = '';
           await loadStudies();
+          // 创建期间用户已打开/切换/关闭其他研究：过期写结果不得抢占当前视图。
+          if (!alive || detailSeq !== seqAtStart) return;
           if (d.study && d.study.id) await openStudy(d.study.id, '');
-        } catch (e) { toast(e.message); }
+        } catch (e) { if (alive) toast(e.message); }
       }
 
       async function saveStudy() {
-        if (!openId || !detailData || !detailData.mine) return;
+        const view = currentDetailView();
+        if (!view || !detailData.mine) return;
+        const targetId = view.id;
         const title = ($('studyEditTitle') && $('studyEditTitle').value || '').trim();
         if (!title) return toast(tr('标题不能为空'));
         const description = ($('studyEditDescription') && $('studyEditDescription').value || '').trim();
         const visibility = ($('studyEditVisibility') && $('studyEditVisibility').value) || 'private';
         try {
-          await apiSend('PATCH', `/api/studies/${encodeURIComponent(openId)}`, { title, description, visibility });
-          toast(tr('研究已保存'));
-          await refreshAll();
-        } catch (e) { toast(e.message); }
+          await apiSend('PATCH', `/api/studies/${encodeURIComponent(targetId)}`, { title, description, visibility });
+          if (isCurrentDetailView(view)) toast(tr('研究已保存'));
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       async function deleteStudy(id) {
@@ -519,25 +552,31 @@
         if (!global.confirm(tr('确认删除这个研究？删除后条目、变着记录与评论一并移除，无法恢复。'))) return;
         try {
           await apiSend('DELETE', `/api/studies/${encodeURIComponent(id)}`);
+          if (!alive) return;
           toast(tr('研究已删除'));
           if (openId === id) closeDetail();
           await loadStudies();
-        } catch (e) { toast(e.message); }
+        } catch (e) { if (alive) toast(e.message); }
       }
 
       async function rotateInvite() {
-        if (!openId || !detailData || !detailData.mine) return;
+        const view = currentDetailView();
+        if (!view || !detailData.mine) return;
+        const targetId = view.id;
         if (!global.confirm(tr('轮换邀请码后，旧邀请链接将立即失效，确定继续？'))) return;
         try {
-          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/invite/rotate`, {});
-          toast(tr('邀请码已轮换，旧链接已失效'));
-          openInvite = '';
-          syncUrl(openId, '');
-          await refreshAll();
-        } catch (e) { toast(e.message); }
+          await apiSend('POST', `/api/studies/${encodeURIComponent(targetId)}/invite/rotate`, {});
+          if (isCurrentDetailView(view)) {
+            toast(tr('邀请码已轮换，旧链接已失效'));
+            openInvite = '';
+            syncUrl(targetId, '');
+          }
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       async function copyInviteLink() {
+        if (!currentDetailView()) return;
         const input = $('studyInviteLink');
         if (!input) return;
         const link = input.value || '';
@@ -561,36 +600,49 @@
       }
 
       async function addItem() {
-        if (!openId || !detailData || !detailData.canEdit) return;
+        const view = currentDetailView();
+        if (!view || !detailData.canEdit) return;
+        const targetId = view.id;
         const recordId = ($('studyRecordId') && $('studyRecordId').value || '').trim();
         if (!recordId) return toast(tr('请输入棋谱 ID'));
-        const plyRaw = ($('studyPly') && $('studyPly').value) || '0';
-        const ply = Math.max(0, Math.floor(Number(plyRaw) || 0));
+        const plyRaw = $('studyPly') && $('studyPly').value != null ? String($('studyPly').value).trim() : '';
+        let ply = 0;
+        if (plyRaw !== '') {
+          if (!/^\d+$/.test(plyRaw) || !Number.isSafeInteger(Number(plyRaw))) {
+            return toast(tr('手数必须是非负整数'));
+          }
+          ply = Number(plyRaw);
+        }
         const note = ($('studyNote') && $('studyNote').value) || '';
         try {
-          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/items`, { recordId, ply, note, invite: openInvite });
-          toast(tr('已收藏'));
-          await refreshAll();
+          await apiSend('POST', `/api/studies/${encodeURIComponent(targetId)}/items`, { recordId, ply, note, invite: openInvite });
+          if (isCurrentDetailView(view)) toast(tr('已收藏'));
+          await refreshAfterWrite(view);
         } catch (e) {
+          if (!isCurrentDetailView(view)) return;
           if (e.status === 403 && !detailData.mine) toast(tr('邀请码已失效或无权编辑该研究'));
           else toast(e.message);
         }
       }
 
       async function removeItem(recordId, ply) {
-        if (!openId || !recordId) return;
+        const view = currentDetailView();
+        if (!view || !recordId) return;
+        const targetId = view.id;
         if (!global.confirm(tr('确认移除这个条目？'))) return;
         try {
           const q = `?ply=${encodeURIComponent(Number(ply) || 0)}`;
-          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/items/${encodeURIComponent(recordId)}${q}`);
-          toast(tr('条目已移除'));
-          await refreshAll();
-        } catch (e) { toast(e.message); }
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(targetId)}/items/${encodeURIComponent(recordId)}${q}`);
+          if (isCurrentDetailView(view)) toast(tr('条目已移除'));
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       // 变着记录：失败时不重渲染，保留已输入的走法与备注，并在表单内提示原因。
       async function addVariation(form) {
-        if (!openId || !detailData || !detailData.canEdit || !form) return;
+        const view = currentDetailView();
+        if (!view || !detailData.canEdit || !form) return;
+        const targetId = view.id;
         const recordId = form.getAttribute('data-study-var-record') || '';
         const basePly = Number(form.getAttribute('data-study-var-ply')) || 0;
         const movesEl = form.querySelector('.study-var-moves-input');
@@ -605,15 +657,14 @@
         if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
         if (!moves.trim()) return showError(tr('请输入变着走法（USI）'));
         try {
-          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/variations`, {
+          await apiSend('POST', `/api/studies/${encodeURIComponent(targetId)}/variations`, {
             recordId, basePly, moves, note, invite: openInvite,
           });
-          if (!alive) return;
-          toast(tr('变着记录已添加'));
-          await refreshDetail();
+          if (isCurrentDetailView(view)) toast(tr('变着记录已添加'));
+          await refreshAfterWrite(view);
         } catch (e) {
-          if (!alive) return;
-          const msg = (e.status === 403 && detailData && !detailData.mine)
+          if (!isCurrentDetailView(view)) return;
+          const msg = (e.status === 403 && !detailData.mine)
             ? tr('邀请码已失效或无权添加变着记录')
             : e.message;
           showError(msg);
@@ -621,40 +672,44 @@
       }
 
       async function removeVariation(variationId) {
-        if (!openId || !variationId) return;
+        const view = currentDetailView();
+        if (!view || !variationId) return;
+        const targetId = view.id;
         if (!global.confirm(tr('确认删除这条变着记录？'))) return;
         try {
-          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/variations/${encodeURIComponent(variationId)}`);
-          if (!alive) return;
-          toast(tr('变着记录已删除'));
-          await refreshDetail();
-        } catch (e) {
-          if (alive) toast(e.message);
-        }
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(targetId)}/variations/${encodeURIComponent(variationId)}`);
+          if (isCurrentDetailView(view)) toast(tr('变着记录已删除'));
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       async function addComment() {
-        if (!openId || !detailData || !detailData.canComment) return;
+        const view = currentDetailView();
+        if (!view || !detailData.canComment) return;
+        const targetId = view.id;
         const body = ($('studyCommentBody') && $('studyCommentBody').value || '').trim();
         if (!body) return toast(tr('评论内容不能为空'));
         try {
-          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/comments`, { body, invite: openInvite });
-          toast(tr('评论已保存'));
-          await refreshDetail();
+          await apiSend('POST', `/api/studies/${encodeURIComponent(targetId)}/comments`, { body, invite: openInvite });
+          if (isCurrentDetailView(view)) toast(tr('评论已保存'));
+          await refreshAfterWrite(view);
         } catch (e) {
+          if (!isCurrentDetailView(view)) return;
           if (e.status === 403 && !detailData.mine) toast(tr('邀请码已失效或无权评论该研究'));
           else toast(e.message);
         }
       }
 
       async function removeComment(commentId) {
-        if (!openId || !commentId) return;
+        const view = currentDetailView();
+        if (!view || !commentId) return;
+        const targetId = view.id;
         if (!global.confirm(tr('删除这条评论？'))) return;
         try {
-          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/comments/${encodeURIComponent(commentId)}`);
-          toast(tr('评论已删除'));
-          await refreshDetail();
-        } catch (e) { toast(e.message); }
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(targetId)}/comments/${encodeURIComponent(commentId)}`);
+          if (isCurrentDetailView(view)) toast(tr('评论已删除'));
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       // ---------------- 事件委托（无 inline handler） ----------------
@@ -680,7 +735,14 @@
         const saveBtn = t.closest('[data-study-save]');
         if (saveBtn) return saveStudy();
         const delBtn = t.closest('[data-study-del]');
-        if (delBtn) return deleteStudy(delBtn.getAttribute('data-study-del'));
+        if (delBtn) {
+          // 列表行的删除始终可用；详情内的删除按钮仅在它仍属于当前渲染的详情时可点。
+          if (t.closest('#studyDetail')) {
+            const view = currentDetailView();
+            if (!view || view.id !== delBtn.getAttribute('data-study-del')) return;
+          }
+          return deleteStudy(delBtn.getAttribute('data-study-del'));
+        }
         const itemDel = t.closest('[data-study-item-del]');
         if (itemDel) return removeItem(itemDel.getAttribute('data-study-item-del'), itemDel.getAttribute('data-ply'));
         if (t.closest('#studyAddItem')) return addItem();

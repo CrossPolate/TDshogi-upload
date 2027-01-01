@@ -138,7 +138,7 @@ LICENSE.txt          授权说明（可选，但与 manifest.license 至少一�
 README.txt           本说明（不会作为商品素材）
 avatars/             头像：必须 256×256
 sprites/             立绘：64–2048（可选动画规格见下）
-pieces/              棋子图集：必须 2:1（8 列 × 4 行，推荐 512×256）
+pieces/              棋子图集：必须 2:1（8 列 × 4 行，推荐 1024×512、每格 128px；旧 512×256 仍兼容）
 boards/              棋盘：建议 ≥512
 bgm/                 BGM：1 秒–30 分钟
 byoyomi/             读秒语音：13 条

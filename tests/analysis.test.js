@@ -232,3 +232,245 @@ test('deriveMistakes：缺数据/坏数据不抛错、不修改入参、不改�
   // MATE_CP 导出值保持 30000，缓存版本前缀不变（未改既有缓存结构）
   assert.strictEqual(M, 30000);
 });
+
+// ------------------------------------------------------------------
+// EngineSession 生命周期与 analyze 取消（假 worker/定时器/存储）
+// ------------------------------------------------------------------
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function stubGlobals(t, stubs) {
+  for (const [name, value] of Object.entries(stubs)) {
+    const before = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+    t.after(() => (before ? Object.defineProperty(globalThis, name, before) : delete globalThis[name]));
+  }
+}
+
+function fakeTimers(t) {
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  let nextId = 1;
+  const timers = new Map();
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = nextId;
+    nextId += 1;
+    timers.set(id, { id, fn, ms: Number(ms) || 0, args });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  t.after(() => {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+  });
+  return {
+    get size() { return timers.size; },
+    delays() { return Array.from(timers.values()).map((x) => x.ms); },
+    fire(ms) {
+      for (const timer of Array.from(timers.values())) {
+        if (timer.ms === ms) {
+          timers.delete(timer.id);
+          timer.fn(...timer.args);
+          return true;
+        }
+      }
+      return false;
+    },
+  };
+}
+
+test('EngineSession：启动超时/销毁清掉未决 promise、定时器与 worker，迟到 ready 被忽略', async (t) => {
+  const timers = fakeTimers(t);
+  const workers = [];
+  class SilentWorker {
+    constructor() {
+      this.terminated = false;
+      this.sent = [];
+      workers.push(this);
+    }
+    postMessage(msg) { this.sent.push(msg); }
+    terminate() { this.terminated = true; }
+  }
+  stubGlobals(t, { Worker: SilentWorker, location: { href: 'http://localhost/' }, localStorage: undefined });
+
+  const timedOut = new AnalysisEngine.EngineSession();
+  const timedOutReject = assert.rejects(timedOut.start(100), (err) => err.code === 'ENGINE_TIMEOUT');
+  assert.deepStrictEqual(timers.delays(), [100]);
+  assert.strictEqual(timers.fire(100), true);
+  await timedOutReject;
+  assert.strictEqual(timedOut.dead, true);
+  assert.strictEqual(timedOut.worker, null);
+  assert.strictEqual(workers[0].terminated, true, '启动超时应释放 worker');
+  assert.strictEqual(timers.size, 0, '启动超时后不应残留定时器');
+
+  const destroyed = new AnalysisEngine.EngineSession();
+  const destroyedReject = assert.rejects(destroyed.start(30000), (err) => err.code === 'ENGINE_CANCELLED');
+  assert.strictEqual(timers.size, 1);
+  destroyed.destroy();
+  assert.strictEqual(destroyed.dead, true);
+  assert.strictEqual(destroyed.worker, null);
+  assert.strictEqual(timers.size, 0, '启动阶段 destroy 应清掉超时定时器并立即拒绝');
+  await destroyedReject;
+  assert.strictEqual(workers[1].terminated, true);
+  // 已销毁后迟到的 ready 不得复活会话
+  if (workers[1].onmessage) workers[1].onmessage({ data: { t: 'ready' } });
+  assert.strictEqual(destroyed._ready, null);
+  assert.strictEqual(destroyed.worker, null);
+});
+
+test('EngineSession：waitLine/analyzePosition 超时与销毁清理等待队列、定时器和会话', async (t) => {
+  const timers = fakeTimers(t);
+  const workers = [];
+  class ProtocolWorker {
+    constructor() {
+      this.terminated = false;
+      this.sent = [];
+      workers.push(this);
+      setImmediate(() => { if (!this.terminated) this.onmessage({ data: { t: 'ready' } }); });
+    }
+    postMessage(msg) {
+      const line = msg && msg.line;
+      if (!line) return;
+      this.sent.push(line);
+      const reply = (l) => setImmediate(() => {
+        if (!this.terminated) this.onmessage({ data: { t: 'line', line: l } });
+      });
+      if (line === 'usi') reply('usiok');
+      if (line === 'isready') reply('readyok');
+    }
+    terminate() { this.terminated = true; }
+  }
+  stubGlobals(t, { Worker: ProtocolWorker, location: { href: 'http://localhost/' }, localStorage: undefined });
+
+  const s1 = new AnalysisEngine.EngineSession();
+  await s1.start();
+  assert.strictEqual(timers.size, 0, '就绪后启动超时定时器应清理');
+
+  const waitTimeout = assert.rejects(s1.waitLine(() => false, 50), (err) => err.code === 'ENGINE_TIMEOUT');
+  assert.deepStrictEqual(timers.delays(), [50]);
+  assert.strictEqual(timers.fire(50), true);
+  await waitTimeout;
+  assert.strictEqual(timers.size, 0);
+  assert.strictEqual(s1.waiters.length, 0, '超时 waiter 应从队列移除');
+  assert.strictEqual(s1.dead, false);
+
+  const waitCancel = assert.rejects(s1.waitLine(() => false, 8000), (err) => err.code === 'ENGINE_CANCELLED');
+  assert.strictEqual(timers.size, 1);
+  s1.destroy();
+  assert.strictEqual(timers.size, 0, 'destroy 应清理在途 waitLine 定时器');
+  await waitCancel;
+  assert.strictEqual(s1.dead, true);
+  assert.strictEqual(workers[0].terminated, true);
+
+  const s2 = new AnalysisEngine.EngineSession();
+  await s2.start();
+  const analyzeCancel = assert.rejects(
+    s2.analyzePosition(AnalysisEngine.DEFAULT_SFEN, ['7g7f'], { depth: 1, movetime: 50 }),
+    (err) => err.code === 'ENGINE_CANCELLED',
+  );
+  assert.strictEqual(timers.size, 1);
+  s2.destroy();
+  assert.strictEqual(timers.size, 0, 'destroy 应清理在途分析超时定时器');
+  await analyzeCancel;
+  assert.strictEqual(s2.current, null);
+  assert.strictEqual(workers[1].terminated, true);
+
+  const s3 = new AnalysisEngine.EngineSession();
+  await s3.start();
+  const analyzeTimeout = assert.rejects(
+    s3.analyzePosition(AnalysisEngine.DEFAULT_SFEN, ['7g7f'], { depth: 1, movetime: 50 }),
+    (err) => err.code === 'ENGINE_TIMEOUT',
+  );
+  assert.strictEqual(timers.size, 1);
+  const delay = timers.delays()[0];
+  assert.strictEqual(timers.fire(delay), true);
+  await analyzeTimeout;
+  assert.strictEqual(timers.size, 0, '分析超时后不应残留定时器');
+  assert.strictEqual(s3.dead, true, '分析超时废弃会话，避免迟到 bestmove 污染下一次分析');
+  assert.strictEqual(s3.current, null);
+  assert.strictEqual(workers[2].terminated, true);
+  await assert.rejects(
+    () => s3.analyzePosition(AnalysisEngine.DEFAULT_SFEN, [], { depth: 1, movetime: 50 }),
+    (err) => err.code === 'ENGINE_CANCELLED',
+  );
+});
+
+test('analyze：取消在途分析立即拒绝、不写半份缓存；成功仍按原缓存结构保存并可命中', async (t) => {
+  const store = new Map();
+  const writes = [];
+  const fakeStorage = {
+    get length() { return store.size; },
+    key(i) { return Array.from(store.keys())[i] || null; },
+    getItem(k) { return store.has(k) ? store.get(k) : null; },
+    setItem(k, v) { store.set(k, String(v)); writes.push(k); },
+    removeItem(k) { store.delete(k); },
+  };
+  const workers = [];
+  let hangOnGo = false;
+  class ReplyWorker {
+    constructor() {
+      this.terminated = false;
+      this.sent = [];
+      workers.push(this);
+      setImmediate(() => { if (!this.terminated) this.onmessage({ data: { t: 'ready' } }); });
+    }
+    postMessage(msg) {
+      const line = msg && msg.line;
+      if (!line) return;
+      this.sent.push(line);
+      const reply = (l) => setImmediate(() => {
+        if (!this.terminated) this.onmessage({ data: { t: 'line', line: l } });
+      });
+      if (line === 'usi') reply('usiok');
+      if (line === 'isready') reply('readyok');
+      if (line.startsWith('go ') && !hangOnGo) {
+        reply('info depth 2 score cp 25 pv 7g7f');
+        reply('bestmove 7g7f');
+      }
+    }
+    terminate() { this.terminated = true; }
+  }
+  stubGlobals(t, { Worker: ReplyWorker, location: { href: 'http://localhost/' }, localStorage: fakeStorage });
+
+  // 1) 第一手进度回调内取消：不得继续下一手、不得写缓存
+  const ctrl = new AbortController();
+  await assert.rejects(
+    AnalysisEngine.analyze({ id: 'cancel-progress', moves: ['7g7f', '3c3d', '2g2f'] }, {
+      signal: ctrl.signal,
+      onProgress: (done) => { if (done === 1) ctrl.abort(); },
+    }),
+    (err) => err.code === 'ENGINE_CANCELLED',
+  );
+  assert.strictEqual(writes.length, 0, '取消不得保存半份缓存');
+  assert.strictEqual(store.size, 0);
+  assert.strictEqual(workers[0].terminated, true, '取消应终止 worker');
+
+  // 2) 等待引擎 bestmove 期间取消：立即拒绝，不等到分析超时
+  hangOnGo = true;
+  const ctrl2 = new AbortController();
+  const pending = AnalysisEngine.analyze({ id: 'cancel-inflight', moves: ['7g7f'] }, { signal: ctrl2.signal });
+  for (let i = 0; i < 20 && !workers[1].sent.some((l) => l.startsWith('go ')); i += 1) await flush();
+  assert.ok(workers[1].sent.some((l) => l.startsWith('go ')), '已发起引擎分析');
+  ctrl2.abort();
+  await assert.rejects(pending, (err) => err.code === 'ENGINE_CANCELLED');
+  assert.strictEqual(workers[1].terminated, true);
+  assert.strictEqual(writes.length, 0);
+  assert.strictEqual(store.size, 0, '在途取消不得留下缓存键');
+
+  // 3) 成功路径兼容：缓存键/结构不变，二次调用直接命中缓存
+  hangOnGo = false;
+  const record = { id: 'ok-1', moves: ['7g7f', '3c3d'] };
+  const data = await AnalysisEngine.analyze(record);
+  assert.strictEqual(data.recordId, 'ok-1');
+  assert.strictEqual(data.positions.length, 3);
+  assert.strictEqual(data.positions[0].ply, 0);
+  assert.strictEqual(data.positions[1].bestmove, '7g7f');
+  assert.ok(data.summary && typeof data.summary.blunders === 'number');
+  assert.deepStrictEqual(writes, ['tdshogi_analysis_v2_ok-1']);
+  const cached = AnalysisEngine.loadCached('ok-1');
+  assert.deepStrictEqual(cached, data);
+  const workerCount = workers.length;
+  const again = await AnalysisEngine.analyze(record);
+  assert.deepStrictEqual(again, data);
+  assert.strictEqual(workers.length, workerCount, '命中缓存不应重新启动 worker');
+});

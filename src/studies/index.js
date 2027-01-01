@@ -25,6 +25,38 @@ const VARIATION_LIMIT = 200;
 // 与 coords.parseUsiMove 一致的合法 USI：移动 "7g7f"/"8h2b+" 或打子 "P*5e"。
 const USI_RE = /^(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])$/;
 
+// ---------------- 共用规则：输入规范化 ----------------
+
+/** 缺登录身份的统一结果（路由层已先拦 401，这里保证直接调用同口径）。 */
+function authRequired() {
+  return { ok: false, code: 'AUTH', error: '需要登录账号' };
+}
+
+/**
+ * 锚点手数入参统一解析（条目 ply / 评论 ply / 变着 basePly 共用）：
+ *  - 接受非负安全整数或纯数字字符串（忽略首尾空白）；
+ *  - 可选字段缺省（undefined / null / 空串 / 纯空白）按 0 处理，required 时拒绝；
+ *  - 其余（小数、负数、非数字、布尔、数组等）一律拒绝，绝不静默改成别的锚点。
+ * @returns {{ok:true, value:number}|{ok:false}}
+ */
+function normalizeAnchorPly(rawValue, { required = false } = {}) {
+  const raw = typeof rawValue === 'string' ? rawValue.trim() : rawValue;
+  if (raw == null || raw === '') {
+    return required ? { ok: false } : { ok: true, value: 0 };
+  }
+  let n;
+  if (typeof raw === 'number') n = raw;
+  else if (typeof raw === 'string' && /^\d+$/.test(raw)) n = Number(raw);
+  else return { ok: false };
+  if (!Number.isSafeInteger(n) || n < 0) return { ok: false };
+  return { ok: true, value: n === 0 ? 0 : n };
+}
+
+/** 棋谱 ID 入参统一裁剪首尾空白；写入时仍以 records 返回的规范 rec.id 为锚点。 */
+function normalizeRecordId(value) {
+  return String(value == null ? '' : value).trim();
+}
+
 function openingStats({ limit = 12 } = {}) {
   const rows = storage.openingTagStats(1500)
     .map((r) => ({
@@ -67,11 +99,10 @@ function newInviteCode() {
   return crypto.randomBytes(18).toString('hex');
 }
 
-/** 旧研究（v7 以前）没有邀请码：owner 首次打开时惰性生成并落库。 */
+/** 旧研究（v7 以前）没有邀请码：owner 首次打开时惰性生成并落库（纯补字段，不改 updatedAt）。 */
 function ensureInvite(st) {
   if (st && !st.inviteCode) {
     st.inviteCode = newInviteCode();
-    st.updatedAt = Date.now();
     storage.putStudy(st);
   }
   return st;
@@ -128,7 +159,18 @@ function canEditItems(st, actorId, invite) {
 
 /** 条目作者：v7 以前旧条目的 addedBy 为空 → 归属 owner（旧行为）。 */
 function itemAuthor(st, item) {
-  return (item && item.addedBy) || st.ownerId;
+  const by = item && item.addedBy ? String(item.addedBy).trim() : '';
+  return by || st.ownerId;
+}
+
+/** 条目/变着编辑权限统一入口：无编辑权按研究可见性返回 FORBIDDEN。 */
+function editDenied(st, actorId, invite) {
+  if (canEditItems(st, actorId, invite)) return null;
+  return {
+    ok: false,
+    code: 'FORBIDDEN',
+    error: st.visibility === 'public' ? '需要邀请码才能编辑研究' : '只有作者或受邀成员能编辑研究',
+  };
 }
 
 // ---------------- 研究列表 / 创建 / 详情 / 更新 / 删除 ----------------
@@ -138,8 +180,7 @@ function list(actorId) {
     const items = storage.listStudyItems(st.id);
     const mine = st.ownerId === actorId;
     const view = { ...st, itemCount: items.length, mine };
-    if (!mine) delete view.inviteCode;
-    return view;
+    return mine ? view : publicStudyView(view);
   });
 }
 
@@ -165,7 +206,7 @@ function detail(id, actorId, invite = '') {
   const st = storage.getStudy(id);
   if (!st) return { ok: false, code: 'NO_STUDY', error: '研究不存在' };
   const owner = isOwner(st, actorId);
-  if (!owner && st.visibility !== 'public' && !inviteMatches(st, invite)) {
+  if (!canView(st, actorId, invite)) {
     // 403 响应只带通用错误，绝不携带标题 / 条目 / 评论。
     return { ok: false, code: 'FORBIDDEN', error: '无权查看该研究' };
   }
@@ -275,16 +316,10 @@ function rotateInvite(actorId, studyId) {
 function addItem(actorId, studyId, { recordId, ply = 0, note = '', invite = '' } = {}) {
   const st = storage.getStudy(studyId);
   if (!st) return { ok: false, code: 'NO_STUDY', error: '研究不存在' };
+  const denied = editDenied(st, actorId, invite);
+  if (denied) return denied;
   const owner = isOwner(st, actorId);
-  const invited = !owner && inviteMatches(st, invite);
-  if (!owner && !invited) {
-    return {
-      ok: false,
-      code: 'FORBIDDEN',
-      error: st.visibility === 'public' ? '需要邀请码才能编辑研究' : '只有作者或受邀成员能编辑研究',
-    };
-  }
-  const rec = records.getRecord(String(recordId || ''));
+  const rec = records.getRecord(normalizeRecordId(recordId));
   if (!rec) return { ok: false, code: 'NO_RECORD', error: '棋谱不存在' };
   // 受邀者只能添加自己有权查看的棋谱；owner 旧行为同样要求可看。
   if (!records.canView(rec, { playerId: actorId })) {
@@ -294,7 +329,9 @@ function addItem(actorId, studyId, { recordId, ply = 0, note = '', invite = '' }
   if (st.visibility === 'public' && rec.visibility !== 'public') {
     return { ok: false, code: 'PRIVATE_RECORD', error: '公开研究只能收藏公开棋谱' };
   }
-  const p = Math.max(0, Math.floor(Number(ply) || 0));
+  const parsedPly = normalizeAnchorPly(ply);
+  if (!parsedPly.ok) return { ok: false, code: 'VALIDATION', error: '手数（ply）必须是非负整数' };
+  const p = parsedPly.value;
   const prev = storage.getStudyItem(studyId, rec.id, p);
   // 防止受邀成员用相同 (recordId, ply) 覆盖 owner/其他成员已有的条目。
   if (prev && !owner && itemAuthor(st, prev) !== actorId) {
@@ -315,8 +352,10 @@ function addItem(actorId, studyId, { recordId, ply = 0, note = '', invite = '' }
 function removeItem(actorId, studyId, recordId, ply = 0) {
   const st = storage.getStudy(studyId);
   if (!st) return { ok: false, code: 'NO_STUDY', error: '研究不存在' };
-  const p = Math.max(0, Math.floor(Number(ply) || 0));
-  const item = storage.getStudyItem(studyId, String(recordId || ''), p);
+  const parsedPly = normalizeAnchorPly(ply);
+  if (!parsedPly.ok) return { ok: false, code: 'VALIDATION', error: '手数（ply）必须是非负整数' };
+  const p = parsedPly.value;
+  const item = storage.getStudyItem(studyId, normalizeRecordId(recordId), p);
   if (!item) return { ok: false, code: 'NO_ITEM', error: '条目不存在' };
   const owner = isOwner(st, actorId);
   // owner 可删任意条目；受邀成员只能删自己 addedBy 的条目（旧空 addedBy 归 owner）。
@@ -334,18 +373,20 @@ function removeItem(actorId, studyId, recordId, ply = 0) {
 function addComment(actorId, studyId, { body, recordId, ply = 0, invite = '' } = {}) {
   const st = storage.getStudy(studyId);
   if (!st) return { ok: false, code: 'NO_STUDY', error: '研究不存在' };
-  if (!actorId) return { ok: false, code: 'AUTH', error: '需要登录账号' };
+  if (!actorId) return authRequired();
   if (!canComment(st, actorId, invite)) {
     return { ok: false, code: 'FORBIDDEN', error: '无权评论该研究' };
   }
   const text = String(body == null ? '' : body).trim().slice(0, COMMENT_MAX);
   if (!text) return { ok: false, code: 'VALIDATION', error: '评论内容不能为空' };
-  const rid = recordId == null ? '' : String(recordId).trim().slice(0, 80);
+  const parsedPly = normalizeAnchorPly(ply);
+  if (!parsedPly.ok) return { ok: false, code: 'VALIDATION', error: '手数（ply）必须是非负整数' };
+  const rid = normalizeRecordId(recordId).slice(0, 80);
   const c = {
     id: `sc_${crypto.randomBytes(8).toString('hex')}`,
     studyId,
     recordId: rid || null,
-    ply: Math.max(0, Math.floor(Number(ply) || 0)),
+    ply: parsedPly.value,
     authorId: actorId,
     body: text,
     createdAt: Date.now(),
@@ -375,6 +416,8 @@ function removeComment(actorId, studyId, commentId) {
     return { ok: false, code: 'FORBIDDEN', error: '只能删除自己的评论' };
   }
   storage.deleteStudyComment(c.id);
+  st.updatedAt = Date.now();
+  storage.putStudy(st);
   return { ok: true };
 }
 
@@ -424,17 +467,10 @@ function normalizeVariationMoves(moves) {
 function addVariation(actorId, studyId, { recordId, basePly, moves, note = '', invite = '' } = {}) {
   const st = storage.getStudy(studyId);
   if (!st) return { ok: false, code: 'NO_STUDY', error: '研究不存在' };
-  if (!actorId) return { ok: false, code: 'AUTH', error: '需要登录账号' };
-  const owner = isOwner(st, actorId);
-  const invited = !owner && inviteMatches(st, invite);
-  if (!owner && !invited) {
-    return {
-      ok: false,
-      code: 'FORBIDDEN',
-      error: st.visibility === 'public' ? '需要邀请码才能编辑研究' : '只有作者或受邀成员能编辑研究',
-    };
-  }
-  const rec = records.getRecord(String(recordId == null ? '' : recordId).trim());
+  if (!actorId) return authRequired();
+  const denied = editDenied(st, actorId, invite);
+  if (denied) return denied;
+  const rec = records.getRecord(normalizeRecordId(recordId));
   if (!rec) return { ok: false, code: 'NO_RECORD', error: '棋谱不存在' };
   if (!records.canView(rec, { playerId: actorId })) {
     return { ok: false, code: 'FORBIDDEN', error: '无权查看该棋谱' };
@@ -445,17 +481,12 @@ function addVariation(actorId, studyId, { recordId, basePly, moves, note = '', i
   }
 
   const origMoves = Array.isArray(rec.moves) ? rec.moves.filter((m) => typeof m === 'string') : [];
-  const rawBase = typeof basePly === 'string' ? basePly.trim() : basePly;
-  if (
-    (typeof rawBase !== 'number' && typeof rawBase !== 'string')
-    || rawBase === ''
-    || (typeof rawBase === 'string' && !/^\d+$/.test(rawBase))
-    || !Number.isInteger(Number(rawBase))
-  ) {
+  const parsedBase = normalizeAnchorPly(basePly, { required: true });
+  if (!parsedBase.ok) {
     return { ok: false, code: 'VALIDATION', error: 'basePly 必须是 0 到原谱手数之间的整数' };
   }
-  const base = Number(rawBase);
-  if (base < 0 || base > origMoves.length) {
+  const base = parsedBase.value;
+  if (base > origMoves.length) {
     return { ok: false, code: 'VALIDATION', error: `basePly 必须在 0 到原谱手数（${origMoves.length}）之间` };
   }
   // 变着必须挂在已存在的条目 (studyId, recordId, basePly) 下。
@@ -514,7 +545,7 @@ function addVariation(actorId, studyId, { recordId, basePly, moves, note = '', i
 function removeVariation(actorId, studyId, variationId) {
   const st = storage.getStudy(studyId);
   if (!st) return { ok: false, code: 'NO_STUDY', error: '研究不存在' };
-  if (!actorId) return { ok: false, code: 'AUTH', error: '需要登录账号' };
+  if (!actorId) return authRequired();
   const v = storage.getStudyVariation(String(variationId == null ? '' : variationId));
   if (!v || v.studyId !== studyId) {
     return { ok: false, code: 'NO_VARIATION', error: '变着记录不存在' };

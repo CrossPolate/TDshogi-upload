@@ -342,6 +342,190 @@
   animation-duration: 320ms;
 }
 
+/* 星爆与流光：每张 SVG 三列两行，第一排为走、打、吃；第二排为成、将、余韵。
+   主图在驹后。复用已有生命周期，避免同一手创建第二套图层或计时器。 */
+[data-impact-style="cartoon"] {
+  --hit-sheet: url('../img/impact/pop.svg');
+  --hit-motion: td-pop-burst;
+  --hit-particle: td-pop-star;
+  --hit-echo: td-pop-echo;
+}
+[data-impact-style="anime"] {
+  --hit-sheet: url('../img/impact/ray.svg');
+  --hit-motion: td-ray-arc;
+  --hit-particle: td-ray-petal;
+  --hit-echo: td-ray-echo;
+  --hit-edge: #5e31f9;
+}
+:is([data-impact-style="cartoon"], [data-impact-style="anime"]) .board-grid:has(.impact-layer) {
+  /* 边线打入时，不让散开的装饰扩展手机页面的滚动宽度。 */
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}
+/* 被将的玉不一定移动过，因此既可能是裸图，又可能已有动画包裹层。 */
+:is([data-impact-style="cartoon"], [data-impact-style="anime"]) .cell.impact-focus > :is(.piece-anim, .piece-img) {
+  position: relative;
+  z-index: 9;
+}
+:where([data-impact-style="cartoon"], [data-impact-style="anime"]) .impact-layer {
+  --hit-frame: 0% 0%;
+  --hit-duration: 248ms;
+  --hit-radius: 1;
+}
+.impact-layer[data-impact="drop"] { --hit-frame: 50% 0%; --hit-duration: 286ms; --hit-radius: 1.09; }
+.impact-layer[data-impact="capture"] { --hit-frame: 100% 0%; --hit-duration: 335ms; --hit-radius: 1.24; }
+.impact-layer[data-impact="promote"] { --hit-frame: 0% 100%; --hit-duration: 452ms; --hit-radius: 1.26; }
+.impact-layer:is([data-impact="check"], [data-impact="check2"], [data-impact="mate"]) {
+  --hit-frame: 50% 100%; --hit-duration: 380ms; --hit-radius: 1.07;
+}
+.impact-layer[data-impact="check2"] { --hit-duration: 460ms; --hit-radius: 1.15; }
+.impact-layer[data-impact="mate"] { --hit-duration: 602ms; --hit-radius: 1.19; }
+:is([data-impact-style="cartoon"], [data-impact-style="anime"]) .impact-layer:not([data-impact="vacate"])::before,
+:is([data-impact-style="cartoon"], [data-impact-style="anime"])[data-impact-quality="full"] .impact-layer:not([data-impact="vacate"])::after {
+  content: '';
+  position: absolute;
+  inset: -32%;
+  background: var(--hit-sheet) var(--hit-frame) / 300% 200% no-repeat;
+  pointer-events: none;
+  animation: var(--hit-motion) var(--hit-duration) ease-out 78ms both;
+}
+:is([data-impact-style="cartoon"], [data-impact-style="anime"])[data-impact-quality="full"] .impact-layer:not([data-impact="vacate"])::after {
+  background-position: 100% 100%;
+  animation-name: var(--hit-echo);
+  animation-delay: 94ms;
+}
+/* 只保留出发格淡环、双王手第二圈与詰み四角。新风格的闪光由图形自身完成。 */
+:is([data-impact-style="cartoon"], [data-impact-style="anime"]) .impact-layer:not([data-impact="vacate"]) > :is(.impact-ring:not(.is-late), .impact-flash, .impact-sheen),
+:is([data-impact-style="cartoon"], [data-impact-style="anime"]) .impact-layer:is([data-impact="drop"], [data-impact="promote"]) .is-late,
+:is([data-impact-style="cartoon"], [data-impact-style="anime"])[data-impact-quality="lite"] .impact-layer > :is(.impact-shard, .impact-mote) {
+  display: none;
+}
+:is([data-impact-style="cartoon"], [data-impact-style="anime"]) .impact-layer > :is(.impact-shard, .impact-mote) {
+  width: 21%; height: 21%; margin: -10.5%;
+  animation: var(--hit-particle) 340ms cubic-bezier(.12,.64,.32,1) calc(82ms + var(--td-delay)) both;
+}
+
+/* 卡通：硬线条、挤压回弹，升变时先蹲下再跃起。星点随每手原有散射方向飞出。 */
+[data-impact-style="cartoon"] .cell.anim-enter > .piece-anim {
+  transform-origin: 50% 88%;
+  animation: td-pop-land 290ms ease-out both;
+}
+[data-impact-style="cartoon"] .cell.anim-drop > .piece-anim { --pop-lift: -32%; --pop-tilt: 11deg; }
+[data-impact-style="cartoon"] .cell.anim-capture > .piece-anim { --pop-squash: .66; --pop-kick: -13%; }
+[data-impact-style="cartoon"] .cell.anim-promote > .piece-anim {
+  animation: td-pop-land 250ms ease-out both, td-pop-up 299ms ease-in-out 250ms forwards;
+}
+@keyframes td-pop-land {
+  0% { transform: translate(var(--td-dx), var(--td-dy)) rotate(var(--pop-tilt,-6deg)); }
+  22% { transform: translate(calc(.19 * var(--td-dx)), calc(.19 * var(--td-dy) + var(--pop-lift,-8%))) scale(.92,1.14); }
+  38% { transform: scale(1.19,var(--pop-squash,.78)) rotate(3deg); }
+  63% { transform: translateY(var(--pop-kick,-6%)) scale(.92,1.1) rotate(-4deg); }
+  82% { transform: scale(1.04,.97) rotate(2deg); }
+  100% { transform: none; }
+}
+@keyframes td-pop-up {
+  0%, 100% { transform: none; }
+  35% { transform: translateY(-19%) scale(1.13) rotate(-9deg); }
+  76% { transform: scale(1.08,.9) rotate(4deg); }
+}
+@keyframes td-pop-burst {
+  0% { transform: scale(.38) rotate(-14deg); opacity: 0; }
+  20% { transform: scale(var(--hit-radius)) rotate(4deg); opacity: 1; }
+  42% { transform: scale(calc(.9 * var(--hit-radius))) rotate(-3deg); opacity: 1; }
+  70% { opacity: .85; }
+  100% { transform: scale(calc(1.11 * var(--hit-radius))) rotate(5deg); opacity: 0; }
+}
+@keyframes td-pop-echo {
+  0% { transform: scale(.56); opacity: 0; }
+  27% { opacity: 1; }
+  75% { transform: scale(calc(1.24 * var(--hit-radius))) rotate(13deg); opacity: 1; }
+  100% { transform: scale(1.4) rotate(20deg); opacity: 0; }
+}
+[data-impact-style="cartoon"] .impact-layer > :is(.impact-shard, .impact-mote) {
+  background: #ffec3d;
+  clip-path: polygon(50% 0,65% 33%,100% 38%,74% 63%,81% 100%,50% 81%,17% 100%,24% 62%,0 38%,35% 33%);
+  border-radius: 0;
+  filter: none;
+}
+[data-impact-style="cartoon"] .impact-layer > :is(.impact-shard, .impact-mote):nth-child(3n) { background: #ff4270; }
+[data-impact-style="cartoon"] .impact-layer > :is(.impact-shard, .impact-mote):nth-child(3n+1) { background: #13e8ed; }
+@keyframes td-pop-star {
+  0% { transform: scale(.5); opacity: 0; }
+  20%, 65% { opacity: 1; }
+  100% { transform: translate(calc(1.85 * var(--td-tx)),calc(1.85 * var(--td-ty))) rotate(var(--td-rot,175deg)) scale(.44); opacity: 0; }
+}
+
+/* 流光：短促拔刀、弧光消散；升变展开光翼，王手收束为绯色封印。 */
+[data-impact-style="anime"] .cell.anim-enter > .piece-anim { animation: td-ray-land 233ms ease-out both; }
+[data-impact-style="anime"] .cell.anim-drop > .piece-anim { --ray-lift: -35%; }
+[data-impact-style="anime"] .cell.anim-promote > .piece-anim {
+  animation: td-ray-land 208ms ease-out both, td-ray-awaken 344ms ease-out 208ms forwards;
+}
+@keyframes td-ray-land {
+  0% { transform: translate(var(--td-dx),calc(var(--td-dy) + var(--ray-lift,0%))) scale(1.08); opacity: .6; }
+  36% { transform: scale(.93); opacity: 1; filter: brightness(1.42) drop-shadow(0 0 5px #78ffff); }
+  56% { transform: scale(1.06); filter: drop-shadow(0 0 4px #9752ff); }
+  100% { transform: none; filter: none; }
+}
+@keyframes td-ray-awaken {
+  0%, 100% { transform: none; filter: none; }
+  35% { transform: translateY(-9%) scale(1.14); filter: drop-shadow(0 0 5px #fff) drop-shadow(0 0 8px #d44cff); }
+}
+[data-impact-style="anime"][data-impact-quality="full"] .impact-layer:not([data-impact="vacate"])::before {
+  filter: drop-shadow(0 0 1px var(--hit-edge)) drop-shadow(0 0 4px var(--hit-edge));
+}
+[data-impact-style="anime"] .impact-layer:is([data-impact="check"], [data-impact="check2"], [data-impact="mate"]) {
+  --hit-motion: td-ray-seal; --hit-edge: #ec004f;
+}
+[data-impact-style="anime"] .impact-layer[data-impact="promote"] { --hit-motion: td-ray-wings; }
+[data-impact-style="anime"] .impact-layer[data-impact="capture"] { --hit-motion: td-ray-slash; }
+[data-impact-style="anime"] .impact-layer[data-impact="drop"] { --hit-motion: td-ray-descend; }
+@keyframes td-ray-arc {
+  0% { transform: rotate(-82deg) scale(.58); opacity: 0; }
+  25% { transform: rotate(-14deg) scale(1.05); opacity: 1; }
+  56% { opacity: .95; }
+  100% { transform: rotate(41deg) scale(1.23); opacity: 0; }
+}
+@keyframes td-ray-echo {
+  0% { transform: scale(.44) rotate(-12deg); opacity: 0; }
+  36% { transform: scale(var(--hit-radius)); opacity: 1; }
+  100% { transform: translateY(-14%) scale(1.41) rotate(15deg); opacity: 0; }
+}
+@keyframes td-ray-slash {
+  0% { transform: rotate(-18deg) scale(.15,.72); opacity: 0; }
+  18% { transform: scale(1.31,1.15); opacity: 1; }
+  42% { transform: scale(1.22); opacity: 1; }
+  100% { transform: rotate(13deg) scale(1.48,.13); opacity: 0; }
+}
+@keyframes td-ray-descend {
+  0% { transform: translateY(-50%) scale(.65,1.3); opacity: 0; }
+  26% { transform: scale(1.14,1); opacity: 1; }
+  100% { transform: translateY(17%) scale(1.38,.54); opacity: 0; }
+}
+@keyframes td-ray-wings {
+  0% { transform: translateY(15%) scale(.18,.6); opacity: 0; }
+  28% { transform: scale(1.33,1.1); opacity: 1; }
+  52% { transform: translateY(-5%) scale(1.2); opacity: 1; }
+  100% { transform: translateY(-20%) scale(1.45,1.36); opacity: 0; }
+}
+@keyframes td-ray-seal {
+  0% { transform: scale(1.45) rotate(45deg); opacity: 0; }
+  27% { transform: scale(.91); opacity: 1; }
+  65% { transform: scale(var(--hit-radius)); opacity: 1; }
+  100% { transform: scale(1.26); opacity: 0; }
+}
+[data-impact-style="anime"] .impact-layer > :is(.impact-shard, .impact-mote) {
+  background: linear-gradient(45deg,#ee4fd4,#fff 56%,#03eeff);
+  border-radius: 0;
+  clip-path: polygon(50% 0,67% 39%,100% 50%,65% 60%,50% 100%,35% 60%,0 50%,33% 39%);
+  filter: none;
+}
+@keyframes td-ray-petal {
+  0% { opacity: 0; transform: scale(.2); }
+  28%, 62% { opacity: 1; }
+  100% { transform: translate(calc(2 * var(--td-tx)), calc(1.9 * var(--td-ty))) rotate(var(--td-rot,45deg)) scale(.35,1.18); opacity: 0; }
+}
+
 /* ============================================================
    6) 可访问性兜底：系统「减少动态效果」→ 层直接不显示、棋子不动
       （board.js 也会在 JS 侧跳过建层；这里是 CSS 层双保险）

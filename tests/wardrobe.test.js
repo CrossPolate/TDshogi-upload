@@ -17,6 +17,13 @@ const { normalizeItem } = require('../src/items/catalog');
 let server;
 let base;
 const ADMIN_PASS = 'TestAdminPass123';
+const PIECE_SETS = {
+  pieces_kinki: ['金棋楷书', 'kinki'],
+  pieces_ryoko: ['绫子棋子', 'ryoko'],
+  pieces_minase: ['水无濑·双字', 'minase'],
+  pieces_kaisei: ['解星特明·单字', 'kaisei'],
+  pieces_yuji: ['佑字肃·单字', 'yuji'],
+};
 
 test.before(async () => {
   server = await startServer({ ADMIN_PASSWORD: ADMIN_PASS, FEATURE_ANIME: '1' });
@@ -86,7 +93,7 @@ test('内置角色立绘统一为透明 WebP：/img/anime/同名.webp', async ()
   }
 });
 
-test('目录内置棋盘/棋子各两款免费皮肤，并带稳定 skin 键', async () => {
+test('目录内置棋盘/棋子免费皮肤，并带稳定 skin 键', async () => {
   const { catalog } = await (await fetch(`${base}/api/items/catalog`)).json();
   const expected = [
     ['board_kaya', 'board', 'kaya', 'glyph', 'kaya'],
@@ -106,6 +113,62 @@ test('目录内置棋盘/棋子各两款免费皮肤，并带稳定 skin 键', a
   }
   assert.strictEqual(catalog.filter((c) => c.type === 'board').length >= 2, true);
   assert.strictEqual(catalog.filter((c) => c.type === 'pieces').length >= 2, true);
+});
+
+test('内置五套棋子：保留原 ID 名称，新增三套免费且图集为真实 1024×512 PNG', async () => {
+  const { catalog } = await (await fetch(`${base}/api/items/catalog`)).json();
+  assert.deepStrictEqual(
+    catalog.filter((c) => c.type === 'pieces').map((c) => c.id).sort(),
+    Object.keys(PIECE_SETS).sort(),
+    '棋子目录应恰为内置五套',
+  );
+  for (const [id, [name, skin]] of Object.entries(PIECE_SETS)) {
+    const it = catalog.find((c) => c.id === id);
+    assert.strictEqual(it.name, name, `${id} 名称`);
+    assert.strictEqual(it.price, null, `${id} 应免费`);
+    assert.strictEqual(it.skin, skin, `${id} skin 应与文件同 stem`);
+    assert.deepStrictEqual([it.equipSlot, it.asset.kind, it.asset.value], ['pieces', 'image', `/pieces/${skin}.png`], `${id} 装备槽与图集`);
+    const png = fs.readFileSync(path.join(__dirname, '..', 'public', 'pieces', `${skin}.png`));
+    assert.strictEqual(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', `${skin}.png 应为真实 PNG`);
+    assert.deepStrictEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1024, 512], `${skin}.png 应为 1024×512（8 列 × 4 行）`);
+  }
+});
+
+test('五套棋子均无需购买即可装备，appearance 输出对应皮肤键与图集', async () => {
+  const user = await register('wardrobe_pieces');
+  for (const [id, [, skin]] of Object.entries(PIECE_SETS)) {
+    const eq = await equip(user.token, 'pieces', id);
+    assert.strictEqual(eq.status, 200, `免费装备 ${id}：${JSON.stringify(eq.body)}`);
+    const snap = await (await fetch(`${base}/api/items`, { headers: { 'x-account-token': user.token } })).json();
+    assert.strictEqual(snap.equipped.pieces, id);
+    const ap = await appearance(user.token);
+    assert.strictEqual(ap.pieceSkin, skin);
+    assert.strictEqual(ap.atlas, `/pieces/${skin}.png`);
+  }
+});
+
+test('全部内置装扮免费：目录与我的装扮中均不标价、不锁定', async () => {
+  const builtinIds = [
+    'char_koharu', 'char_rin', 'char_shiratsuyu', 'char_kaede', 'char_suisen',
+    'avatar_crane', 'avatar_maple',
+    'board_kaya', 'board_sumi',
+    'pieces_kinki', 'pieces_ryoko', 'pieces_minase', 'pieces_kaisei', 'pieces_yuji',
+    'namecard_evening', 'namecard_hero',
+  ];
+  const { catalog } = await (await fetch(`${base}/api/items/catalog`)).json();
+  const user = await register('wardrobe_free');
+  assert.ok(user.token);
+  const snap = await (await fetch(`${base}/api/items`, { headers: { 'x-account-token': user.token } })).json();
+  for (const id of builtinIds) {
+    const pub = catalog.find((c) => c.id === id);
+    assert.ok(pub, `目录应包含内置 ${id}`);
+    assert.strictEqual(pub.price, null, `${id} 应为免费`);
+    const mine = snap.catalog.find((c) => c.id === id);
+    assert.ok(mine, `我的装扮应包含内置 ${id}`);
+    assert.strictEqual(mine.price, null, `${id} 应免费`);
+    assert.strictEqual('locked' in mine, false, `${id} 不应标 locked`);
+  }
+  assert.strictEqual(snap.wallet.coin, 0);
 });
 
 test('后台覆盖内置棋盘时未带 skin 也沿用原键（避免 data-board-skin 退化导致 CSS 失配）', async () => {

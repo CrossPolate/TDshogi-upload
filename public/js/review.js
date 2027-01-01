@@ -445,6 +445,10 @@
         get viewpoint() { return viewpoint; },
         get freeMode() { return freeMode; },
       });
+      // 离开复盘：取消在途引擎分析，避免后台继续整盘计算并写缓存
+      teardown.push(() => {
+        try { reviewAnalysis.dispose(); } catch (_) { /* 已卸载 */ }
+      });
 
       async function load() {
         const url = `/api/records/${recordId}/review`;

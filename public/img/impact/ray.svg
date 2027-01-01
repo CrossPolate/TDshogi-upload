@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="240" viewBox="0 0 360 240">
+  <title>Prism • moon cut, descent, cross slash / wings, seal, star trails</title>
+  <defs>
+    <linearGradient id="ice" x2=".93" y2=".37">
+      <stop stop-color="#174bfc"/><stop offset=".21" stop-color="#0af6ff"/><stop offset=".51" stop-color="white"/><stop offset=".75" stop-color="#9c8aff"/><stop offset="1" stop-color="#fc44da"/>
+    </linearGradient>
+    <linearGradient id="iris" x2=".22" y2="1">
+      <stop stop-color="#fff"/><stop offset=".3" stop-color="#60f4ff"/><stop offset=".72" stop-color="#796bff"/><stop offset="1" stop-color="#5400bb"/>
+    </linearGradient>
+    <path id="glint" d="M0-17Q1-2 10 0 1 1 0 17-1 1-10 0-1-2 0-17Z" fill="#fff" stroke="#ceffff" stroke-width=".85"/>
+    <g id="arc">
+      <path d="M40-27C-16-17-60 21-34 26Q-8 30 47 3C13 23-41 44-51 27-61 9-6-21 40-27Z" fill="url(#ice)"/>
+      <path d="M9-18C-24-6-64 27-38 30Q-11 32 37 10C4 28-42 40-49 27-54 15-28-7 9-18Z" fill="#f4ffff"/>
+      <path d="M-55 18Q-51-2-13-15-45 0-55 18Z" fill="#69faff"/>
+    </g>
+    <g id="wing" fill="url(#iris)">
+      <path d="M-14 21C-23-6-40-8-52-40Q-19-23-14 21Z"/>
+      <path d="M-17 22C-23 10-45 11-54-16Q-31-9-17 22Z"/>
+      <path d="M-16 23Q-40 21-50 4-33 6-16 23Z"/>
+      <path d="M-22-13-48-36-26-10ZM-35-1-51-13-38 1Z" fill="#fff"/>
+      <path d="M-40 24-45 15-36 20-31 29Z" fill="#ffa5fe"/>
+    </g>
+    <g id="blade">
+      <path d="M-58 13-17-5-24-9 55-19 23-10 30-7Z" fill="url(#ice)"/>
+      <path d="M-57 12 6-8 58-20 9-3Z" fill="white"/>
+      <path d="M-53 18-7 4-21 11ZM11-17 40-21 4-14Z" fill="#a1ffff"/>
+    </g>
+    <g id="point">
+      <path d="M-18-28 0-55 18-28 0-40Z" fill="#ff2867"/>
+      <path d="M-12-33 0-49 12-33 0-43Z" fill="#fff8c4"/>
+      <path d="M0-43 4-33 0-24-4-33Z" fill="#fff"/>
+    </g>
+  </defs>
+  <g transform="translate(60 60)">
+    <use href="#arc"/><use href="#arc" transform="rotate(180) scale(.96)"/>
+    <use href="#glint" transform="translate(38 -21) rotate(15)"/><use href="#glint" transform="translate(-36 22) scale(.55)"/>
+  </g>
+  <g transform="translate(180 60)">
+    <path d="M-32-46-19 24-27 32ZM33-39 27 35 17 28ZM7-54 10 18-4 34Z" fill="url(#iris)"/>
+    <path d="M-38-23-32 21-34 12ZM39-33 31 22 34-12Z" fill="#fff"/>
+    <ellipse cy="26" rx="50" ry="14" fill="none" stroke="url(#ice)" stroke-width="4"/>
+    <path d="M-57 28-25 24 0 27 32 24 57 27 18 29 0 35-21 28Z" fill="#e4ffff"/>
+    <use href="#glint" transform="translate(-33 19)"/>
+  </g>
+  <g transform="translate(300 60)">
+    <use href="#blade" transform="rotate(69) scale(.91 1.05)"/><use href="#blade" transform="rotate(-16)"/>
+    <use href="#glint" transform="translate(34 -25) rotate(18)"/><use href="#glint" transform="translate(-26 -24) scale(.66)"/>
+    <path fill="#ffeaff" d="M-35 9-44 10-31 5ZM33 19 42 33 32 25ZM-27-27-24-41-21-30Z"/>
+  </g>
+  <g transform="translate(60 180)">
+    <use href="#wing"/><use href="#wing" transform="scale(-1 1)"/>
+    <path d="M-32 8 0-54 32 8 0 43Z" fill="none" stroke="url(#ice)" stroke-width="2.3"/>
+    <use href="#glint" transform="translate(0 -39)"/><use href="#glint" transform="translate(27 19) scale(.52)"/>
+  </g>
+  <g transform="translate(180 180)">
+    <circle r="38" fill="none" stroke="#ff2054" stroke-width="4" stroke-dasharray="50 9.69" transform="rotate(7)"/>
+    <circle r="34" fill="none" stroke="#fffccd" stroke-width="1.7"/>
+    <path d="M0-41 41 0 0 41-41 0Z" fill="none" stroke="#ffcf62" stroke-width="2"/>
+    <use href="#point"/><use href="#point" transform="rotate(90)"/><use href="#point" transform="rotate(180)"/><use href="#point" transform="rotate(270)"/>
+  </g>
+  <g transform="translate(300 180)">
+    <use href="#glint" transform="translate(-38 -16) rotate(18)"/><use href="#glint" transform="translate(35 18) rotate(12) scale(.85)"/>
+    <use href="#glint" transform="translate(-19 36) scale(.42)"/><use href="#glint" transform="translate(26 -33) scale(.52)"/>
+    <path d="M-48 23-23 7-31 9ZM27-8 53-25 40-12ZM-28-27-20-42-19-34Z" fill="url(#ice)"/>
+  </g>
+</svg>

@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const { readJson, asTable, writeJson } = require('./storage');
+const storage = require('./storage');
 const auth = require('./auth');
 const log = require('./logger');
 const ranks = require('./ranks');
@@ -61,10 +61,8 @@ function defaultRating() {
  * 加载全部评级表（内存缓存）。
  */
 function loadRatings() {
-  return asTable(readJson('ratings.json', {}));
+  return storage.asTable(storage.readJson('ratings.json', {}));
 }
-
-let cache = null;
 
 /** history 采样点保留上限（§5.1：无界增长会让单文件体积与读写放大随时间恶化） */
 const HISTORY_CAP = 200;
@@ -98,30 +96,55 @@ function getCache() {
   return cache;
 }
 
-/* ---------------- 落盘策略（§5.1：去抖合并写） ----------------
- * 原先每次改动都同步把整张表写回（写放大：一局结束改两个玩家 = 多次整表写）。
- * 现改为「前沿写 + 收尾写」的去抖：
- *   - 前沿写：一个改动窗口的**第一次**立即落盘（保证"改完即有"）；
- *   - 收尾写：窗口内的后续改动合并到窗口末尾再写一次；
- *   - flush()：显式立即落盘（关键点 / 进程退出前调用）。
+/* ---------------- 落盘策略：常规去抖合并写 + 终局一次性强制提交 ----------------
+ * §5.1 的「前沿写 + 1s 收尾写」保留给非终局的高频小改动（每日登录 +2、赛季/积分、
+ * 管理员编辑等），避免每次改动都整表写；`persist()` 返回前沿写是否成功，失败时调用方
+ * 可以回滚自己那一次改动（收尾写的失败只能记日志，由下一次写/`flush()` 重试）。
+ *
+ * 终局结算（ELO/段位 + 双方经验/积分）不走去抖：`rooms/gameplay._finalize` 用 `batch()`
+ * 把所有改动合并为**一次同步强制写盘**，写失败或中途异常整批回滚。这样：
+ *   - 一局仍只写一次评级表（不放大写）；
+ *   - 任一步失败都不会在内存/磁盘留下只结算了一半的玩家；
+ *   - 常规路径的合并写与既有 API 语义保持不变。
+ *
+ * ⚠️ 本模块统一走 `storage.writeJson()`（不在加载时解构），便于测试/故障注入在隔离库上
+ * 替换写入实现；`_writeNow()` 同时兜住返回 false 与抛异常两种失败形态。
  */
+let cache = null;
+
+/** 深拷贝单条评级记录（完整快照用：ELO/批次回滚、整条替换；覆盖 categories、history、rankHistory 等嵌套） */
+function cloneRecord(rec) {
+  if (!rec || typeof rec !== 'object') return rec;
+  return JSON.parse(JSON.stringify(rec));
+}
+
 const PERSIST_DEBOUNCE_MS = 1000;
 let persistTimer = null;
 let pendingWrite = false;
 
+/** 立即写盘；成功返回 true，失败（返回 false 或抛异常）返回 false 并记日志。 */
 function _writeNow() {
+  // 之前去抖窗口里已有未落盘改动时，若本次写失败不能把重试标记清掉
+  // （flush / 终局强制提交失败后，进程退出兜底与下一次写仍应重试这些改动）。
+  const retryPending = pendingWrite;
   if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
   pendingWrite = false;
-  // ⚠️ 2026-10-04：writeJson 失败会记日志并返回 false——这里补记一条业务上下文，
-  // 便于把"评级表没落盘"与别的写失败区分开（不抛，保持既有容错语义）。
-  if (!writeJson('ratings.json', getCache())) {
-    log.error('ratings', '评级表落盘失败', { file: 'ratings.json' });
+  let ok = false;
+  try {
+    if (storage.writeJson('ratings.json', getCache())) {
+      ok = true;
+    } else {
+      log.error('ratings', '评级表落盘失败', { file: 'ratings.json' });
+    }
+  } catch (err) {
+    log.error('ratings', '评级表落盘异常', { file: 'ratings.json', err });
   }
+  if (!ok && retryPending) pendingWrite = true;
+  return ok;
 }
 
-function persist() {
-  if (persistTimer) { pendingWrite = true; return; } // 窗口内：合并到收尾写
-  _writeNow();                                       // 前沿写
+function _armTrailing() {
+  if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
     if (pendingWrite) _writeNow();
@@ -129,27 +152,37 @@ function persist() {
   if (persistTimer && persistTimer.unref) persistTimer.unref();
 }
 
-/** 立即落盘（关键点 / 进程退出前）——等待中的去抖写会被一并写出。 */
-function flush() { _writeNow(); }
+/**
+ * 常规去抖持久化（既有合并写语义）：
+ *  - 窗口内第一次改动立即同步落盘，返回本次前沿写是否成功；
+ *  - 窗口内后续改动记为 pending、合并到窗口末尾写一次，返回 true（已接受，尚未落盘）。
+ * 终局结算不走这里，而是由 batch() 末尾强制同步写盘。
+ */
+function persist() {
+  if (activeBatch) { activeBatch.dirty = true; return true; }
+  if (persistTimer) { pendingWrite = true; return true; }
+  const ok = _writeNow();
+  if (ok) _armTrailing();
+  return ok;
+}
+
+/** 立即落盘（关键点 / 进程退出前 / 数据迁移前）——返回 true 表示成功写入磁盘，false 表示失败。 */
+function flush() { return _writeNow(); }
+
+// 进程退出兜底：把等待中的去抖写落盘，避免"改了没写"（writeJson 为同步实现）。
+process.on('exit', () => { try { if (persistTimer || pendingWrite) _writeNow(); } catch (_) {} });
 
 /**
  * 以**磁盘为权威**重新加载内存缓存。
  *
  * ⚠️ 契约（§5.1，务必遵守）：本函数会**丢弃内存中尚未落盘的改动**。调用前必须确保内存改动
- * 已落盘（先 `flush()`），否则会静默丢数据。当前唯一生产调用点 `accounts.migrateGuestData`
- * 走的是"先 flush()、再直接写盘、再 refreshCache()"，符合该契约。
+ * 已落盘（先 `flush()`），否则会静默丢数据。唯一生产调用点是 `accounts.register()` 的游客升级路径：
+ * 先 `flush()`（失败即中止、不 refreshCache），SQLite 事务提交成功后再调用本函数把内存缓存
+ * 切到迁移后的磁盘状态，符合该契约。
  */
 function refreshCache() {
   cache = loadRatings();
   if (backfillPoints(cache)) persist();
-}
-
-// 进程退出兜底：把等待中的去抖写落盘，避免"改了没写"（writeJson 为同步实现）。
-process.on('exit', () => { try { if (persistTimer || pendingWrite) _writeNow(); } catch (_) {} });
-
-function ensurePlayer(ratings, playerId) {
-  if (!ratings[playerId]) ratings[playerId] = defaultRating();
-  return ratings[playerId];
 }
 
 function ensureCategory(playerRating, category) {
@@ -162,69 +195,260 @@ function expectedScore(rA, rB) {
   return 1 / (1 + Math.pow(10, (rB - rA) / 400));
 }
 
+/* ---------------- 终局事务：原地修改 + 每人一份快照回滚 ----------------
+ * 非终局改动（addExp/addPoints 的常规路径、adminSetPlayer 等）仍原地改记录并走去抖写，
+ * 不动既有调用方持有的记录引用；终局 `batch()` 内的改动同样原地生效，以便：
+ *   - 同一局里 ELO/经验/积分对同一玩家连续改动互不打架；
+ *   - 调用方在结算前后拿着的 `getCache()[id]` 引用始终指向同一条记录；
+ *   - 提交失败时用快照**原地**恢复字段值（引用不失效）。
+ *
+ * 快照只有**一张 Map（每人每事务一份，先拍到的那份生效）**：
+ *   - 完整快照（深拷贝）：ELO 结算、整条替换/删除；
+ *   - 浅快照（只存 rating/exp/level/points）：纯标量改动，避免为加 1 分深拷贝 history/段位历史。
+ * 同一玩家在批次内先有浅快照、之后又需要完整快照时（当前结算顺序不会发生），升级时以当前记录
+ * 为底把标量字段回填为浅快照里的旧值即可，仍然不引入第二套 map/恢复顺序。
+ */
+/** @type {{ snapshots: Map<string, {mode:'full'|'scalar', existed:boolean, value?:any, fields?:object}>, dirty:boolean } | null} */
+let activeBatch = null;
+
+function createTx() {
+  /** @type {{ snapshots: Map<string, {mode:'full'|'scalar', existed:boolean, value?:any, fields?:object}>, dirty:boolean }} */
+  const tx = { snapshots: new Map(), dirty: false };
+  return tx;
+}
+
+const SCALAR_FIELDS = ['rating', 'exp', 'level', 'points'];
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
+/** 单次纯标量改动的就地回滚信息（局部变量，不另建 map）。 */
+function captureFields(rec, keys) {
+  const saved = {};
+  for (const k of keys) if (hasOwn(rec, k)) saved[k] = rec[k];
+  return saved;
+}
+
+function restoreFields(rec, keys, saved) {
+  for (const k of keys) {
+    if (hasOwn(saved, k)) rec[k] = saved[k]; else delete rec[k];
+  }
+}
+
+/** 回滚单次纯标量改动：原本不存在的记录删除，已有记录就地恢复改动过的字段。 */
+function rollbackScalarOp(ratings, id, existed, rec, keys, saved) {
+  if (!existed) { delete ratings[id]; return; }
+  restoreFields(rec, keys, saved);
+}
+
+/** 浅快照：只记录纯标量改动涉及的字段；该玩家已有快照（不论深浅）时保留先拍到的那份。 */
+function snapshotScalars(tx, id) {
+  if (tx.snapshots.has(id)) return;
+  const c = getCache();
+  const existed = hasOwn(c, id);
+  const snap = { mode: 'scalar', existed, fields: null };
+  if (existed && c[id] && typeof c[id] === 'object') {
+    snap.fields = {};
+    for (const k of SCALAR_FIELDS) if (hasOwn(c[id], k)) snap.fields[k] = c[id][k];
+  }
+  tx.snapshots.set(id, snap);
+}
+
+/** 完整记录快照（ELO/整条替换/删除）；已有完整快照则保留，已有浅快照则就地升级为完整快照。 */
+function snapshotRecord(tx, id) {
+  const existing = tx.snapshots.get(id);
+  if (existing && existing.mode === 'full') return;
+  const c = getCache();
+  if (existing && existing.mode === 'scalar') {
+    if (!existing.existed) { tx.snapshots.set(id, { mode: 'full', existed: false, value: undefined }); return; }
+    if (c[id] && typeof c[id] === 'object') {
+      // 以当前记录深拷贝为底，把已改过的标量字段还原成浅快照里的旧值（其余字段未改）。
+      const pre = cloneRecord(c[id]);
+      const fields = existing.fields || {};
+      for (const k of SCALAR_FIELDS) {
+        if (hasOwn(fields, k)) pre[k] = fields[k]; else delete pre[k];
+      }
+      tx.snapshots.set(id, { mode: 'full', existed: true, value: pre });
+      return;
+    }
+  }
+  const existed = hasOwn(c, id);
+  tx.snapshots.set(id, { mode: 'full', existed, value: existed ? cloneRecord(c[id]) : undefined });
+}
+
+function restoreOne(c, id, snap) {
+  if (!snap.existed) { delete c[id]; return; }
+  const target = c[id];
+  if (snap.mode === 'scalar') {
+    if (!target || typeof target !== 'object') return;
+    const fields = snap.fields || {};
+    for (const k of SCALAR_FIELDS) {
+      if (hasOwn(fields, k)) target[k] = fields[k]; else delete target[k];
+    }
+    return;
+  }
+  if (!target || typeof target !== 'object') { c[id] = cloneRecord(snap.value); return; }
+  // 原地恢复字段，保留可能被调用方持有的记录引用；写入快照值的拷贝，快照保持不可变。
+  for (const k of Object.keys(target)) {
+    if (!hasOwn(snap.value, k)) delete target[k];
+  }
+  for (const k of Object.keys(snap.value)) {
+    const v = snap.value[k];
+    target[k] = v && typeof v === 'object' ? cloneRecord(v) : v;
+  }
+}
+
+function restoreSnapshots(tx) {
+  const c = getCache();
+  for (const [id, snap] of tx.snapshots) restoreOne(c, id, snap);
+}
+
+/** 只恢复指定玩家的快照（用在共享批次快照时只撤销本次 applyGameResult 触及的记录）。 */
+function restoreIds(tx, ids) {
+  const c = getCache();
+  for (const id of ids) {
+    const snap = tx.snapshots.get(id);
+    if (snap) restoreOne(c, id, snap);
+  }
+}
+
+/** 整条替换/删除类改动（resetPlayer/removePlayer）的事务上下文：完整记录快照。 */
+function beginRecordOp(ids) {
+  const opTx = createTx();
+  for (const id of ids) {
+    snapshotRecord(opTx, id);
+    if (activeBatch) snapshotRecord(activeBatch, id);
+  }
+  return opTx;
+}
+
+/**
+ * 常规改动落盘：批次内只标 dirty 等 batch 统一提交；批次外走去抖 persist。
+ * 前沿写失败 → 回滚本次改动并返回 false；窗口内已合并（稍后写）→ 返回 true。
+ */
+function finishRecordOp(opTx) {
+  if (activeBatch) { activeBatch.dirty = true; return true; }
+  if (!persist()) { restoreSnapshots(opTx); return false; }
+  return true;
+}
+
+/**
+ * 终局结算事务：回调内的评级改动先原地生效并记快照，回调结束后**一次同步强制写盘**。
+ * - 成功：返回 { ok:true, value }；
+ * - 回调抛异常或写盘失败：用快照原地恢复事务开始前的记录，返回 { ok:false, error, code, value }。
+ * 嵌套调用直接并入外层事务（不单独落盘，异常交给外层事务统一回滚）。
+ * 回调应保持同步（对局结算链路本来全是同步写路径）。
+ */
+function batch(fn) {
+  if (typeof fn !== 'function') return { ok: false, error: '参数无效', code: 'INVALID_ARGUMENT' };
+  if (activeBatch) return { ok: true, value: fn() };
+  const tx = createTx();
+  activeBatch = tx;
+  let value;
+  try {
+    value = fn();
+  } catch (err) {
+    activeBatch = null;
+    restoreSnapshots(tx);
+    log.error('ratings', '评级结算批次异常，已整批回滚', { err });
+    return { ok: false, value: undefined, error: err, code: 'BATCH_FAILED' };
+  }
+  activeBatch = null;
+  if (!tx.dirty) return { ok: true, value };
+  if (_writeNow()) return { ok: true, value };
+  restoreSnapshots(tx);
+  return { ok: false, value, error: '评级表落盘失败', code: 'PERSIST_FAILED' };
+}
+
 /**
  * 记录一局结果并更新双方评级。
  * @param {string} playerA 先手 id
  * @param {string} playerB 后手 id
  * @param {'b'|'w'|'-'} winner 胜者；b=先手 w=后手 -=平
+ * @returns {object} 成功：原结算结果（deltaA/deltaB/category/deltaCategoryA/deltaCategoryB/ranks）；
+ *   落盘失败：{ ok:false, error, code:'PERSIST_FAILED' }，且双方记录在内存/磁盘都不留下任何改动。
+ *   计算过程抛异常（如 ranks.settle 抛错）时内存同样保持原样，异常照旧向上抛出由调用方兜错。
  */
 function applyGameResult(playerA, playerB, winner, opts = {}) {
+  // 同一身份不能与自己结算：直接拒绝，不写任何记录（也避免同一条记录被双改）。
+  if (playerA === playerB) {
+    return { ok: false, error: '不能与自己结算', code: 'INVALID_PLAYER' };
+  }
   const ratings = getCache();
-  const a = ensurePlayer(ratings, playerA);
-  const b = ensurePlayer(ratings, playerB);
+  const ids = [playerA, playerB];
+  // 先拍下双方完整记录快照（原地修改，保留引用）：任何一步抛错或写盘失败都据此原地恢复。
+  // 在 batch 内直接并入批次快照（每人每批一份）；批次外单独拍本次操作快照。
+  const opTx = activeBatch || createTx();
+  for (const id of ids) snapshotRecord(opTx, id);
+  let a = ratings[playerA];
+  if (!a) { a = defaultRating(); ratings[playerA] = a; }
+  let b = ratings[playerB];
+  if (!b) { b = defaultRating(); ratings[playerB] = b; }
 
-  const rA = a.rating;
-  const rB = b.rating;
-  // 段位结算需要知道本局前的局数（完成第 10 场即定级）；先记下，别被下面的 games++ 吃掉
-  const gamesBeforeA = a.games;
-  const gamesBeforeB = b.games;
-  const scoreA = winner === 'b' ? 1 : winner === '-' ? 0.5 : 0;
+  try {
+    const rA = a.rating;
+    const rB = b.rating;
+    // 段位结算需要知道本局前的局数（完成第 10 场即定级）；先记下，别被下面的 games++ 吃掉
+    const gamesBeforeA = a.games;
+    const gamesBeforeB = b.games;
+    const scoreA = winner === 'b' ? 1 : winner === '-' ? 0.5 : 0;
 
-  const eA = expectedScore(rA, rB);
+    const eA = expectedScore(rA, rB);
 
-  a.rating = Math.round(rA + K * (scoreA - eA));
-  // 零和：B 的增量取 A 实际增量的相反数。两次独立 Math.round 会让 rA+rB 产生 ±1 漂移
-  // （同一局双方分数和随之变动），这里以 A 的结果为准反推 B，保证总和恒为 rA+rB。
-  b.rating = rB - (a.rating - rA);
-  a.games++; b.games++;
-  if (winner === 'b') a.wins++, b.losses++;
-  else if (winner === 'w') a.losses++, b.wins++;
-  else { a.draws++; b.draws++; }
+    a.rating = Math.round(rA + K * (scoreA - eA));
+    // 零和：B 的增量取 A 实际增量的相反数。两次独立 Math.round 会让 rA+rB 产生 ±1 漂移
+    // （同一局双方分数和随之变动），这里以 A 的结果为准反推 B，保证总和恒为 rA+rB。
+    b.rating = rB - (a.rating - rA);
+    a.games++; b.games++;
+    if (winner === 'b') { a.wins++; b.losses++; }
+    else if (winner === 'w') { a.losses++; b.wins++; }
+    else { a.draws++; b.draws++; }
 
-  const now = Date.now();
-  a.history.push({ t: now, rating: a.rating });
-  b.history.push({ t: now, rating: b.rating });
-  trimHistory(a); trimHistory(b); // §5.1：history 有上界
+    const now = Date.now();
+    a.history.push({ t: now, rating: a.rating });
+    b.history.push({ t: now, rating: b.rating });
+    trimHistory(a); trimHistory(b); // §5.1：history 有上界
 
-  // 分时制评级：与总评级并行结算，独立历史；让 10 秒将棋和 10 分钟将棋各自有意义。
-  const category = opts.category || categoryForTimeControl(opts.timeControl);
-  const ca = ensureCategory(a, category);
-  const cb = ensureCategory(b, category);
-  const crA = ca.rating;
-  const crB = cb.rating;
-  ca.rating = Math.round(crA + K * (scoreA - expectedScore(crA, crB)));
-  cb.rating = crB - (ca.rating - crA);
-  ca.games++; cb.games++;
-  if (winner === 'b') ca.wins++, cb.losses++;
-  else if (winner === 'w') ca.losses++, cb.wins++;
-  else { ca.draws++; cb.draws++; }
-  ca.history.push({ t: now, rating: ca.rating });
-  cb.history.push({ t: now, rating: cb.rating });
-  trimHistory(ca); trimHistory(cb);
+    // 分时制评级：与总评级并行结算，独立历史；让 10 秒将棋和 10 分钟将棋各自有意义。
+    const category = opts.category || categoryForTimeControl(opts.timeControl);
+    const ca = ensureCategory(a, category);
+    const cb = ensureCategory(b, category);
+    const crA = ca.rating;
+    const crB = cb.rating;
+    ca.rating = Math.round(crA + K * (scoreA - expectedScore(crA, crB)));
+    cb.rating = crB - (ca.rating - crA);
+    ca.games++; cb.games++;
+    if (winner === 'b') { ca.wins++; cb.losses++; }
+    else if (winner === 'w') { ca.losses++; cb.wins++; }
+    else { ca.draws++; cb.draws++; }
+    ca.history.push({ t: now, rating: ca.rating });
+    cb.history.push({ t: now, rating: cb.rating });
+    trimHistory(ca); trimHistory(cb);
 
-  // 站内段位：只依赖总 ELO 与有效对局数，结果写回 a/b 并随结算返回给房间推送
-  const rankA = ranks.settle(a, { oldRating: rA, elo: a.rating, gamesBefore: gamesBeforeA, now });
-  const rankB = ranks.settle(b, { oldRating: rB, elo: b.rating, gamesBefore: gamesBeforeB, now });
+    // 站内段位：只依赖总 ELO 与有效对局数，结果写回 a/b 并随结算返回给房间推送
+    const rankA = ranks.settle(a, { oldRating: rA, elo: a.rating, gamesBefore: gamesBeforeA, now });
+    const rankB = ranks.settle(b, { oldRating: rB, elo: b.rating, gamesBefore: gamesBeforeB, now });
 
-  persist();
-  return {
-    deltaA: a.rating - rA,
-    deltaB: b.rating - rB,
-    category,
-    deltaCategoryA: ca.rating - crA,
-    deltaCategoryB: cb.rating - crB,
-    ranks: { b: rankA, w: rankB },
-  };
+    // 成功结算结果对象只构造一次，批次内外共用（成功返回形状与既有 API 一致）。
+    const result = {
+      deltaA: a.rating - rA,
+      deltaB: b.rating - rB,
+      category,
+      deltaCategoryA: ca.rating - crA,
+      deltaCategoryB: cb.rating - crB,
+      ranks: { b: rankA, w: rankB },
+    };
+    // 批次内：等 batch() 末尾统一强制写盘（失败由 batch 整批回滚）。
+    if (activeBatch) { activeBatch.dirty = true; return result; }
+    // 批次外（直接调用 applyGameResult）：终局必须立刻同步落盘，失败原地回滚。
+    if (!_writeNow()) {
+      restoreSnapshots(opTx);
+      return { ok: false, error: '评级表落盘失败', code: 'PERSIST_FAILED' };
+    }
+    return result;
+  } catch (err) {
+    // 计算/段位结算半途抛错：恢复本次触及的记录（含新建的删除），不留下半结算。
+    if (activeBatch) restoreIds(activeBatch, ids); else restoreSnapshots(opTx);
+    throw err;
+  }
 }
 
 /**
@@ -375,12 +599,30 @@ function privilegesOf(playerId) {
 function addExp(playerId, amount, reason = '') {
   if (!playerId || !Number.isFinite(amount) || amount <= 0) return { ok: false, error: '经验参数无效' };
   const ratings = getCache();
-  const r = ensurePlayer(ratings, playerId);
-  const before = levelFromExp(r.exp || 0);
-  r.exp = (r.exp || 0) + Math.floor(amount);
-  r.level = levelFromExp(r.exp);
-  persist();
-  return { ok: true, exp: r.exp, level: r.level, leveledUp: r.level > before, reason };
+  const existed = hasOwn(ratings, playerId);
+  const r = existed ? ratings[playerId] : defaultRating();
+  // 纯标量字段（exp/level）改动：只记旧字段值用于回滚，不深拷贝整条记录；
+  // 批次内若该玩家还没有任何快照，再补一份浅快照供整批回滚（每人每批一份）。
+  const keys = ['exp', 'level'];
+  const saved = existed ? captureFields(r, keys) : null;
+  if (activeBatch) snapshotScalars(activeBatch, playerId);
+  try {
+    const before = levelFromExp(r.exp || 0);
+    const nextExp = (r.exp || 0) + Math.floor(amount);
+    const nextLevel = levelFromExp(nextExp);
+    if (!existed) ratings[playerId] = r;
+    r.exp = nextExp;
+    r.level = nextLevel;
+    if (activeBatch) activeBatch.dirty = true;
+    else if (!persist()) {
+      rollbackScalarOp(ratings, playerId, existed, r, keys, saved);
+      return { ok: false, error: '经验落盘失败', code: 'PERSIST_FAILED' };
+    }
+    return { ok: true, exp: r.exp, level: r.level, leveledUp: r.level > before, reason };
+  } catch (err) {
+    rollbackScalarOp(ratings, playerId, existed, r, keys, saved);
+    throw err;
+  }
 }
 
 /**
@@ -391,34 +633,103 @@ function addExp(playerId, amount, reason = '') {
  *
  * @param {string} playerId
  * @param {number} [amount=1] 正整数
- * @returns {{ok:boolean, points?:number, error?:string}}
+ * @returns {{ok:boolean, points?:number, error?:string, code?:string}}
  */
 function addPoints(playerId, amount = 1) {
   if (!playerId || !Number.isFinite(amount) || amount <= 0) return { ok: false, error: '积分参数无效' };
-  const r = ensurePlayer(getCache(), playerId);
-  r.points = (r.points || 0) + Math.floor(amount);
-  persist();
-  return { ok: true, points: r.points };
+  const ratings = getCache();
+  const existed = hasOwn(ratings, playerId);
+  const r = existed ? ratings[playerId] : defaultRating();
+  const keys = ['points'];
+  const saved = existed ? captureFields(r, keys) : null;
+  if (activeBatch) snapshotScalars(activeBatch, playerId);
+  try {
+    const nextPoints = (r.points || 0) + Math.floor(amount);
+    if (!existed) ratings[playerId] = r;
+    r.points = nextPoints;
+    if (activeBatch) activeBatch.dirty = true;
+    else if (!persist()) {
+      rollbackScalarOp(ratings, playerId, existed, r, keys, saved);
+      return { ok: false, error: '积分落盘失败', code: 'PERSIST_FAILED' };
+    }
+    return { ok: true, points: r.points };
+  } catch (err) {
+    rollbackScalarOp(ratings, playerId, existed, r, keys, saved);
+    throw err;
+  }
+}
+
+/**
+ * 扣减积分（专用；`addPoints` 只负责加分，保持既有正整数语义不变）。
+ * 仅余额足够时扣减，不允许透支；余额不足或落盘失败都返回 `{ok:false}` 且内存/磁盘都不变。
+ * 强制同步写盘（与终局结算同款失败保护），供改昵称等“扣分 + 其他改动”放进同一 SQLite 事务。
+ *
+ * @param {string} playerId
+ * @param {number} amount 正整数
+ * @returns {{ok:boolean, points?:number, error?:string, code?:string}}
+ */
+function deductPoints(playerId, amount) {
+  // 只接受正整数（拒绝 0、负数、小数、字符串/NaN/Infinity，不隐式取整或透支）
+  if (!playerId || !Number.isSafeInteger(amount) || amount <= 0) return { ok: false, error: '积分参数无效' };
+  const cost = amount;
+  const ratings = getCache();
+  const existing = ratings[playerId];
+  const current = existing ? (existing.points || 0) : 0;
+  if (!existing || current < cost) {
+    return { ok: false, error: '积分不足', code: 'INSUFFICIENT_POINTS', points: current };
+  }
+  const keys = ['points'];
+  const saved = captureFields(existing, keys);
+  if (activeBatch) snapshotScalars(activeBatch, playerId);
+  try {
+    existing.points = current - cost;
+    if (activeBatch) activeBatch.dirty = true;
+    else if (!_writeNow()) {
+      rollbackScalarOp(ratings, playerId, true, existing, keys, saved);
+      return { ok: false, error: '积分扣减落盘失败', code: 'PERSIST_FAILED' };
+    }
+    return { ok: true, points: existing.points };
+  } catch (err) {
+    rollbackScalarOp(ratings, playerId, true, existing, keys, saved);
+    throw err;
+  }
 }
 
 /** 管理员直接编辑 ELO / 经验（等级随经验自动推导） */
 function adminSetPlayer(playerId, /** @type {{rating?:number, exp?:number}} */ { rating, exp } = {}) {
   const ratings = getCache();
-  const r = ratings[playerId] || defaultRating();
+  // 先完成全部校验，再原地应用：参数部分非法时不留下“ELO 已改、经验校验失败”的半改状态。
+  let nextRating;
+  let nextExp;
   if (rating !== undefined) {
     const v = Math.floor(Number(rating));
     if (!Number.isFinite(v) || v < 100 || v > 5000) return { ok: false, error: 'ELO 需在 100-5000 之间' };
-    r.rating = v;
+    nextRating = v;
   }
   if (exp !== undefined) {
     const v = Math.floor(Number(exp));
     if (!Number.isFinite(v) || v < 0) return { ok: false, error: '经验需为非负整数' };
-    r.exp = v;
-    r.level = levelFromExp(v);
+    nextExp = v;
   }
-  ratings[playerId] = r;
-  persist();
-  return { ok: true, level: r.level };
+  const existed = hasOwn(ratings, playerId);
+  const r = existed ? ratings[playerId] : defaultRating();
+  const keys = ['rating', 'exp', 'level'];
+  const saved = existed ? captureFields(r, keys) : null;
+  if (activeBatch) snapshotScalars(activeBatch, playerId);
+  try {
+    if (!existed) ratings[playerId] = r;
+    if (nextRating !== undefined) r.rating = nextRating;
+    if (nextExp !== undefined) { r.exp = nextExp; r.level = levelFromExp(nextExp); }
+    if (activeBatch) activeBatch.dirty = true;
+    else if (!persist()) {
+      rollbackScalarOp(ratings, playerId, existed, r, keys, saved);
+      return { ok: false, error: '评级表落盘失败', code: 'PERSIST_FAILED' };
+    }
+    return { ok: true, level: r.level };
+  } catch (err) {
+    rollbackScalarOp(ratings, playerId, existed, r, keys, saved);
+    throw err;
+  }
 }
 
 /**
@@ -503,16 +814,28 @@ function allUsers() {
 function resetPlayer(playerId) {
   const ratings = getCache();
   if (!ratings[playerId]) return { ok: false, error: '该用户没有评级记录' };
-  ratings[playerId] = defaultRating();
-  persist();
-  return { ok: true };
+  const opTx = beginRecordOp([playerId]);
+  try {
+    ratings[playerId] = defaultRating();
+    if (!finishRecordOp(opTx)) return { ok: false, error: '评级表落盘失败', code: 'PERSIST_FAILED' };
+    return { ok: true };
+  } catch (err) {
+    restoreSnapshots(opTx);
+    throw err;
+  }
 }
 
 /** 删除某玩家的评级记录（删账号时用；无记录也视为成功） */
 function removePlayer(playerId) {
   if (getCache()[playerId]) {
-    delete getCache()[playerId];
-    persist();
+    const opTx = beginRecordOp([playerId]);
+    try {
+      delete getCache()[playerId];
+      if (!finishRecordOp(opTx)) return { ok: false, error: '评级表落盘失败', code: 'PERSIST_FAILED' };
+    } catch (err) {
+      restoreSnapshots(opTx);
+      throw err;
+    }
   }
   return { ok: true };
 }
@@ -532,8 +855,10 @@ module.exports = {
   privilegesOf,
   addExp,
   addPoints,
+  deductPoints,
   adminSetPlayer,
   applyGameResult,
+  batch,
   leaderboard,
   profile,
   allUsers,

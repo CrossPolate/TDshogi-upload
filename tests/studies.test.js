@@ -32,6 +32,7 @@ process.env.DATA_DIR = INPROC_DATA_DIR;
 const storage = require('../src/storage');
 const studies = require('../src/studies');
 const migrations = require('../src/migrations');
+const recordStore = require('../src/records');
 
 const ADMIN_PASS = 'TestAdminPass123';
 const PASSWORD = 'Zx9-kkqqw1';
@@ -674,4 +675,231 @@ test('schema v6 → v8 连续迁移：补列、建评论/变着表/索引、保�
     old.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('锚点规范化：条目/评论非法 ply 拒绝不误删 0 手锚点，recordId 首尾空白一致裁剪', async () => {
+  const s = await createStudy(users.owner, { title: '锚点规范化研究', visibility: 'private' });
+  const recId = records.pub;
+
+  // 带首尾空白的 recordId 与数字字符串手数按规范锚点 (canonical id, 0) 落库
+  const addTrim = await api('POST', `/api/studies/${s.id}/items`, {
+    user: users.owner,
+    body: { recordId: `  ${recId}  `, ply: ' 0 ', note: '零手锚点' },
+  });
+  assert.strictEqual(addTrim.status, 200, JSON.stringify(addTrim.data));
+  let d = await detail(users.owner, s.id);
+  assert.strictEqual(d.data.items.length, 1);
+  assert.strictEqual(d.data.items[0].recordId, recId, '写入应使用棋谱规范 id');
+  assert.strictEqual(d.data.items[0].ply, 0);
+  assert.strictEqual(d.data.items[0].note, '零手锚点');
+
+  // 非法 ply：拒绝为 VALIDATION，绝不能静默归零覆盖既有 0 手锚点
+  for (const bad of ['abc', '1.5', 1.5, -1, '2x', true, [2]]) {
+    const r = await api('POST', `/api/studies/${s.id}/items`, {
+      user: users.owner,
+      body: { recordId: recId, ply: bad, note: '不应写入' },
+    });
+    assert.strictEqual(r.status, 400, `非法 ply=${JSON.stringify(bad)} 应 400：${JSON.stringify(r.data)}`);
+    assert.strictEqual(r.data.code, 'VALIDATION');
+  }
+  d = await detail(users.owner, s.id);
+  assert.strictEqual(d.data.items.length, 1, '被拒的非法锚点不得入库');
+  assert.strictEqual(d.data.items[0].note, '零手锚点', '被拒的非法锚点不得覆盖 0 手锚点');
+
+  // 数字字符串 1 正常落为数值 1
+  const addOne = await api('POST', `/api/studies/${s.id}/items`, {
+    user: users.owner,
+    body: { recordId: recId, ply: ' 1 ', note: '一手锚点' },
+  });
+  assert.strictEqual(addOne.status, 200, JSON.stringify(addOne.data));
+  d = await detail(users.owner, s.id);
+  const anchorOne = d.data.items.find((x) => x.ply === 1);
+  assert.ok(anchorOne && anchorOne.note === '一手锚点');
+  assert.ok(d.data.items.every((x) => typeof x.ply === 'number'));
+
+  // 非法 ply 删除：400 且不误删 0 手锚点
+  for (const bad of ['abc', '1.5', -1]) {
+    const r = await api('DELETE', `/api/studies/${s.id}/items/${encodeURIComponent(recId)}?ply=${encodeURIComponent(bad)}`, {
+      user: users.owner,
+    });
+    assert.strictEqual(r.status, 400, `DELETE 非法 ply=${JSON.stringify(bad)} 应 400：${JSON.stringify(r.data)}`);
+    assert.strictEqual(r.data.code, 'VALIDATION');
+  }
+  d = await detail(users.owner, s.id);
+  assert.strictEqual(d.data.items.length, 2, '非法删除不得误删任何锚点');
+  assert.ok(d.data.items.some((x) => x.recordId === recId && x.ply === 0 && x.note === '零手锚点'));
+
+  // 删除也用同一规范化：路径 recordId 首尾空白裁剪、query 数字字符串匹配，并级联其变着
+  const v = await api('POST', `/api/studies/${s.id}/variations`, {
+    user: users.owner,
+    body: { recordId: ` ${recId} `, basePly: '0', moves: ['2g2f'], note: '锚点零' },
+  });
+  assert.strictEqual(v.status, 200, JSON.stringify(v.data));
+  const delTrim = await api(
+    'DELETE',
+    `/api/studies/${s.id}/items/${encodeURIComponent(`  ${recId}  `)}?ply=${encodeURIComponent(' 0 ')}`,
+    { user: users.owner },
+  );
+  assert.strictEqual(delTrim.status, 200, JSON.stringify(delTrim.data));
+  d = await detail(users.owner, s.id);
+  assert.deepStrictEqual(d.data.items.map((x) => [x.recordId, x.ply]), [[recId, 1]], '仅删除 0 手锚点');
+  assert.deepStrictEqual(d.data.variations, [], '删条目应级联其变着');
+
+  // 评论锚点同一口径：recordId 裁剪、数字字符串手数落为数值；非法手数拒绝且不入库
+  const c = await api('POST', `/api/studies/${s.id}/comments`, {
+    user: users.owner,
+    body: { body: '锚点评论', recordId: `  ${recId}  `, ply: ' 2 ' },
+  });
+  assert.strictEqual(c.status, 200, JSON.stringify(c.data));
+  assert.strictEqual(c.data.comment.recordId, recId);
+  assert.strictEqual(c.data.comment.ply, 2);
+  for (const bad of ['abc', '1.5', 1.5, -1, true, [1]]) {
+    const r = await api('POST', `/api/studies/${s.id}/comments`, {
+      user: users.owner,
+      body: { body: '非法锚点评论', ply: bad },
+    });
+    assert.strictEqual(r.status, 400, `评论非法 ply=${JSON.stringify(bad)} 应 400：${JSON.stringify(r.data)}`);
+    assert.strictEqual(r.data.code, 'VALIDATION');
+  }
+  const cDefault = await api('POST', `/api/studies/${s.id}/comments`, {
+    user: users.owner,
+    body: { body: '默认零手评论' },
+  });
+  assert.strictEqual(cDefault.status, 200);
+  assert.strictEqual(cDefault.data.comment.recordId, null);
+  assert.strictEqual(cDefault.data.comment.ply, 0);
+  d = await detail(users.owner, s.id);
+  assert.strictEqual(d.data.comments.length, 2, '被拒评论不得入库');
+});
+
+test('邀请码来源：body.invite 为空串时仍回退 query / X-Study-Invite 头', async () => {
+  const s = await createStudy(users.owner, { title: '邀请码来源研究', visibility: 'private' });
+  const invite = s.inviteCode;
+
+  // 请求头带有效邀请码，但 JSON body 里 invite 为空串（常见表单默认值）→ 应视为未在 body 提供
+  const addByHeader = await fetch(`${base}/api/studies/${s.id}/items`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-account-token': users.invitee.token,
+      'x-study-invite': invite,
+    },
+    body: JSON.stringify({ recordId: records.pub, ply: 0, note: '头部邀请码', invite: '' }),
+  });
+  assert.strictEqual(addByHeader.status, 200, `头部邀请码应生效：${await addByHeader.clone().text()}`);
+
+  const cByHeader = await fetch(`${base}/api/studies/${s.id}/comments`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-account-token': users.invitee.token,
+      'x-study-invite': invite,
+    },
+    body: JSON.stringify({ body: '头部邀请码评论', invite: '' }),
+  });
+  assert.strictEqual(cByHeader.status, 200, `评论头部邀请码应生效：${await cByHeader.clone().text()}`);
+
+  const vByHeader = await fetch(`${base}/api/studies/${s.id}/variations`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-account-token': users.invitee.token,
+      'x-study-invite': invite,
+    },
+    body: JSON.stringify({ recordId: records.pub, basePly: 0, moves: ['2g2f'], invite: '' }),
+  });
+  assert.strictEqual(vByHeader.status, 200, `变着头部邀请码应生效：${await vByHeader.clone().text()}`);
+
+  // query 提供邀请码、body.invite 为空串同样回退生效
+  const cByQuery = await fetch(`${base}/api/studies/${s.id}/comments?invite=${encodeURIComponent(invite)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-account-token': users.invitee.token },
+    body: JSON.stringify({ body: 'query 邀请码评论', invite: '' }),
+  });
+  assert.strictEqual(cByQuery.status, 200, `query 邀请码应生效：${await cByQuery.clone().text()}`);
+
+  // GET detail 仍支持 query；显式错误 invite 不因头部有效码被放行（来源按优先级取第一个非空值）
+  const okGet = await detail(users.invitee, s.id, invite);
+  assert.strictEqual(okGet.status, 200);
+  const badBody = await fetch(`${base}/api/studies/${s.id}/comments`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-account-token': users.stranger.token,
+      'x-study-invite': invite,
+    },
+    body: JSON.stringify({ body: '错误显式邀请码', invite: 'wrong-invite-code' }),
+  });
+  assert.strictEqual(badBody.status, 403, '显式非空错误 invite 不应回退到请求头');
+});
+
+test('删除评论刷新研究 updatedAt，研究列表按最新状态返回', async () => {
+  const s = await createStudy(users.owner, { title: '评论删除更新时间', visibility: 'private' });
+  const c = await api('POST', `/api/studies/${s.id}/comments`, {
+    user: users.owner,
+    body: { body: '待删除评论' },
+  });
+  assert.strictEqual(c.status, 200, JSON.stringify(c.data));
+  const commentAt = c.data.comment.createdAt;
+  await sleep(25);
+  const beforeDelete = Date.now();
+  const del = await api('DELETE', `/api/studies/${s.id}/comments/${c.data.comment.id}`, { user: users.owner });
+  assert.strictEqual(del.status, 200, JSON.stringify(del.data));
+  const list = await api('GET', '/api/studies', { user: users.owner });
+  const row = list.data.studies.find((x) => x.id === s.id);
+  assert.ok(row, '列表应包含该研究');
+  assert.ok(row.updatedAt >= beforeDelete && row.updatedAt > commentAt,
+    `删除评论后 updatedAt 应刷新：commentAt=${commentAt} updatedAt=${row.updatedAt}`);
+});
+
+test('旧研究补字段不改 updatedAt、旧空白 addedBy 归 owner；进程内锚点校验与 HTTP 一致（隔离库）', () => {
+  const db = storage._getDb();
+  const legacyOwner = 'c'.repeat(24);
+  db.prepare('INSERT OR REPLACE INTO studies (id, ownerId, title, visibility, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('st_legacy_ts', legacyOwner, '旧时间研究', 'private', 100, 123456789);
+  db.prepare('INSERT OR REPLACE INTO study_items (studyId, recordId, ply, note, sort, addedBy) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('st_legacy_ts', 'rec_old', 0, '旧备注', 0, '   ');
+
+  // 惰性生成邀请码是补字段，不应把旧研究的 updatedAt 改成当前时间
+  const d = studies.detail('st_legacy_ts', legacyOwner, '');
+  assert.strictEqual(d.ok, true, JSON.stringify(d));
+  assert.ok(d.study.inviteCode && d.study.inviteCode.length >= 16);
+  assert.strictEqual(storage.getStudy('st_legacy_ts').updatedAt, 123456789, '补邀请码不应改写 updatedAt');
+  // 仅空白的旧 addedBy 视作缺失，归 owner（与 NULL 旧条目一致）
+  assert.strictEqual(d.items[0].addedBy, legacyOwner);
+
+  // 进程内权限/锚点口径与 HTTP 一致
+  const rec = recordStore.saveRecord({
+    moves: ['7g7f', '3c3d'],
+    names: ['先手', '后手'],
+    playerIds: { b: legacyOwner, w: 'd'.repeat(24) },
+    visibility: 'public',
+  });
+  const st = studies.create(legacyOwner, { title: '进程内锚点', visibility: 'private' }).study;
+  const add = studies.addItem(legacyOwner, st.id, { recordId: `  ${rec.id}  `, ply: ' 0 ', note: '零手' });
+  assert.strictEqual(add.ok, true, JSON.stringify(add));
+  assert.deepStrictEqual(
+    studies.detail(st.id, legacyOwner, '').items.map((x) => [x.recordId, x.ply]),
+    [[rec.id, 0]],
+  );
+  const badAdd = studies.addItem(legacyOwner, st.id, { recordId: rec.id, ply: 'abc' });
+  assert.strictEqual(badAdd.ok, false);
+  assert.strictEqual(badAdd.code, 'VALIDATION');
+  const badDel = studies.removeItem(legacyOwner, st.id, rec.id, 'abc');
+  assert.strictEqual(badDel.ok, false);
+  assert.strictEqual(badDel.code, 'VALIDATION');
+  assert.ok(storage.getStudyItem(st.id, rec.id, 0), '非法删除不得误删 0 手锚点');
+  const badComment = studies.addComment(legacyOwner, st.id, { body: '坏手数', ply: '1.5' });
+  assert.strictEqual(badComment.ok, false);
+  assert.strictEqual(badComment.code, 'VALIDATION');
+
+  // 删除评论：非作者非 owner 仍 403；成功删除刷新 updatedAt
+  const cm = studies.addComment(legacyOwner, st.id, { body: '待删评论' });
+  assert.strictEqual(cm.ok, true, JSON.stringify(cm));
+  assert.strictEqual(studies.removeComment('other-member', st.id, cm.comment.id).code, 'FORBIDDEN');
+  const old = storage.getStudy(st.id);
+  storage.putStudy({ ...old, updatedAt: 1000 });
+  const del = studies.removeComment(legacyOwner, st.id, cm.comment.id);
+  assert.strictEqual(del.ok, true, JSON.stringify(del));
+  assert.ok(storage.getStudy(st.id).updatedAt > 1000, '删除评论应刷新研究 updatedAt');
 });

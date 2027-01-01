@@ -205,7 +205,7 @@
       let viewpoint = 'b';           // 当前视角方（翻转棋盘时切换）
       let board = null;              // ShogiBoard 实例
       let fb = null;                 // FreeBoard 实例
-      let busy = false;              // 有请求在途：冻结棋盘与操作按钮
+      let busy = false;              // 有异步工作在途：冻结棋盘；网络请求期间同时冻结操作，AI 作业可取消
       let pendingPromotion = null;   // { usiMove, usiPromote }
       let requestSeq = 0;            // 状态请求序号：旧响应不覆盖新状态
       const snapshots = new Map();   // moveCount → 服务端 state（悔棋/重开用）
@@ -216,7 +216,9 @@
       let aiTimer = null;
       let aiError = '';
       let aiRetryReady = false;
+      let aiJob = null;              // 在途 AI 走子/提示作业 { epoch }；非空时 busy 可被悔棋/重开/切换取消
       let engineHost = null;
+      const requestAborts = new Set(); // 在途网络请求的 AbortController，卸载时统一中止
 
       // ---------- 小工具 ----------
       function on(el, ev, fn) {
@@ -244,22 +246,66 @@
         if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
       }
 
+      /** 是否有不可取消的网络请求在途（加载/恢复/确认走法）；AI 思考与提示可由悔棋/重开/切换作废 */
+      function requestLocked() {
+        return busy && !aiJob;
+      }
+
+      /** 棋盘是否应接受落子：网络/AI 作业、升变未决、终局与 AI 回合都冻结 */
+      function canInteract() {
+        return alive && !busy && !pendingPromotion && !!state && !state.result
+          && (practiceMode !== 'ai' || state.turn === humanSide);
+      }
+
+      /** 单一出口同步 FreeBoard 交互态，避免各分支各写一套冻结条件 */
+      function syncInteraction() {
+        if (fb) fb.setInteractive(canInteract());
+      }
+
+      /** 开始一项 AI 走子/提示作业；完成时只允许该 epoch 的作业释放 busy */
+      function beginAiJob(epoch) {
+        aiJob = { epoch };
+        busy = true;
+        syncInteraction();
+      }
+
+      /** 结束当前 AI 作业并释放 busy；已取消/过期的作业不触碰后续状态 */
+      function endAiJob(epoch) {
+        if (!aiJob || aiJob.epoch !== epoch) return false;
+        aiJob = null;
+        busy = false;
+        return true;
+      }
+
+      /** 作废并中止在途 AI 思考/提示，清理延迟定时器与失败重试态；不触碰局面与快照 */
+      function resetAi() {
+        aiEpoch += 1;
+        clearAiTimer();
+        const hadJob = !!aiJob;
+        aiJob = null;
+        if (hadJob) {
+          busy = false;
+          if (engineHost && typeof engineHost.cancel === 'function') {
+            try { engineHost.cancel(); } catch (_) { /* 已取消 */ }
+          }
+        }
+        aiError = '';
+        aiRetryReady = false;
+      }
+
       function getEngine() {
         if (!engineHost) {
           if (!global.PracticeAI || typeof global.PracticeAI.createEngine !== 'function') {
             throw new Error(tr('当前浏览器不支持本地 AI 引擎'));
           }
           engineHost = global.PracticeAI.createEngine(global);
-          teardown.push(() => {
-            if (engineHost) { try { engineHost.destroy(); } catch (_) { /* 已销毁 */ } engineHost = null; }
-          });
         }
         return engineHost;
       }
 
       /**
        * 统一 POST JSON：网络错误 / 超时 / 非 2xx / ok:false 都转成带中文文案的 Error。
-       * 超时用 AbortController 中止挂起的请求（避免按钮永久卡在「正在确认走法…」）。
+       * 超时/卸载用 AbortController 中止挂起的请求与读取响应体（避免按钮永久卡住或无法退出）。
        * `Practice.requestTimeoutMs` 可在测试/排障时覆盖超时值。
        */
       async function post(path, payload) {
@@ -268,12 +314,14 @@
         let timer = null;
         let timedOut = false;
         if (ctrl) {
+          requestAborts.add(ctrl);
           timer = setTimeout(() => {
             timedOut = true;
             try { ctrl.abort(); } catch (_) { /* 已结束 */ }
           }, timeoutMs);
         }
         let res;
+        let data;
         try {
           res = await fetch(API_BASE + path, {
             method: 'POST',
@@ -281,8 +329,15 @@
             body: JSON.stringify(payload),
             signal: ctrl ? ctrl.signal : undefined,
           });
-        } catch (fetchErr) {
-          const isTimeout = timedOut || !!(fetchErr && fetchErr.name === 'AbortError');
+          try {
+            data = await res.json();
+          } catch (bodyErr) {
+            // 超时/卸载发生在读取响应体期间也必须继续走超时/网络失败分支，不能当成坏 JSON 吞掉
+            if (timedOut || (bodyErr && bodyErr.name === 'AbortError')) throw bodyErr;
+            data = null;
+          }
+        } catch (reqErr) {
+          const isTimeout = timedOut || !!(reqErr && reqErr.name === 'AbortError');
           const err = new Error(isTimeout
             ? tr('请求超时，请检查网络后重试。')
             : tr('网络异常，请检查连接后重试。'));
@@ -290,9 +345,8 @@
           throw err;
         } finally {
           if (timer) clearTimeout(timer);
+          if (ctrl) requestAborts.delete(ctrl);
         }
-        let data;
-        try { data = await res.json(); } catch (_) { data = null; }
         if (!res.ok || !data || data.ok === false || !data.state) {
           const err = new Error((data && data.error) || tr('请求失败，请稍后重试。'));
           err.code = data && data.code;
@@ -332,7 +386,7 @@
         fb.setCheck(state.checkSquares || []);
         fb.setLegalTargets(state.legalTargetsBySq || {});
         fb.setTurn(state.turn);
-        fb.setInteractive(!busy && !state.result && (practiceMode !== 'ai' || state.turn === humanSide));
+        fb.setInteractive(canInteract());
         fb.render();
       }
 
@@ -451,7 +505,7 @@
         const undoBtn = $('practiceUndo');
         if (undoBtn) {
           let canUndo = false;
-          if (state && !busy) {
+          if (state && !requestLocked()) {
             if (practiceMode === 'ai' && global.PracticeAI) {
               canUndo = global.PracticeAI.undoPointer(state, humanSide, 'ai') !== null;
             } else {
@@ -461,7 +515,7 @@
           undoBtn.disabled = !canUndo;
         }
         const restartBtn = $('practiceRestart');
-        if (restartBtn) restartBtn.disabled = !state || busy;
+        if (restartBtn) restartBtn.disabled = !state || requestLocked();
         if (flipBtn) flipBtn.disabled = !state || busy;
         const againBtn = $('practiceAgain');
         if (againBtn) againBtn.disabled = busy;
@@ -470,7 +524,7 @@
           const active = btn.getAttribute('data-practice-mode') === practiceMode;
           btn.classList.toggle('active', active);
           btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-          btn.disabled = !state || busy;
+          btn.disabled = !state || requestLocked();
         });
         const aiBar = $('practiceAiBar');
         if (aiBar) aiBar.hidden = practiceMode !== 'ai';
@@ -478,11 +532,11 @@
         if (levelSel) levelSel.disabled = busy;
         const sideSel = $('practiceAiSide');
         if (sideSel) {
-          sideSel.disabled = busy;
+          sideSel.disabled = requestLocked();
           if (sideSel.value !== humanSide) sideSel.value = humanSide;
         }
         const hintBtn = $('practiceHint');
-        if (hintBtn) hintBtn.disabled = !(practiceMode === 'ai' && state && !state.result && !busy && state.turn === humanSide);
+        if (hintBtn) hintBtn.disabled = !(practiceMode === 'ai' && state && !state.result && !busy && !pendingPromotion && state.turn === humanSide);
         const retryBtn = $('practiceAiRetry');
         if (retryBtn) retryBtn.hidden = !(practiceMode === 'ai' && aiRetryReady && !busy);
 
@@ -490,6 +544,10 @@
         if (o.message) setStatus(o.message, !!o.error);
         else if (!state) setStatus(tr('正在准备棋盘…'), false);
         else if (state.result) setStatus(tr('对局结束，可悔棋或重新开始。'), false);
+        else if (practiceMode === 'ai' && aiRetryReady && state.turn === aiSide()) {
+          // 失败提示属于状态而非一次性通知：无关重绘（角色/动效同步）后仍要保留重试入口的说明
+          setStatus(aiError ? tr('本地 AI 暂时无法走子：{msg}', { msg: aiError }) : tr('本地 AI 暂时无法走子'), true);
+        }
         else if (state.check) setStatus(tr('王手！请应将。'), false);
         else if (practiceMode === 'ai' && state.turn === aiSide()) setStatus(tr('等待本地 AI 走子…'), false);
         else if (practiceMode === 'ai') setStatus(tr('轮到你走子；需要参考可点「提示」。'), false);
@@ -540,7 +598,7 @@
         snapshots.clear();
         pendingPromotion = null;
         hidePromotion();
-        if (fb) fb.setInteractive(false);
+        syncInteraction();
         renderChrome();
         try {
           const data = await post('/state', { moves: [] });
@@ -550,6 +608,7 @@
         } catch (err) {
           if (!alive || seq !== requestSeq) return;
           busy = false;
+          paintBoard();
           renderChrome({ message: (err && err.message) || tr('棋盘加载失败，请重试。'), error: true });
         }
       }
@@ -561,7 +620,7 @@
         const seq = ++requestSeq;
         pendingPromotion = null;
         hidePromotion();
-        if (fb) fb.setInteractive(false);
+        syncInteraction();
         renderChrome({ message: tr('正在恢复局面…') });
         try {
           const data = await post('/state', { moves });
@@ -580,18 +639,19 @@
       async function submitMove(usi) {
         if (!alive || busy || !state || state.result || pendingPromotion) return;
         if (typeof usi !== 'string' || !usi) return;
+        const seq = ++requestSeq;
         busy = true;
-        if (fb) fb.setInteractive(false);
+        syncInteraction();
         renderChrome({ message: tr('正在确认走法…') });
         // 接口约定：moves 为**走这手之前**的完整着法序列，usi 为待校验的新着法；
         // 服务端重演 moves 后执行 usi，并在返回的 state.moves 末尾追加 usi。
         try {
           const data = await post('/move', { moves: state.moves, usi });
-          if (!alive) return;
+          if (!alive || seq !== requestSeq) return;
           busy = false;
           applyState(data.state);
         } catch (err) {
-          if (!alive) return;
+          if (!alive || seq !== requestSeq) return;
           busy = false;
           // 失败不改变当前局面（服务端无状态，本次请求未产生任何副作用）；
           // 恢复交互让玩家重新选择，并在状态行给出原因。
@@ -604,7 +664,7 @@
         if (!alive || busy || !state || state.result) return;
         pendingPromotion = { usiMove, usiPromote };
         // 选择期间冻结棋盘：避免弹层未决时又改选别的棋子（取消或落子后恢复交互）。
-        if (fb) fb.setInteractive(false);
+        syncInteraction();
         const panel = $('practicePromote');
         if ($('practicePromoteText')) $('practicePromoteText').textContent = tr('这手可以升变，请选择：');
         if (panel) panel.hidden = false;
@@ -612,7 +672,7 @@
         if (yes && typeof yes.focus === 'function') {
           try { yes.focus(); } catch (_) { /* 焦点失败不影响选择 */ }
         }
-        setStatus(tr('请选择是否升变。'), false);
+        renderChrome({ message: tr('请选择是否升变。') });
       }
 
       function choosePromotion(promote) {
@@ -627,16 +687,14 @@
         if (!pendingPromotion) return;
         pendingPromotion = null;
         hidePromotion();
-        if (fb) {
-          fb.setInteractive(!busy && !(state && state.result));
-          fb.render(); // 重铺高亮，清除被取消的选中态
-        }
+        syncInteraction();
+        if (fb) fb.render(); // 重铺高亮，清除被取消的选中态
         renderChrome();
       }
 
       // ---------- 悔棋 / 重开 / 翻转 ----------
       function undo() {
-        if (!alive || busy || !state || !state.moveCount) return;
+        if (!alive || requestLocked() || !state || !state.moveCount) return;
         let targetCount;
         if (practiceMode === 'ai' && global.PracticeAI) {
           targetCount = global.PracticeAI.undoPointer(state, humanSide, 'ai');
@@ -644,11 +702,8 @@
         } else {
           targetCount = state.moveCount - 1;
         }
-        // 作废在途/排队中的 AI 结果，避免悔棋后旧思考结果落回来
-        aiEpoch += 1;
-        clearAiTimer();
-        aiError = '';
-        aiRetryReady = false;
+        // 作废在途/排队中的 AI 结果，避免悔棋后旧思考结果落回来（含 AI 思考中直接取消）
+        resetAi();
         pendingPromotion = null;
         hidePromotion();
         const message = practiceMode === 'ai' ? tr('已悔棋，轮到你重新考虑。') : tr('已悔棋。');
@@ -666,11 +721,8 @@
       }
 
       function restart() {
-        if (!alive || busy) return;
-        aiEpoch += 1;
-        clearAiTimer();
-        aiError = '';
-        aiRetryReady = false;
+        if (!alive || requestLocked()) return;
+        resetAi();
         pendingPromotion = null;
         hidePromotion();
         const initial = snapshots.get(0);
@@ -694,7 +746,7 @@
         }
         viewpoint = viewpoint === 'b' ? 'w' : 'b';
         fb.setViewpoint(viewpoint);
-        if (hadPending) fb.setInteractive(!busy && !(state && state.result));
+        if (hadPending) syncInteraction();
         renderChrome();
       }
 
@@ -714,10 +766,9 @@
         if (!alive || epoch !== aiEpoch || practiceMode !== 'ai' || busy || !state || state.result) return;
         if (state.turn !== aiSide()) return;
         const snap = { moves: state.moves.slice(), moveCount: state.moveCount, turn: state.turn };
-        busy = true;
+        beginAiJob(epoch);
         aiError = '';
         aiRetryReady = false;
-        if (fb) fb.setInteractive(false);
         renderChrome({ message: tr('本地 AI 思考中…') });
         try {
           const host = getEngine();
@@ -726,35 +777,35 @@
           if (!alive || epoch !== aiEpoch) return;
           const data = await post('/move', { moves: snap.moves, usi });
           if (!alive || epoch !== aiEpoch) return;
-          busy = false;
+          if (!endAiJob(epoch)) return;
           applyState(data.state);
         } catch (err) {
           if (!alive || epoch !== aiEpoch) return;
-          busy = false;
-          aiError = (err && err.message) || tr('本地 AI 暂时无法走子');
+          if (!endAiJob(epoch)) return;
+          aiError = (err && err.message) || '';
           aiRetryReady = true;
           paintBoard();
-          renderChrome({ message: tr('本地 AI 暂时无法走子：{msg}', { msg: aiError }), error: true });
+          const message = aiError ? tr('本地 AI 暂时无法走子：{msg}', { msg: aiError }) : tr('本地 AI 暂时无法走子');
+          renderChrome({ message, error: true });
         }
       }
 
       async function requestHint() {
-        if (!alive || busy || practiceMode !== 'ai' || !state || state.result) return;
+        if (!alive || busy || practiceMode !== 'ai' || !state || state.result || pendingPromotion) return;
         if (state.turn !== humanSide) return;
         const epoch = aiEpoch;
         const moves = state.moves.slice();
-        busy = true;
-        if (fb) fb.setInteractive(false);
+        beginAiJob(epoch);
         renderChrome({ message: tr('正在计算提示…') });
         try {
           const usi = await getEngine().bestMove(moves, currentAiLevelKey());
           if (!alive || epoch !== aiEpoch) return;
-          busy = false;
+          if (!endAiJob(epoch)) return;
           paintBoard();
           renderChrome({ message: tr('提示：推荐着法 {m}（本地引擎建议，可自行决定）', { m: usi }), error: false });
         } catch (err) {
           if (!alive || epoch !== aiEpoch) return;
-          busy = false;
+          if (!endAiJob(epoch)) return;
           paintBoard();
           renderChrome({ message: (err && err.message) || tr('提示计算失败，请稍后再试'), error: true });
         }
@@ -762,10 +813,8 @@
 
       function setPracticeMode(next) {
         const m = next === 'ai' ? 'ai' : 'duo';
-        if (!alive || busy || !state || m === practiceMode) return;
+        if (!alive || requestLocked() || !state || m === practiceMode) return;
         practiceMode = m;
-        aiError = '';
-        aiRetryReady = false;
         if (m === 'ai') {
           const sideEl = $('practiceAiSide');
           humanSide = sideEl && sideEl.value === 'w' ? 'w' : 'b';
@@ -789,14 +838,20 @@
       });
       on($('practiceHint'), 'click', () => requestHint());
       on($('practiceAiRetry'), 'click', () => {
-        if (busy || practiceMode !== 'ai' || !state || state.result) return;
+        if (!alive || requestLocked() || practiceMode !== 'ai' || !state || state.result) return;
+        if (state.turn !== aiSide() || !aiRetryReady) return;
         aiRetryReady = false;
+        aiError = '';
         scheduleAiMove(30);
+        renderChrome();
       });
       on($('practiceAiSide'), 'change', () => {
-        if (busy || practiceMode !== 'ai' || !state) return;
         const sideEl = $('practiceAiSide');
         const next = sideEl && sideEl.value === 'w' ? 'w' : 'b';
+        if (!alive || requestLocked() || practiceMode !== 'ai' || !state) {
+          if (sideEl) sideEl.value = humanSide;
+          return;
+        }
         if (next === humanSide) return;
         humanSide = next;
         viewpoint = humanSide;
@@ -830,6 +885,11 @@
         if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
         aiEpoch += 1;
         clearAiTimer();
+        aiJob = null;
+        for (const ctrl of Array.from(requestAborts)) {
+          try { ctrl.abort(); } catch (_) { /* 已结束 */ }
+        }
+        requestAborts.clear();
         if (engineHost) { try { engineHost.destroy(); } catch (_) { /* 已销毁 */ } engineHost = null; }
         pendingPromotion = null;
         snapshots.clear();

@@ -296,7 +296,7 @@ function equip(accountId, slot, itemId) {
   const locked = checkUnlock(id, item);
   if (locked) return locked;
 
-  // 必须已拥有，或该道具免费（price===null，如免费头像）
+  // 必须已拥有，或该道具免费（price===null，如全部内置装扮）
   if (item.price !== null && !store.has(id, itemId)) {
     return { ok: false, error: '尚未拥有该道具', code: 'NOT_OWNED' };
   }
@@ -485,8 +485,9 @@ function skinFor(accountId) {
     out[slot] = it ? { ...it.asset, ...(it.art ? { art: it.art } : {}) } : null;
   }
   // 装备了角色（character）时，下发角色信息，并以角色立绘作为唯一对局立绘
-  // 没有显式装备角色时回落到默认免费角色（与角色寮/图鉴的默认出战口径一致），
-  // 保证每个玩家（含游客）都有统一的透明角色立绘下发到对局 state。
+  // 没有显式装备角色时回落到默认免费角色（内置小春；若被后台下架/定价则取首个
+  // 可用免费或已拥有角色，与角色寮/图鉴的默认出战口径一致），保证每个玩家
+  // （含游客）都有统一的透明角色立绘下发到对局 state。
   let charIt = eq.character ? getItem(eq.character) : null;
   if (!charIt) {
     const own = new Set(store.owned(id));
@@ -515,8 +516,9 @@ function skinFor(accountId) {
 
 /**
  * 角色图鉴与持有快照（面向游客与正式用户统一口径）：
- *  - 游客（accountId 为空）：免费角色（小春 / 凛）默认 owned=true，付费角色 locked=true 可预览；
- *  - 正式用户：返回真实铜币余额、已购买/免费持有状态与服务端已装备角色 id。
+ *  - 游客（accountId 为空）：全部内置免费角色默认 owned=true、locked=false，可直接装备；
+ *    管理员外置付费角色 locked=true 可预览；
+ *  - 正式用户：返回真实铜币余额、已购买/免费持有状态与服务端已装备角色 id；内置免费角色无需购买。
  */
 function charactersSnapshot(accountId) {
   const id = accountId ? String(accountId) : '';

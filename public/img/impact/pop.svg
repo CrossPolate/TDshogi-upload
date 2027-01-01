@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="240" viewBox="0 0 360 240">
+  <title>Starburst • step, drop, hit / promotion, danger, accents</title>
+  <defs>
+    <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(25)"><circle cx="2" cy="2" r="1.2" fill="#b62552"/></pattern>
+    <path id="star" d="M0-12 4-4 13-3 6 3 8 12 0 8-8 12-6 3-13-3-4-4Z" fill="#ffe639" stroke-width="2.8"/>
+    <g id="dust" fill="#fffef4" stroke-width="2.6">
+      <path d="M0 0C-16 6-22-2-19-9-26-14-23-24-15-24-16-32-4-35 1-26L19-4Z"/>
+      <path d="M-18-9Q-14-14-10-10M-15-24Q-10-25-9-21" fill="none" stroke-width="2"/>
+    </g>
+    <path id="blast" d="M-33-8-52-30-21-24-17-51 0-34 20-54 25-23 53-30 37-6 55 3 34 13 45 39 17 30 5 54-9 34-37 47-31 20-56 17-34 3-49-5Z"/>
+    <path id="tick" d="M-30-24-41-44Q-50-45-49-36Z" fill="#fffef4" stroke-width="2.5"/>
+  </defs>
+  <g stroke="#291c3b" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.4">
+    <g transform="translate(60 60)">
+      <path fill="#27dbdf" d="M-22 24Q-52 28-38 36T32 37Q54 30 26 23Z"/>
+      <use href="#dust" transform="translate(-24 32) scale(.88)"/><use href="#dust" transform="translate(25 31) scale(-.68 .72)"/>
+      <use href="#tick"/><use href="#tick" transform="scale(-1 1) rotate(15)"/>
+      <use href="#star" transform="translate(33 -24) rotate(18) scale(.68)"/>
+    </g>
+    <g transform="translate(180 60)">
+      <path fill="#ff7359" d="M-47 21-30 20-38-7-5 19 28-1 24 16 53 7 30 30 19 44-23 44Z"/>
+      <path d="M-30-37V-15M-37-24V-8M30-46V-18M39-24V-14" stroke-width="6"/>
+      <path d="M-30-37V-15M30-46V-18" stroke="#ffef3d" stroke-width="2.7"/>
+      <ellipse cy="35" rx="44" ry="9" fill="#ffe14a"/>
+      <use href="#dust" transform="translate(-29 36)"/><use href="#dust" transform="translate(28 36) scale(-1 1)"/>
+    </g>
+    <g transform="translate(300 60)">
+      <use href="#blast" fill="#f74c62" stroke-width="4"/>
+      <use href="#blast" fill="url(#dots)" stroke="none"/>
+      <use href="#blast" transform="rotate(14) scale(.81)" fill="#ffe332" stroke-width="3.2"/>
+      <use href="#blast" transform="scale(.64)" fill="#fff" stroke="none"/>
+      <use href="#star" transform="translate(36 -33) rotate(21) scale(.9)"/>
+      <use href="#star" transform="translate(-41 23) rotate(-20) scale(.72)"/>
+    </g>
+    <g transform="translate(60 180)">
+      <path d="M-44 30-50-32-25-14-19-47-5-30 13-53 22-17 47-37 40 28 20 39-14 44Z" fill="#fb5391"/>
+      <path d="M-35 26-43-21-20-6-14-32-3-16 10-40 18-7 40-24 34 28Q0 47-35 26Z" fill="#ffdf2e" stroke-width="2"/>
+      <path d="M-38 18Q0 41 37 19L36 31Q-1 51-38 30Z" fill="#39e7ed"/>
+      <use href="#star" transform="translate(-32 -27) rotate(-23)"/><use href="#star" transform="translate(37 14) rotate(18) scale(.73)"/>
+      <circle cx="-47" cy="-35" r="5" fill="white"/><circle cx="47" cy="-37" r="5" fill="white"/>
+    </g>
+    <g transform="translate(180 180)">
+      <use href="#blast" fill="#ff394f" stroke-width="4"/><use href="#blast" transform="scale(.84)" fill="url(#dots)" stroke="none"/>
+      <path d="M-36-33-23-6-32-9-33 4-49-20-38-18Z M24 26 48 9 43 27 52 24 36 44 36 35Z" fill="#ffe234"/>
+      <g transform="translate(32 -26) rotate(16)" fill="white"><path d="M-4 3-9-22Q-3-29 9-24L4 3Z"/><circle cy="12" r="5.7"/></g>
+    </g>
+    <g transform="translate(300 180)">
+      <use href="#star" transform="translate(-40 -23) rotate(-15) scale(.83)"/>
+      <use href="#star" transform="translate(34 29) rotate(18) scale(.64)"/>
+      <path d="M28-30 33-43M36-25 48-30M-26 37-34 46" fill="none" stroke-width="5"/>
+      <circle fill="#3aefea" cx="-46" cy="10" r="5"/><circle fill="white" cx="43" cy="-3" r="4"/>
+    </g>
+  </g>
+</svg>

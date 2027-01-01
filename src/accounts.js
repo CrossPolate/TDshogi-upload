@@ -17,7 +17,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { readJson, writeJson, asTable } = require('./storage');
+const storage = require('./storage');
 const auth = require('./auth');
 const log = require('./logger');
 
@@ -36,10 +36,10 @@ const ACCOUNTS_FILE = 'accounts.json';
  */
 function resolveSessionSecret() {
   if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
-  const saved = readJson('secret.json', null);
+  const saved = storage.readJson('secret.json', null);
   if (saved && saved.key) return saved.key;
   const key = crypto.randomBytes(32).toString('hex');
-  writeJson('secret.json', { key, createdAt: Date.now() });
+  storage.writeJson('secret.json', { key, createdAt: Date.now() });
   log.warn('security',
     '未配置 SESSION_SECRET，已自动生成随机密钥并持久化到 data/secret.json（建议显式配置）');
   return key;
@@ -79,14 +79,34 @@ function paramsFor(alg) {
 
 let cache = null;
 function getCache() {
-  if (!cache) cache = asTable(readJson(ACCOUNTS_FILE, {}));
+  if (!cache) cache = storage.asTable(storage.readJson(ACCOUNTS_FILE, {}));
   return cache;
 }
+/** 写账号表；成功返回 true，失败（writeJson 返回 false 或抛异常）返回 false 并记日志。 */
 function persist() {
-  // ⚠️ 2026-10-04：writeJson 失败会返回 false（并已记日志）——补记账号表上下文，不抛异常。
-  if (!writeJson(ACCOUNTS_FILE, getCache())) {
+  try {
+    if (storage.writeJson(ACCOUNTS_FILE, getCache()) === true) return true;
     log.error('accounts', '账号表落盘失败', { file: ACCOUNTS_FILE });
+  } catch (err) {
+    log.error('accounts', '账号表落盘异常', { file: ACCOUNTS_FILE, err });
   }
+  return false;
+}
+
+/** 事务内的落盘失败错误：带步骤名供回滚定位；绝不携带口令、令牌或迁移凭据。 */
+function persistFailure(step) {
+  const err = new Error(`${step}落盘失败`);
+  err.code = 'PERSIST_FAILED';
+  err.step = step;
+  return err;
+}
+
+/**
+ * 在现有 SQLite 连接上执行同步事务（账号/评级/棋谱/会话都在同一个 kv/records 库）：
+ * 回调抛任何异常 → 整个事务回滚，异常继续向上抛给调用方处理。
+ */
+function runInStorageTx(fn) {
+  return storage._getDb().transaction(fn)();
 }
 
 /**
@@ -162,8 +182,6 @@ function register(username, password, guestId = null, migrationKey = null) {
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };
-  accounts[id] = account;
-  persist();
   // 游客数据迁移（对局/评级/会话 → accountId）
   //
   // ⚠️⚠️ **必须先确认这个 id 不是别人的注册账号**（2026-09-21 安全审查 P0-3，已实测复现）：
@@ -172,7 +190,8 @@ function register(username, password, guestId = null, migrationKey = null) {
   // 受害者账号随即变回 1500 分空号）。
   // 完整方案是「迁移凭据」（游客会话里存一个不下发的 key，迁移时必须携带）——留下一版；
   // 本版先做**最小修复**：已是注册账号的 id 一律不迁移，并记审计日志。
-  let migrated = false;
+  // 正常跳过迁移（凭据不匹配 / 目标 id 已是账号）仍应成功注册，只是 migrated:false。
+  let shouldMigrate = false;
   let migrationSkipped = null;
   if (guestId && getAccount(guestId)) {
     log.warn('accounts', '拒绝游客数据迁移：目标 id 已是注册账号', { guestId, by: id });
@@ -187,12 +206,51 @@ function register(username, password, guestId = null, migrationKey = null) {
       log.warn('accounts', '拒绝游客数据迁移：缺少有效的迁移凭据', { guestId, by: id, bound: vk.bound });
       migrationSkipped = 'no_valid_key';
     } else {
-      migrateGuestData(guestId, id);
-      migrated = true;
+      shouldMigrate = true;
     }
   }
-  // 写会话（名字=用户名，供 WS/REST 显示）。账号会话不带游客持有证明（B1）。
-  auth.markAccountSession(id, name);
+
+  // 先确保评级表的去抖待写改动**成功落盘**，再进入迁移事务；flush 失败则注册整体失败，
+  // 不建账号、不动任何游客数据，也不刷新/清空内存缓存（保留原游客凭证与重试能力）。
+  if (shouldMigrate) {
+    let flushed = false;
+    try { flushed = require('./ratings').flush() === true; } catch (err) {
+      log.error('accounts', '注册前刷新评级表失败', { err, guestId, by: id });
+    }
+    if (!flushed) {
+      log.error('accounts', '注册失败：评级表无法落盘，未创建账号', { guestId, by: id });
+      return { ok: false, error: '注册失败：数据暂时无法保存，请稍后重试', code: 'PERSIST_FAILED' };
+    }
+  }
+
+  // 账号写入 + 游客资料迁移 + 账号会话写入放进同一个 SQLite 同步事务：
+  // 任一步写失败/抛异常 → 账号、评级、棋谱、会话（含墓碑）整体回滚；
+  // 内存里也删除新账号，返回失败让前端保留原游客凭证、可原样重试。
+  let migrated = false;
+  accounts[id] = account;
+  try {
+    runInStorageTx(() => {
+      if (!persist()) throw persistFailure('accounts');
+      if (shouldMigrate) {
+        _migrateGuestStepsInTx(guestId, id);
+        migrated = true;
+      }
+      // 写账号会话（名字=用户名，供 WS/REST 显示；不带游客持有证明 B1）。
+      if (!auth.markAccountSession(id, name)) throw persistFailure('session');
+    });
+  } catch (err) {
+    delete accounts[id]; // 事务已回滚磁盘；同步撤销内存中的新账号，用户名可立即重试注册
+    log.error('accounts', '注册落盘失败，已回滚新账号', {
+      step: err && err.step, code: err && err.code, err: err && err.message, guestId, by: id,
+    });
+    return { ok: false, error: '注册失败：数据保存失败，请稍后重试', code: 'PERSIST_FAILED' };
+  }
+  // 事务提交后再把评级内存缓存切到迁移后的磁盘状态（失败路径不会走到这里，不会误清缓存）。
+  if (migrated) {
+    try { require('./ratings').refreshCache(); } catch (err) {
+      log.error('accounts', '注册后刷新评级缓存失败', { err, guestId, by: id });
+    }
+  }
   return { ok: true, account: publicInfo(account), migrated, migrationSkipped };
 }
 
@@ -463,7 +521,8 @@ function getPublicCard(accountId) {
 
 /**
  * 改昵称（花积分）。昵称 = 对外显示名，与登录用户名（username）分离。
- * 扣 `NICKNAME_COST` 积分（每完成一局 +1，见 ratings.addPoints）；积分不足则拒绝、不扣分。
+ * 成功才扣 `NICKNAME_COST` 积分（专用 ratings.deductPoints，不允许透支）；积分不足、
+ * 余额/账号/会话任一落盘失败都整体回滚、不扣分、不改昵称。
  * 成功后同步会话显示名，使对局/榜单即时生效。
  */
 const NICKNAME_COST = 5;
@@ -481,13 +540,50 @@ function setNickname(accountId, nickname) {
   if ((prof.points || 0) < NICKNAME_COST) {
     return { ok: false, error: `积分不足：改昵称需 ${NICKNAME_COST} 积分（当前 ${prof.points || 0}）` };
   }
-  ratings.addPoints(accountId, -NICKNAME_COST); // 扣积分
-  a.nickname = n;
-  a.updatedAt = Date.now();
-  persist();
-  // 同步会话显示名（对局/榜单显示昵称）
-  try { auth.markAccountSession(accountId, n); } catch (_) { /* 会话可能不存在，忽略 */ }
-  return { ok: true, nickname: n, points: ratings.profile(accountId).points };
+  const pointsBefore = prof.points || 0;
+  // 账号昵称、会话显示名、积分扣减都在同一个 SQLite 事务里；任一步落盘失败整体回滚。
+  const old = {
+    hadNickname: Object.prototype.hasOwnProperty.call(a, 'nickname'),
+    nickname: a.nickname,
+    hadUpdatedAt: Object.prototype.hasOwnProperty.call(a, 'updatedAt'),
+    updatedAt: a.updatedAt,
+  };
+  let deducted = null;
+  try {
+    runInStorageTx(() => {
+      a.nickname = n;
+      a.updatedAt = Date.now();
+      if (!persist()) throw persistFailure('accounts');
+      // 同步会话显示名（对局/榜单显示昵称）；会话写失败也不能留下“昵称已改/积分已扣”。
+      if (!auth.markAccountSession(accountId, n)) throw persistFailure('session');
+      // 最后扣积分（强制同步落盘的专用扣分）：余额不足或写失败都抛错回滚事务。
+      const r = ratings.deductPoints(accountId, NICKNAME_COST);
+      if (!r || !r.ok) {
+        const err = new Error(r && r.code === 'INSUFFICIENT_POINTS'
+          ? `积分不足：改昵称需 ${NICKNAME_COST} 积分（当前 ${r.points || 0}）`
+          : ((r && r.error) || '积分扣减失败'));
+        err.code = (r && r.code) || 'DEDUCT_FAILED';
+        throw err;
+      }
+      deducted = r;
+    });
+  } catch (err) {
+    // SQLite 已整体回滚；恢复内存账号字段（保留原对象引用）。deductPoints 自身失败时已原地恢复积分。
+    if (old.hadNickname) a.nickname = old.nickname; else delete a.nickname;
+    if (old.hadUpdatedAt) a.updatedAt = old.updatedAt; else delete a.updatedAt;
+    // 若扣分已成功但事务提交阶段仍失败，同样恢复内存积分（磁盘已回滚）。
+    if (deducted) {
+      const rec = ratings.getCache()[accountId];
+      if (rec) rec.points = pointsBefore;
+    }
+    log.error('accounts', '改昵称失败，已回滚', {
+      accountId, code: err && err.code, step: err && err.step, err: err && err.message,
+    });
+    if (err && err.code === 'INSUFFICIENT_POINTS') return { ok: false, error: err.message, code: 'INSUFFICIENT_POINTS' };
+    if (err && err.code === 'DEDUCT_FAILED') return { ok: false, error: err.message || '积分扣减失败', code: 'DEDUCT_FAILED' };
+    return { ok: false, error: '改名失败：数据保存失败，请稍后重试', code: 'PERSIST_FAILED' };
+  }
+  return { ok: true, nickname: n, points: deducted.points };
 }
 
 /**
@@ -513,68 +609,44 @@ function setNicknameAdmin(accountId, nickname) {
 }
 
 /**
- * 游客数据迁移到账号（**幂等**，可**安全重跑**）。
+ * 游客数据迁移到账号的事务内步骤（**唯一生产路径**：由 `register()` 在同一个 SQLite 事务里调用，
+ * 外层已完成 `ratings.flush()===true` 的前置检查，并在事务提交成功后 refreshCache）。
  *
- * 重写的三类数据：
+ * 重写的三类数据（都在同一个 SQLite 库内）：
  *  - ELO 评级表（ratings.json 的 key）
- *  - 对局记录（records/*.json 的 playerIds / winnerId）
- *  - 游客会话（sessions/<guestId>.json → 账号 id，最后一步）
+ *  - 对局记录（records 表的 playerIds / winnerId）
+ *  - 游客会话（sessions/<guestId>.json → 账号 id，最后一步；删除游客会话并写墓碑）
  *
- * ⚠️ 执行顺序（架构体检 #6 修复）：**先做可重复的重活，最后做不可逆的一步**。
- *   1) 评级表 → 2) 棋谱 → 3) **游客会话**。会话一旦挪走，用户就认为迁移已完成，
- *   所以它必须放最后：哪怕前两步失败，用户的「身份」仍在游客会话里，重跑即可补齐；
- *   反之若先挪会话、后两步失败，就会退化成「注册完反而数据丢了」的半迁移态。
- *
- * ⚠️ 幂等性（为什么重跑安全）：每步都是「已经做过就跳过」的写入，重复执行不重复迁移、不丢数据——
- *   - 评级：客→账 覆盖写 + 删客；重跑时 guestId 已不在表 → 跳过。
- *   - 棋谱：按 playerIds/winnerId 逐条替换；重跑时已无记录引用 guestId → 不改。
- *   - 会话：迁移前先看账号会话是否已存在；重跑时游客会话已被删 → 跳过（或补账号标记）。
- *   因此本函数可在任意「半迁移态」下直接重跑收敛，无需人工清理。
- *
- * ⚠️ 失败语义：每步各自独立 try/catch，**一步失败不影响后续步骤**（它们互不依赖）；
- *   失败原因收集进 `failed` 并用 `log.error` 记录（不静默）。失败的那一步**不置为成功**。
- *   注意：会话放最后，故其失败时前两步（可重复）可能已成功——重跑会被幂等跳过，只补会话。
+ * ⚠️ 失败语义（2026-01 修订）：任一步写失败都抛带 `step` 的异常，由外层 SQLite 事务整批回滚
+ * （不会出现“棋谱已改/会话已删但账号没建好”的半迁移）；幂等性保持不变：每步仍是
+ * 「已经做过就跳过」，提交后的重跑可收敛。
  *
  * @param {string} guestId 游客 id
  * @param {string} accountId 目标账号 id
- * @returns {{ok:boolean, moved:{ratings:boolean, records:number, session:boolean}, failed:string[]}}
- *   ok=全部成功；moved.records=本次真正改写的棋谱条数（幂等重跑时可能为 0）；
- *   failed=失败的步骤名列表（'ratings'|'records'|'session'）。`ok` 字段用于向后兼容旧调用方判真假。
+ * @returns {{moved:{ratings:boolean, records:number, session:boolean}}}
+ *   moved.records=本次真正改写的棋谱条数（幂等重跑时可能为 0）。
  */
-function migrateGuestData(guestId, accountId) {
-  const result = { ok: false, moved: { ratings: false, records: 0, session: false }, failed: [] };
-  if (!guestId || guestId === accountId) {
-    result.ok = true;
-    return result;
-  }
-  const markFail = (step, err) => {
-    result.failed.push(step);
-    log.error('accounts', `游客数据迁移失败：${step}`, { err, guestId, accountId });
-  };
+function _migrateGuestStepsInTx(guestId, accountId) {
+  const moved = { ratings: false, records: 0, session: false };
 
   // 1. 评级表 —— 幂等：客→账 覆盖写 + 删客，重跑时 guestId 已不在表，跳过。
-  // ⚠️ §5.1：ratings 现用去抖写；下面要**直接**落盘 ratings.json，必须先把内存改动 flush，
-  //    否则未落盘的去抖写会在此后 refreshCache 时被丢弃（见 ratings.refreshCache 的契约说明）。
-  try { require('./ratings').flush(); } catch (_) {}
+  //    guestId 与 accountId 同时存在时以「客→账、删客」覆盖写收口，不出现两份评级。
   try {
-    const ratings = readJson('ratings.json', {}) || {};
+    const ratings = storage.readJson('ratings.json', {}) || {};
     if (ratings[guestId]) {
-      // ⚠️ 2026-10-04 架构优化：迁移幂等化 —— guestId 与 accountId 同时存在时，以「客→账、删客」
-      //    的覆盖写收口，保证重复执行结果一致（不会出现两份评级或半边迁移）。
       ratings[accountId] = ratings[guestId];
       delete ratings[guestId];
-      writeJson('ratings.json', ratings);
-      result.moved.ratings = true;
+      if (storage.writeJson('ratings.json', ratings) !== true) throw persistFailure('ratings');
+      moved.ratings = true;
     }
   } catch (err) {
-    markFail('ratings', err);
+    if (!err.step) err.step = 'ratings';
+    throw err;
   }
 
   // 2. 对局记录（playerIds / winnerId 替换）—— 幂等：重跑时已无记录引用 guestId，不再改动。
-  //    PLAN §Q7-2：先用摘要列 playerB/playerW 的索引**只取受影响的棋谱**，再逐条读整谱改写。
-  //    旧实现 dbList(100000) 会把全表整谱都解析一遍（游客升级账号时明显卡顿）。
+  //    PLAN §Q7-2：先用摘要列 playerB/playerW 的索引只取受影响的棋谱，再逐条读整谱改写。
   try {
-    const storage = require('./storage');
     for (const s of storage.listSummaries({ playerId: guestId, limit: 100000 })) {
       const rec = storage.getRecordById(s.id);
       if (!rec) continue;
@@ -582,50 +654,37 @@ function migrateGuestData(guestId, accountId) {
       if (rec.playerIds && rec.playerIds.b === guestId) { rec.playerIds.b = accountId; changed = true; }
       if (rec.playerIds && rec.playerIds.w === guestId) { rec.playerIds.w = accountId; changed = true; }
       if (rec.winnerId === guestId) { rec.winnerId = accountId; changed = true; }
-      if (changed) { storage.putRecord(rec); result.moved.records += 1; }
+      if (changed) { storage.putRecord(rec); moved.records += 1; }
     }
   } catch (err) {
-    markFail('records', err);
+    if (!err.step) err.step = 'records';
+    throw err;
   }
 
-  // 3. 游客会话 → 账号会话（**最后一步**：可重复的重活都做完才动不可逆的身份迁移）。
-  //
-  // ⚠️ 会话的**唯一来源是 kv**（`sessions/<id>.json`，见 `auth.js` 顶部注释）。
-  // 这里原先读写的是 `storage` 的 `sessions` **表** —— 那是另一条路，两者互不相通：
-  // 于是"迁移"看着做了，实际游客的会话根本没搬过去（名字/创建时间丢失），
-  // 也正是"管理员用户列表偶尔拿不到昵称"的根因（PLAN §M4）。
-  // 现在统一走 `auth.getSessionRaw` / `auth.saveSession`。
+  // 3. 游客会话 → 账号会话（最后一步：可重复的重活都做完才动不可逆的身份迁移）。
+  //    会话唯一来源是 kv（sessions/<id>.json）；迁移走 auth.getSessionRaw/saveSession/removeSession。
   try {
     const guestSession = auth.getSessionRaw(guestId);
     if (guestSession) {
-      // ⚠️ 2026-10-04 架构优化：迁移幂等化 —— 先判断账号会话是否已存在，避免重复迁移/覆盖。
+      // 幂等：先看账号会话是否已存在（重跑/兼容旧路径时补账号标记）。
       if (!auth.getSessionRaw(accountId)) {
-        // ⚠️ 不要带走游客持有证明 `secret`：账号的身份凭据是会话令牌。
-        // 把 secret 迁到账号会话后，改名/换头像会被 verifyKey 判 AUTH_KEY
-        // （连接层对账号连接刻意不传 key），表现为「注册完就身份校验失败」。
+        // 不要带走游客持有证明 secret：账号的身份凭据是会话令牌。
         const { secret: _drop, ...guestRest } = guestSession;
-        auth.saveSession(Object.assign({}, guestRest, { id: accountId, isAccount: true }));
-      } else {
-        // 目标已有会话（兼容旧路径/重跑）：补账号标记并去掉误迁的 secret
-        auth.markAccountSession(accountId);
+        const saved = auth.saveSession(Object.assign({}, guestRest, { id: accountId, isAccount: true }));
+        if (!saved) throw persistFailure('session');
+      } else if (!auth.markAccountSession(accountId)) {
+        throw persistFailure('session');
       }
-      // 3.5 迁移成功后**删除旧游客会话**（Bug3）——迁移是「移动」而不是「复制」。
-      //     旧游客会话若留存，同一人会在 `listSessions()` / 管理端用户列表里出现**两条**
-      //     （一条幽灵游客、一条账号），旧游客身份也仍能建立连接（自战温床）。
-      //     来源由 `account.guestId` 保留（§U5 游客清理/追溯要用），这里只清会话文件。
-      //     幂等：会话删掉后重跑 guestSession 为 null → 整步跳过。
-      auth.removeSession(guestId);
-      result.moved.session = true;
+      // 迁移成功后删除旧游客会话并写墓碑（移动而非复制；墓碑写失败也要整批回滚，保留游客凭证）。
+      const removed = auth.removeSession(guestId);
+      if (!removed || removed.ok !== true || removed.tombstone === false) throw persistFailure('session');
+      moved.session = true;
     }
   } catch (err) {
-    markFail('session', err);
+    if (!err.step) err.step = 'session';
+    throw err;
   }
-
-  // 4. 在缓存中使 rating 缓存失效（下轮自动重读）—— 尽力而为，不算作迁移步骤。
-  try { require('./ratings').refreshCache(); } catch (_) {}
-
-  result.ok = result.failed.length === 0;
-  return result;
+  return moved;
 }
 
 // ---------------- 管理员账号操作（PLAN §K3，调用方须先过 admin.verify 并写审计）----------------

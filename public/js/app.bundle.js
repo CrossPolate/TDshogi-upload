@@ -110,6 +110,7 @@
     dragToMove: false,          // 触屏拖拽走子；关闭时用「点选两步」避免误触
     highlightLastMove: true,    // 上一步落点高亮
     animateMoves: true,         // 走子特效（落子涟漪/吃子火花/升变金光，2026-10-31 升级）
+    impactStyle: 'classic',     // 打击风格：classic 经典·碎金（默认）/ cartoon 卡通·星爆 / anime 二次元·流光
     fxQuality: 'auto',          // 特效质量：auto（按设备降级）/ lite（仅 CSS）/ full（CSS+canvas 粒子）
     spectatorNotices: true,     // §R3：聊天区显示「XX 进入/离开观战」
     // §U4 音效细分。取值：'off'（关闭）/ 'default'（合成音，可选）/
@@ -141,10 +142,12 @@
       hint: '调整棋子相对格子的显示比例（100% 为默认）；嫌棋子太小可调大，太大可调小' },
     { group: '显示', key: 'highlightLastMove', type: 'bool', label: '上一步高亮' },
     { group: '显示', key: 'animateMoves', type: 'bool', label: '走子特效',
-      hint: '落子涟漪 / 吃子火花 / 升变金光的动效；关闭则棋子直接到位' },
+      hint: '落子、打入、吃子、升变与王手的动效；关闭后棋子直接到位' },
+    { group: '显示', key: 'impactStyle', type: 'select', label: '打击风格',
+      options: [['classic', '经典·碎金'], ['cartoon', '卡通·星爆'], ['anime', '二次元·流光']] },
     { group: '显示', key: 'fxQuality', type: 'select', label: '特效质量',
       options: [['auto', '自动'], ['lite', '轻量（CSS）'], ['full', '完整（粒子）']],
-      hint: '完整档在走子特效上叠加 canvas 粒子；自动档对低内存/省流设备降级为轻量' },
+      hint: '完整档叠加粒子；轻量档减少粒子与装饰层；自动档对低内存/省流设备降级为轻量' },
     { group: '对局', key: 'sound', type: 'bool', label: '行棋音效' },
     { group: '对局', key: 'dragToMove', type: 'bool', label: '触屏拖拽走子',
       hint: '关闭时用「点棋子 → 点目标格」两步走子，可减少误触' },
@@ -237,6 +240,9 @@
    */
   function set(key, value) {
     if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) return false;
+    if (key === 'impactStyle' && ['classic', 'cartoon', 'anime'].indexOf(value) < 0) {
+      value = DEFAULTS.impactStyle;
+    }
     if (key === 'pieceScale') {
       const n = Number(value);
       value = Number.isFinite(n) ? Math.min(120, Math.max(70, Math.round(n))) : 100;
@@ -929,16 +935,54 @@
     return new URL('analysis-worker.js', base).href;
   }
 
+  function cancelledError(message) {
+    return Object.assign(new Error(message || '本地引擎已取消'), { code: 'ENGINE_CANCELLED' });
+  }
+
   class EngineSession {
     constructor() {
       this.worker = null;
       this.lines = [];
       this.waiters = [];
       this.current = null;
+      this._ready = null;
       this.dead = false;
     }
 
+    /** 只释放一次 worker；终止后迟到的 message/error 一律忽略 */
+    _releaseWorker() {
+      const w = this.worker;
+      this.worker = null;
+      if (!w) return;
+      try { w.postMessage({ cmd: 'quit' }); } catch (_) { /* 已失效 */ }
+      try { w.terminate(); } catch (_) { /* 已失效 */ }
+    }
+
+    /** 清掉所有未决等待（启动/协议行/分析）及其定时器，供销毁与失败共用 */
+    _rejectPending(err) {
+      const ready = this._ready;
+      this._ready = null;
+      if (ready) {
+        clearTimeout(ready.timer);
+        ready.reject(err);
+      }
+      const cur = this.current;
+      this.current = null;
+      if (cur) {
+        clearTimeout(cur.timer);
+        cur.reject(err);
+      }
+      const waiters = this.waiters;
+      this.waiters = [];
+      for (const w of waiters) {
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
+      this.lines = [];
+    }
+
     start(timeoutMs = 30000) {
+      if (this.dead) return Promise.reject(cancelledError());
       if (!isSupported()) {
         return Promise.reject(Object.assign(new Error('当前浏览器不支持本地 WASM 引擎'), { code: 'ENGINE_UNSUPPORTED' }));
       }
@@ -953,17 +997,22 @@
         { code: 'ENGINE_UNAVAILABLE' }
       ));
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(Object.assign(new Error('本机引擎初始化超时'), { code: 'ENGINE_TIMEOUT' })), timeoutMs);
-        this._ready = { resolve, reject, timer };
+        const ready = { resolve, reject, timer: null };
+        ready.timer = setTimeout(() => {
+          if (this._ready !== ready) return;
+          this._fail(Object.assign(new Error('本机引擎初始化超时'), { code: 'ENGINE_TIMEOUT' }));
+        }, timeoutMs);
+        this._ready = ready;
       });
     }
 
     _onMessage(d) {
+      if (this.dead) return;
       if (d.t === 'ready') {
         if (this._ready) {
-          clearTimeout(this._ready.timer);
           const r = this._ready;
           this._ready = null;
+          clearTimeout(r.timer);
           r.resolve(this);
         }
         return;
@@ -1002,24 +1051,10 @@
     }
 
     _fail(err) {
+      if (this.dead) return;
       this.dead = true;
-      if (this._ready) {
-        clearTimeout(this._ready.timer);
-        const r = this._ready;
-        this._ready = null;
-        r.reject(err);
-      }
-      if (this.current) {
-        const c = this.current;
-        this.current = null;
-        clearTimeout(c.timer);
-        c.reject(err);
-      }
-      for (const w of this.waiters) {
-        clearTimeout(w.timer);
-        w.reject(err);
-      }
-      this.waiters = [];
+      this._releaseWorker();
+      this._rejectPending(err);
     }
 
     send(line) {
@@ -1027,13 +1062,20 @@
     }
 
     waitLine(predicate, timeoutMs = 8000) {
+      if (this.dead) return Promise.reject(cancelledError());
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(Object.assign(new Error('引擎响应超时'), { code: 'ENGINE_TIMEOUT' })), timeoutMs);
-        this.waiters.push({ predicate, resolve, reject, timer });
+        const waiter = { predicate, resolve, reject, timer: null };
+        waiter.timer = setTimeout(() => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(Object.assign(new Error('引擎响应超时'), { code: 'ENGINE_TIMEOUT' }));
+        }, timeoutMs);
+        this.waiters.push(waiter);
       });
     }
 
     analyzePosition(startSfen, moves, opts = {}) {
+      if (this.dead) return Promise.reject(cancelledError());
       const depth = Math.max(1, Math.min(30, Number(opts.depth) || DEFAULT_DEPTH));
       const movetime = Math.max(50, Math.min(5000, Number(opts.movetime) || DEFAULT_MOVETIME));
       const position = moves && moves.length
@@ -1041,20 +1083,21 @@
         : `position sfen ${startSfen}`;
       this.send(position);
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          if (this.current) this.current = null;
-          this.send('stop');
-          reject(Object.assign(new Error('引擎分析超时'), { code: 'ENGINE_TIMEOUT' }));
+        const entry = { resolve, reject, timer: null, info: null };
+        entry.timer = setTimeout(() => {
+          if (this.current !== entry) return;
+          // 超时后旧引擎可能迟到吐出本次 bestmove；废弃会话，避免污染下一次分析
+          this._fail(Object.assign(new Error('引擎分析超时'), { code: 'ENGINE_TIMEOUT' }));
         }, Math.max(2000, movetime * 5 + 2000));
-        this.current = { resolve, reject, timer, info: null };
+        this.current = entry;
         this.send(`go depth ${depth} movetime ${movetime}`);
       });
     }
 
     destroy() {
       this.dead = true;
-      try { if (this.worker) { this.worker.postMessage({ cmd: 'quit' }); this.worker.terminate(); } } catch (_) {}
-      this.worker = null;
+      this._releaseWorker();
+      this._rejectPending(cancelledError());
     }
   }
 
@@ -1065,27 +1108,37 @@
     if (moves.length > MAX_PLIES) {
       throw Object.assign(new Error(`棋谱超过 ${MAX_PLIES} 手，暂不分析`), { code: 'RECORD_TOO_LONG' });
     }
+    const signal = opts && opts.signal;
+    const aborted = () => !!(signal && signal.aborted);
+    if (aborted()) throw cancelledError('分析已取消');
     const cached = loadCached(recordId);
     if (cached && !opts.force) return cached;
     const session = new EngineSession();
+    const onAbort = () => { session.destroy(); };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     try {
       await session.start();
+      if (aborted()) throw cancelledError('分析已取消');
       // 必须用 usi：走法和局面都是将棋记法，uci 模式下引擎会**静默忽略**它们，只分析开局
       const usiok = session.waitLine((l) => l === 'usiok', 8000);
       session.send('usi');
       await usiok;
+      if (aborted()) throw cancelledError('分析已取消');
       session.send('setoption name UCI_Variant value shogi');
       const readyok = session.waitLine((l) => l === 'readyok', 8000);
       session.send('isready');
       await readyok;
+      if (aborted()) throw cancelledError('分析已取消');
 
       const startSfen = record.startSfen || DEFAULT_SFEN;
       const positions = [];
       for (let ply = 0; ply <= moves.length; ply += 1) {
+        if (aborted()) throw cancelledError('分析已取消');
         const r = await session.analyzePosition(startSfen, moves.slice(0, ply), {
           depth: opts.depth || DEFAULT_DEPTH,
           movetime: opts.movetime || DEFAULT_MOVETIME,
         });
+        if (aborted()) throw cancelledError('分析已取消');
         const side = ply % 2 === 0 ? 'b' : 'w';
         const score = r.info && r.info.score ? r.info.score : null;
         positions.push({
@@ -1098,6 +1151,7 @@
         });
         if (typeof opts.onProgress === 'function') opts.onProgress(ply + 1, moves.length + 1);
       }
+      if (aborted()) throw cancelledError('分析已取消');
       const data = {
         recordId,
         engine: 'Fairy-Stockfish WASM',
@@ -1110,6 +1164,7 @@
       saveCached(recordId, data);
       return data;
     } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
       session.destroy();
     }
   }
@@ -2425,12 +2480,23 @@
    * ⚠️ 2026-10-08：带上会话令牌 —— 登录玩家返回**装备的**三首（默认自带），
    * 游客走系统默认轨。
    */
-  function initFromServer() {
-    let token = null;
+  let serverInitSeq = 0; // 身份/重拉序号：迟到的旧响应不得覆盖当前身份的 BGM、图集、棋盘纹理与读秒音
+
+  function currentAccountToken() {
     try {
       const g = JSON.parse(localStorage.getItem('tdshogi_guest') || 'null');
-      if (g && g.id && String(g.id).includes('.')) token = g.id;
+      if (g && g.id && String(g.id).includes('.')) return String(g.id);
     } catch (_) { /* ignore */ }
+    return null;
+  }
+
+  function initFromServer() {
+    const token = currentAccountToken();
+    const request = ++serverInitSeq;
+    // 记录发起时的权威装扮版本：若期间已有更新的快照/换装，只应用 BGM 三轨，
+    // 不让旧响应用旧图集/棋盘纹理/读秒音覆盖新快照（同账号同样适用）。
+    const appearanceVersion = global.ProfileItems && typeof global.ProfileItems.getAppearanceVersion === 'function'
+      ? global.ProfileItems.getAppearanceVersion() : null;
 
     const applyRoles = (roles) => {
       if (!roles || typeof roles !== 'object') return;
@@ -2462,9 +2528,15 @@
       fetch('/api/items/bgm-roles', opts)
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
+          // 身份已切换 / 已有更新的重拉请求 → 整个旧响应丢弃（不写 BGM 三轨与装扮全局）
+          if (request !== serverInitSeq || token !== currentAccountToken()) return;
           if (!d || !d.ok) return;
           applyRoles(d.roles);
-          if (d.appearance) applyAppearance(d.appearance);
+          const nowVersion = global.ProfileItems && typeof global.ProfileItems.getAppearanceVersion === 'function'
+            ? global.ProfileItems.getAppearanceVersion() : null;
+          if (d.appearance && (appearanceVersion === null || nowVersion === appearanceVersion)) {
+            applyAppearance(d.appearance);
+          }
         })
         .catch(() => {});
     } catch (_) { /* 无 fetch：保持默认 */ }
@@ -3312,6 +3384,10 @@
       上一步高亮: 'Highlight last move',
       行棋音效: 'Move sounds',
       触屏拖拽走子: 'Drag to move (touch)',
+      打击风格: 'Impact style',
+      '经典·碎金': 'Classic · Gold dust',
+      '卡通·星爆': 'Cartoon · Star burst',
+      '二次元·流光': 'Anime · Flowing light',
       棋子图集: 'Piece set',
       金輝: 'Kinki',
       凌雲: 'Ryoko',
@@ -4304,6 +4380,10 @@
       上一步高亮: '直前の手を強調',
       行棋音效: '着手音',
       触屏拖拽走子: 'タッチで駒を動かす',
+      打击风格: '打撃スタイル',
+      '经典·碎金': 'クラシック・金砂',
+      '卡通·星爆': 'カートゥーン・星爆',
+      '二次元·流光': 'アニメ・流光',
       棋子图集: '駒のデザイン',
       金輝: '金輝',
       凌雲: '凌雲',
@@ -6733,26 +6813,30 @@
 /**
  * pieces.js — 棋子图片素材配置与渲染
  *
- * 使用你提供的自定义木棋子图集（kinki.png / ryoko.png）。
- * 每张图为 512×256、4 行 × 8 列网格，每格 64×64。
+ * 内置五套木棋子图集（/pieces/kinki.png、ryoko.png、minase.png、kaisei.png、yuji.png）：
+ * 每张图为 1024×512、4 行 × 8 列网格，每格 128×128（kinki 锦旗 / ryoko 菱湖 / minase 水无濑
+ * 为高清双字；kaisei 解星特明 / yuji 佑字肃 为高清单字；row 1 成駒为朱红）。
+ * 旧版上传图集（如 512×256、每格 64×64）仍兼容：渲染只依赖 8 列与显示尺寸的等比缩放，
+ * 不读取图源像素尺寸，所以新旧图集的行列定位、翻转与绘制实际尺寸完全一致。
  *
- * 坐标布局（kinki.png / ryoko.png 通用）：
+ * 坐标布局（内置图集与旧上传通用）：
  *   row 0: 玉将 飛車 角行 金将 銀将 桂馬 香車 步兵  ← 先手未升变（正立）
  *   row 1: 玉将 龍王 龍馬 成金 成銀 成桂 成香 と   ← 先手成駒（正立）
  *   row 2: 玉将 飛車 角行 金将 銀将 桂馬 香車 步兵  ← 后手未升变（倒置）
  *   row 3: 玉将 龍王 龍馬 成金 成銀 成桂 成香 と   ← 后手成駒（倒置）
  *
- * 后手棋子整体旋转 180°（沿用 v1.1 设计；方向区分先手/后手）。
+ * 绘制沿用现有行为：只取 row 0/1 的正立字，后手棋子整体旋转 180°（方向区分先手/后手）；
+ * row 2/3 保留在图集布局中但不参与定位，不改动行列映射与翻转。
  *
  * 如果你提供的图集 cell 排列与此不一致，请直接调整下面的 PIECE_ATLAS 即可。
  */
 (function () {
   'use strict';
 
-  const CELL = 64;                 // 每格像素（512/8=64, 256/4=64）
+  const CELL = 128;                // 内置高清图集每格像素（1024/8=128, 512/4=128）；旧 512×256 上传为 64，按 size 等比缩放
   const COLS = 8;
-  const ATLAS_DEFAULT = 'pieces/kinki.png';   // 默认先手（金棋楷书）
-  const ATLAS_ALT = 'pieces/ryoko.png';        // 备用字体风格
+  const ATLAS_DEFAULT = 'pieces/kinki.png';   // 默认回退（锦旗双字；未装备时使用）
+  const ATLAS_ALT = 'pieces/ryoko.png';       // 兼容旧调用方保留（菱湖双字）
 
   /**
    * 棋子素材集：kind → { row, col, promoted }
@@ -6782,7 +6866,7 @@
 
   /**
    * kind → 素材 row/col。
-   * kinki.png / ryoko.png 的 row 0/1（先手未升变/成駒）是正立字。
+   * 所有内置图集与旧上传的 row 0/1（通用未升变/成駒）是正立字，行列表与旧版一致。
    * 后手棋子统一用 row 0/1 的正立字，通过 transform:rotate(180) 决定方向（viewpoint）。
    * @param {string} kind
    * @param {boolean} promoted
@@ -6799,6 +6883,8 @@
    *
    * 缩放逻辑：背景图按显示尺寸等比缩放（background-size 宽 = 8×size），
    * position 偏移同样用 size 步长 → 每个显示格子恰好完整呈现一枚棋子且居中。
+   * 因为宽高按 8×4 的比例随 size 计算，1024×512（128px 格）与旧 512×256（64px 格）
+   * 上传图集显示出来的实际尺寸相同；改分辨率无需改 size、行列或翻转。
    * （旧实现 background-size 用原始 512px + 64px 偏移，而 div 只有 44-56px，
    *   导致棋子只显示左上部分、看起来偏离格心。）
    *
@@ -7232,7 +7318,8 @@
 /**
  * board.js — 棋子渲染 + 棋盘渲染 + 走子交互
  *
- * 棋子：使用你自定义的木棋子图集（pieces/kinki.png 或 pieces/ryoko.png）。
+ * 棋子：使用木棋子图集（内置 /pieces/kinki.png、ryoko.png、minase.png、kaisei.png、yuji.png，
+ *       或后台/旧版上传的 8×4 图集；图源分辨率不影响绘制实际尺寸）。
  *  - 两方棋子用同一张图集（统一字体/风格）
  *  - 先手/后手以方向区分（后手旋转 180°）
  *  - 升变使用图集中对应的成駒 cell
@@ -7262,6 +7349,8 @@
   /**
    * 当前棋子图集路径。
    * 优先级：外部显式覆盖（window.PIECE_ATLAS_DEFAULT，由装扮装备写入）> 默认 kinki。
+   * 五套内置图集与后台上传都走这一入口：棋盘、持驹、自由摆放/拖拽幽灵与复盘共用同一图集，
+   * 未装备或外观失效时回退到基础 kinki。
    * ⚠️ 2026-10-08：棋子图集从设置迁入装扮 —— 装备 pieces 道具后由 profile/init 写入
    * `window.PIECE_ATLAS_DEFAULT`，不再读 Settings.atlas。
    */
@@ -7512,6 +7601,8 @@
     const name = String(piece.piece || piece);
     return CAPTURE_LEVEL[name] || 1;
   }
+
+  const IMPACT_STYLES = ['classic', 'cartoon', 'anime'];
 
   /** 当前动效档位：off（关闭/减少动态）/ lite（少量 DOM 层）/ full（完整 DOM 层） */
   function motionTier() {
@@ -7940,6 +8031,11 @@
       const tier = motionTier();
       if (tier === 'off' || !this.boardEl) return;          // 关闭动效 / 减少动态：仍保留事件与声音
       const rich = tier === 'full';
+      // 打击风格与质量在每手结算时落到棋盘节点上，供 impact.css 选择；设置变化不重播当前手
+      const stylePref = global.Settings && typeof global.Settings.get === 'function'
+        ? global.Settings.get('impactStyle') : 'classic';
+      this.boardEl.setAttribute('data-impact-style', IMPACT_STYLES.indexOf(stylePref) >= 0 ? stylePref : 'classic');
+      this.boardEl.setAttribute('data-impact-quality', rich ? 'full' : 'lite');
       const d = pending.d;
       const viewpoint = this.viewpoint || pending.viewpoint || 'b';
       const flip = viewpoint === 'w';
@@ -9470,9 +9566,10 @@
  * 定位：
  *  - 受服务端 `FEATURE_ANIME` 开关控制；关闭时全部回退为传统道场（零侵入）。
  *  - 角色来源：由服务端 `GET /api/characters` 下发（含所有已上架角色、免费/已购持有态、钱包与装备态）；
- *    本地保留小春 / 雾岛 凛作为首屏即时兜底，避免未加载完成前闪烁。
- *  - 游客与所有用户默认持有免费角色（小春、雾岛 凛）；登录用户装备角色会同步落盘到服务端
- *    `POST /api/items/equip`（slot='character'），购买新角色走 `POST /api/items/buy`。
+ *    本地保留小春 / 雾岛 凛作为首屏即时兜底，避免未加载完成前闪烁；同步完成后五名内置角色全部可选。
+ *  - 五名内置角色对所有游客与注册用户免费，可直接装备；游客偏好留在本机，登录用户装备角色
+ *    会同步落盘到服务端 `POST /api/items/equip`（slot='character'）。管理员另行上架的外置付费角色
+ *    仍走 `POST /api/items/buy`。
  */
 (function (global) {
   'use strict';
@@ -9500,7 +9597,7 @@
           '将棋的魅力就在于「打入」——哪怕陷入劣势，一枚持驹也可能逆转全局！',
           '如果觉得步调太急，深呼吸一下再落子，好棋往往藏在冷静的思考里。',
           '夕阳洒在榧木棋盘上的时候，道场里格外安静呢……随时准备开局吧！',
-          '可以在「角色寮」切换或解锁更多陪伴角色哦。',
+          '可以在「角色寮」自由切换喜欢的陪伴角色哦。',
         ],
         lines: {
           check: '王手！请小心应对哦！',
@@ -14961,8 +15058,10 @@
   // 棋盘 / 棋子皮肤属性（2026-12-27）
   //
   // 约定：`html[data-board-skin="kaya|sumi|<物品 skin 键>"]`、
-  //       `html[data-piece-skin="kinki|ryoko|<物品 skin 键>"]`；
+  //       `html[data-piece-skin="kinki|ryoko|minase|kaisei|yuji|<物品 skin 键>"]`；
   //       未装备 / 卸下 / 失效时**移除属性**（不写空串），CSS 回退基础样式。
+  //       五套内置棋子由 skins.css 按属性强制图源；旧上传/外置项（item-*）无对应规则，
+  //       由棋子内联图源回退。缩略图带 .shop-piece-cell，始终不跟随当前装备皮肤。
   // 皮肤键来自服务端 appearance / 快照的 `skin` 字段，前端不自行发明业务规则；
   // 启动时由本模块兜底拉一次 `/api/items/bgm-roles`，保证任意页面刷新后也生效
   // （实时换装由 applyAppearanceFromEquipped 写入，不依赖重新加载）。
@@ -15038,17 +15137,39 @@
     return null;
   }
 
+  // ---- 模块级异步代次（跨页面 / 跨挂载共享） ----
+  // identityEpoch: 身份切换或清空时递增，旧身份的任何外观响应都失效
+  // appearanceSeq: 兜底外观请求的序号；更新的快照/外观写入会递增它，让旧兜底响应作废
+  // appearanceRevision: 权威装扮版本（身份清空、换装确认、快照应用），
+  // 供 profile.js 丢弃过期资料响应，也供 Sound.initFromServer 防止旧图集覆盖新快照
+  let identityEpoch = 0;
+  let appearanceSeq = 0;
+  let appearanceRevision = 0;
+  let itemsMountSeq = 0;
+
+  function getAppearanceVersion() {
+    return appearanceRevision;
+  }
+
   /** 页面加载兜底：拉一次当前外观并写入皮肤属性（失败静默，保留现有属性）。 */
   function bootSkinAttributes() {
     if (typeof global.fetch !== 'function') return;
     const token = currentAccountToken();
+    const epoch = identityEpoch;
+    const seq = appearanceSeq;
     const headers = { Accept: 'application/json' };
     if (token) headers['x-account-token'] = token;
     try {
       global.fetch('/api/items/bgm-roles', { headers, credentials: 'same-origin' })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
-          if (token === currentAccountToken() && d && d.ok && d.appearance) applySkinAppearance(d.appearance);
+          // 旧身份 / 已被更新的快照或兜底写入超越 → 丢弃
+          if (epoch !== identityEpoch || seq !== appearanceSeq) return;
+          if (token !== currentAccountToken()) return;
+          if (d && d.ok && d.appearance) {
+            appearanceSeq += 1;
+            applySkinAppearance(d.appearance);
+          }
         })
         .catch(() => {});
     } catch (_) { /* 离线 / 老浏览器 */ }
@@ -15060,6 +15181,9 @@
    *  - 再按 localStorage 里的当前身份重新拉服务端外观（游客得到 null → 保持已清除）。
    */
   function refreshSkinAppearance() {
+    identityEpoch += 1;
+    appearanceSeq += 1;
+    appearanceRevision += 1;
     global.PIECE_ATLAS_DEFAULT = 'pieces/kinki.png';
     if (global.Anime) global.Anime.syncRoster();
     writeSkinAttr('data-board-skin', '');
@@ -15099,7 +15223,8 @@
       // - 仅登录账号可用：游客（guest.id 不含 '.'）只显示引导、**不发任何请求**。
       // - 渲染遵循「服务端下发为准」：目录/拥有/装备/钱包全部来自 `GET /api/items`，
       //   前端不另抄一份规则（槽位顺序与 src/items/catalog.js 的 SLOTS 对齐）。
-      // - 所有写操作（装备/购买/兑换）成功后用**返回数据局部刷新**并 toast；
+      // - 所有写操作（装备/购买/兑换）成功后重拉最新权威快照并 toast（购买/兑换可先用返回数据乐观刷新）；
+      //   旧身份、旧挂载、旧快照与迟到确认一律丢弃，不写界面也不拿新身份继续请求；
       //   失败（含 401）在卡片内的 `#itemsMsg` 显示可见提示，绝不静默。
       // 说明：本段自包含，不改动本页既有逻辑；放在 `setupViewMode()` 之前，
       // 并在只读视图（看别人的个人页）自行隐藏整卡。
@@ -15109,8 +15234,12 @@
       function initItemsCard() {
         const card = $('itemsCard');
         if (!card) return;
+        // 每次挂载/重挂递增；旧挂载即使在 DOM 重建后也不能再写界面
+        const mountId = ++itemsMountSeq;
         // 只读视图：我的装扮与「被查看者」无关 → 整卡隐藏
         if (!ctx.isSelf) { card.style.display = 'none'; return; }
+        let alive = true;
+        td.push(() => { alive = false; });
 
         const SLOT_LABELS = {
           character: '角色',
@@ -15133,6 +15262,7 @@
         let snap = { wallet: { coin: 0 }, owned: [], equipped: {}, catalog: [] };
         let catFilter = 'all';
         let searchQ = '';
+        let snapshotSeq = 0;      // 最新快照请求序号：后发起者胜，旧快照与迟到确认都不能覆盖它
 
         const isOwned = (id) => (snap.owned || []).indexOf(id) >= 0;
         const catById = (id) => (snap.catalog || []).find((c) => c.id === id) || null;
@@ -15143,6 +15273,9 @@
           // ⚠️ 2026-11-18：槽位缩略图必须限尺寸（thumb），否则大头像/立绘按原图尺寸
           // 渲染会把装备栏撑大；商城卡片不传 thumb，仍由 .shop-card-art CSS 约束。
           // ⚠️ 2026-10-08：棋子图集商品只显示**一枚**棋子（玉将 cell），不铺整张图集
+          // 坐标 0 0 即 8×4 图集的左上角玉将；background-size 随 size 等比缩放，
+          // 1024×512 内置高清图集与旧 512×256 上传都完整显示一格。带 .shop-piece-cell
+          // 是为了让 skins.css 的内置图集规则跳过缩略图，保证各商品预览互不串图。
           if (it.type === 'pieces' && a.kind === 'image' && a.value) {
             const size = thumb || 64;
             return `<div class="piece-img shop-piece-cell" style="width:${size}px;height:${size}px;`
@@ -15291,11 +15424,37 @@
         // ---- 接口操作（成功后局部刷新 + toast；失败可见提示） ----
         const token = () => sessionToken();
 
+        /** 捕获一次异步操作的上下文：挂载、当前身份、会话令牌、外观代次。 */
+        function captureRequest() {
+          return {
+            mountId,
+            identity: ctx.guest ? ctx.guest.id : null,
+            token: token(),
+            epoch: identityEpoch,
+          };
+        }
+
+        /** 该上下文是否仍是当前页面/身份/挂载（任一变化则旧回调完全失效，不写界面、不再请求）。 */
+        function isCurrent(req) {
+          return alive
+            && req.mountId === itemsMountSeq
+            && req.epoch === identityEpoch
+            && req.identity === (ctx.guest ? ctx.guest.id : null)
+            && req.token === token();
+        }
+
         async function loadSnapshot() {
+          const req = captureRequest();
+          if (!isCurrent(req)) return 'stale';
+          const seq = ++snapshotSeq;
           try {
-            const data = await global.ApiUtils.get('/api/items', { accountToken: token() });
-            if (!data || !data.ok) { note((data && data.error) || '道具数据加载失败', true); return; }
-            if (!$('itemsCoin')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
+            const data = await global.ApiUtils.get('/api/items', { accountToken: req.token });
+            // 旧身份 / 旧挂载 / 已被后发起的快照超越 / DOM 已销毁 → 丢弃
+            if (!isCurrent(req) || seq !== snapshotSeq || !$('itemsCoin')) return 'stale';
+            if (!data || !data.ok) {
+              note((data && data.error) || '道具数据加载失败', true);
+              return 'failed';
+            }
             snap = {
               wallet: data.wallet || { coin: 0 },
               owned: data.owned || [],
@@ -15303,32 +15462,54 @@
               catalog: data.catalog || [],
             };
             note(''); // 成功后收起提示
+            // 快照是当前身份的权威装扮：让更早发出的兜底外观响应失效
+            appearanceSeq += 1;
+            appearanceRevision += 1;
             applyAppearanceFromEquipped();
             render();
+            return 'applied';
           } catch (e) {
+            if (!isCurrent(req) || seq !== snapshotSeq || !$('itemsCoin')) return 'stale';
             // ⚠️ `ApiUtils.get` 失败只抛 `HTTP <status>`（不像 post 会带服务端 {error}）→
             // 401 补一句可读文案；其它失败同样可见，不静默。
             const msg = (e && e.message) || '';
             note('道具加载失败：' + (/401/.test(msg) ? '登录状态已失效，请重新登录' : (msg || '请稍后重试')), true);
+            return 'failed';
           }
         }
 
         async function doEquip(slot, itemId) {
+          const req = captureRequest();
+          if (!isCurrent(req)) return;
           try {
-            const res = await global.ApiUtils.post('/api/items/equip', { token: token(), slot, itemId });
+            const res = await global.ApiUtils.post('/api/items/equip', { token: req.token, slot, itemId });
+            if (!isCurrent(req)) return; // 旧身份 / 旧挂载的延迟确认：不写界面、不触发后续请求
             if (res && res.ok) {
+              // 换装已在服务端生效：让更早的兜底外观与旧资料响应立即失效
+              appearanceSeq += 1;
+              appearanceRevision += 1;
               // ⚠️ 2026-10-08 修复：res.equipped 是原始 store 数据（不含 DEFAULT_EQUIP 回落），
               // 直接覆盖会丢掉默认装备 → 改用 loadSnapshot 重刷完整快照。
-              await loadSnapshot();
-              if (slot === 'character' && global.Anime) await global.Anime.syncRoster();
+              const outcome = await loadSnapshot();
+              if (!isCurrent(req)) return;
+              // 角色 / BGM 是服务端已确认的独立副作用：即使本操作触发的快照被更新的快照取代，
+              // 只要仍是当前身份/挂载就必须同步，不能因迟到确认而遗漏。
+              if (slot === 'character' && global.Anime) {
+                await global.Anime.syncRoster();
+                if (!isCurrent(req)) return;
+              }
               if (slot.indexOf('bgm-') === 0 && window.Sound && window.Sound.initFromServer) {
                 window.Sound.initFromServer();
+                if (!isCurrent(req)) return;
               }
-              toast(itemId === null ? '已卸下装扮' : '已更新装备');
+              if (outcome !== 'stale') toast(itemId === null ? '已卸下装扮' : '已更新装备');
             } else {
               note((res && res.error) || '装备失败', true);
             }
-          } catch (e) { note('装备失败：' + ((e && e.message) || '请稍后重试'), true); }
+          } catch (e) {
+            if (!isCurrent(req)) return;
+            note('装备失败：' + ((e && e.message) || '请稍后重试'), true);
+          }
         }
 
         /**
@@ -15336,6 +15517,8 @@
          * ⚠️ `window.PIECE_ATLAS_DEFAULT` 是**棋盘栈共享的装扮配置**（board.js / pieces.js /
          * sound.js 都读写它），不是本页句柄——保留跨页生效，**不在 unmount 清理**
          * （清了会导致离开个人页后棋子皮肤丢失）。
+         * 五套内置图集（kinki/ryoko/minase/kaisei/yuji）与后台上传都直接把 asset.value
+         * 写入该全局；未装备/失效时回退基础 kinki，旧上传继续由内联图源渲染。
          */
         function applyAppearanceFromEquipped() {
           const eq = snap.equipped || {};
@@ -15348,7 +15531,7 @@
           writeSkinAttr('data-piece-skin', itemSkinToken(pieces));
           // 个人名片背景：实时换到个人页身份卡（卸下时清除，回到普通名片）
           writeNamecard(namecard && namecard.asset && namecard.asset.kind === 'image' ? namecard.asset.value : null);
-          // 未装备 → 回到游戏基础图集（不是商品默认装扮）
+          // 未装备 → 回到游戏基础图集（不是商品默认装扮）；五套内置皮肤走各自 /pieces/<skin>.png
           window.PIECE_ATLAS_DEFAULT = (pieces && pieces.asset && pieces.asset.value) || 'pieces/kinki.png';
           // 棋盘纹理：与 Sound 启动时同一入口（CSS 变量），棋盘已渲染也会即时换肤
           if (window.Sound && window.Sound.setBoardSkin) {
@@ -15413,37 +15596,61 @@
         td.push(stopPreview);
 
         async function doBuy(itemId) {
+          const req = captureRequest();
+          if (!isCurrent(req)) return;
+          const snapAtStart = snapshotSeq;
           const it = catById(itemId);
           try {
-            const res = await global.ApiUtils.post('/api/items/buy', { token: token(), itemId });
+            const res = await global.ApiUtils.post('/api/items/buy', { token: req.token, itemId });
+            if (!isCurrent(req)) return;
             if (res && res.ok) {
-              if (res.wallet) snap.wallet = res.wallet; // 局部刷新：钱包
-              if (res.owned) snap.owned = res.owned;    // 局部刷新：拥有清单
-              render();
-              toast(`已购买「${it ? it.name : itemId}」`);
+              // 等待期间已发起更新的快照：旧确认不再回写旧钱包/拥有态，只让权威快照合并结果
+              if (snapshotSeq === snapAtStart) {
+                if (res.wallet) snap.wallet = res.wallet; // 乐观刷新：钱包
+                if (res.owned) snap.owned = res.owned;    // 乐观刷新：拥有清单
+                note('');
+                render();
+                toast(`已购买「${it ? it.name : itemId}」`);
+              }
+              await loadSnapshot();
             } else {
               note((res && res.error) || '购买失败', true);
             }
-          } catch (e) { note('购买失败：' + ((e && e.message) || '请稍后重试'), true); }
+          } catch (e) {
+            if (!isCurrent(req)) return;
+            note('购买失败：' + ((e && e.message) || '请稍后重试'), true);
+          }
         }
 
         async function doRedeem() {
           const input = el('itemsCode');
-          const code = (input.value || '').trim();
+          const code = ((input && input.value) || '').trim();
+          const req = captureRequest();
+          if (!isCurrent(req)) return;
           if (!code) { note('请输入兑换码', true); return; }
+          const snapAtStart = snapshotSeq;
           try {
-            const res = await global.ApiUtils.post('/api/items/redeem', { token: token(), code });
+            const res = await global.ApiUtils.post('/api/items/redeem', { token: req.token, code });
+            if (!isCurrent(req)) return;
             if (res && res.ok) {
-              if (res.wallet) snap.wallet = res.wallet;
-              if (res.owned) snap.owned = res.owned;
-              input.value = '';
-              render();
-              toast('兑换成功');
-              note('兑换成功', false);
+              // 只清掉本次提交的那串码；若用户已在等待期间改了输入或换了身份，保留新输入
+              if (input && input.value.trim() === code) input.value = '';
+              if (snapshotSeq === snapAtStart) {
+                if (res.wallet) snap.wallet = res.wallet;
+                if (res.owned) snap.owned = res.owned;
+                render();
+                toast('兑换成功');
+                note('兑换成功', false);
+              }
+              const outcome = await loadSnapshot();
+              if (outcome === 'applied' && isCurrent(req)) note('兑换成功', false);
             } else {
               note((res && res.error) || '兑换失败', true);
             }
-          } catch (e) { note('兑换失败：' + ((e && e.message) || '请稍后重试'), true); }
+          } catch (e) {
+            if (!isCurrent(req)) return;
+            note('兑换失败：' + ((e && e.message) || '请稍后重试'), true);
+          }
         }
 
         // ---- 事件委托（列表可整体重渲染也不丢监听） ----
@@ -15508,7 +15715,7 @@
 
   global.ProfileItems = {
     init, applySkinAppearance, itemSkinToken, writeSkinAttr, writeNamecard,
-    refreshSkinAppearance,
+    refreshSkinAppearance, getAppearanceVersion,
   };
 
   // 放在脚本末尾：bundle 在 </body> 前加载，DOM 已就绪；页面刷新后无需进入个人页也生效。
@@ -15848,6 +16055,11 @@
     mount(container, params) {
       this._teardown = [];
       const td = this._teardown;
+      // 挂载代次：重挂 / 卸载后，旧挂载的异步回调即使拿到了同一批 DOM id 也不得写界面
+      const mountGen = (View._mountGen = (View._mountGen || 0) + 1);
+      let alive = true;
+      const isAlive = () => alive && mountGen === View._mountGen;
+      td.push(() => { alive = false; });
       params = params || {};
       let guest = global.NAV.getGuest();  // 铁律1：替代原 NAV.renderNav('profile')（导航由外壳渲染）
       const api = global.API;             // 铁律2：不再 api.connect（外壳持有唯一 WS）
@@ -15937,8 +16149,11 @@
 
       // ---- 我的资料（PLAN §F：手机号私密/棋风/注册日期） ----
       async function loadMyProfile() {
+        const reqIdentity = guest.id;
+        const reqToken = sessionToken();
         try {
-          const data = await global.ApiUtils.get('/api/account/profile', { accountToken: sessionToken() });
+          const data = await global.ApiUtils.get('/api/account/profile', { accountToken: reqToken });
+          if (!isAlive() || guest.id !== reqIdentity || sessionToken() !== reqToken) return;
           const a = data.account;
           if (!a) return;
           if (!$('editPhone')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
@@ -16298,10 +16513,15 @@
 
       // 加载个人数据（账号令牌 → 解析账号 id 查询）
       async function loadProfile() {
+        const reqIdentity = guest.id;
+        const reqSelf = isSelf;
+        // 记录发起时的权威装扮版本：期间若有更新的快照/换装/名片写入，旧资料响应不能再改名片
+        const appearanceVersion = global.ProfileItems && typeof global.ProfileItems.getAppearanceVersion === 'function'
+          ? global.ProfileItems.getAppearanceVersion() : null;
         try {
           const data = await global.ApiUtils.get(`/api/profile?player=${encodeURIComponent(viewedId)}`);
+          if (!isAlive() || guest.id !== reqIdentity || isSelf !== reqSelf || !$('pRating')) return;
           const p = data.profile;
-          if (!$('pRating')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
           $('pRating').textContent = p.rating;
           // 站内段位（ranks.js）：徽章 + 定级进度 / 距下一段位所需 ELO
           if (global.RankUI && typeof global.RankUI.renderProfileRank === 'function') {
@@ -16340,9 +16560,16 @@
           renderEloChart(p.history || []);
           renderRecords(data.records || []);
           renderHonors(data.honors);
-          // 个人名片背景（独立装扮槽 namecard）：本人与他人视图都用服务端下发的 URL 实际渲染
+          // 个人名片背景（独立装扮槽 namecard）：
+          // - 他人视图读被查看者的公开资料（本页不挂装扮卡，没有其他写入源）
+          // - 本人视图的装扮由 ProfileItems 快照/换装独占；资料响应若晚于最新装扮则丢弃
+          //   （初始装扮快照未到/失败时仍保留用资料兜底的能力）
           if (global.ProfileItems && typeof global.ProfileItems.writeNamecard === 'function') {
-            global.ProfileItems.writeNamecard(data.namecard);
+            const nowVersion = typeof global.ProfileItems.getAppearanceVersion === 'function'
+              ? global.ProfileItems.getAppearanceVersion() : null;
+            if (!isSelf || appearanceVersion === null || nowVersion === appearanceVersion) {
+              global.ProfileItems.writeNamecard(data.namecard);
+            }
           }
           if (!isSelf) {
             // 看别人时，头部显示的必须是被查看者的名字（页面初始渲染的是"我"的名字）
@@ -16573,6 +16800,8 @@
     },
 
     unmount() {
+      // 递增挂载代次：任何尚未返回的本页异步回调都失效
+      View._mountGen = (View._mountGen || 0) + 1;
       // 子模块先拆：它们自己的 WS 订阅 / 元素监听由各自 destroy 清理
       const parts = global.ProfileParts || {};
       if (parts.Tabs && parts.Tabs.destroy) { try { parts.Tabs.destroy(); } catch (_) {} }
@@ -17564,8 +17793,22 @@
       let openId = null;
       let openInvite = '';
       let detailData = null;
+      let detailSeq = 0;
+      let listReq = 0;
       let allStudies = [];
       let filter = 'all';
+
+      /** 当前渲染中的详情视图快照（研究 id + 请求代次 + 数据对象）；旧表单一律不可操作。 */
+      function currentDetailView() {
+        if (!alive || !openId || !detailData) return null;
+        if (!detailData.study || detailData.study.id !== openId) return null;
+        return { id: openId, data: detailData, seq: detailSeq };
+      }
+
+      /** 是否仍停留在发起操作时的同一次详情视图（校验 id、请求代次与渲染数据对象）。 */
+      function isCurrentDetailView(view) {
+        return !!view && alive && openId === view.id && detailSeq === view.seq && detailData === view.data;
+      }
 
       // ---------------- 请求封装（身份放请求头，避免写进 URL/日志） ----------------
       function authHeaders(extra) {
@@ -17684,13 +17927,14 @@
           if ($('studyCreateRow')) $('studyCreateRow').hidden = false;
           if ($('studyGuest')) $('studyGuest').hidden = true;
         }
+        const req = ++listReq;
         try {
           const d = await apiGet('/api/studies');
-          if (!alive) return;
+          if (!alive || req !== listReq) return;
           allStudies = d.studies || [];
           renderList();
         } catch (e) {
-          if (alive) $('studyStudies').innerHTML = `<div class="fr-empty">${esc(e.message)}</div>`;
+          if (alive && req === listReq) $('studyStudies').innerHTML = `<div class="fr-empty">${esc(e.message)}</div>`;
         }
       }
 
@@ -17907,27 +18151,31 @@
 
       async function openStudy(id, invite) {
         if (!id) return;
+        const targetId = String(id);
         if (invite !== undefined) openInvite = String(invite || '');
-        if (!openId || openId !== id) detailData = null;
-        openId = id;
+        if (!openId || openId !== targetId) {
+          detailData = null;
+        }
+        openId = targetId;
+        const req = ++detailSeq;
         try {
           const q = openInvite ? `?invite=${encodeURIComponent(openInvite)}` : '';
-          const d = await apiGet(`/api/studies/${encodeURIComponent(id)}${q}`);
-          if (!alive) return;
-          openId = id;
+          const d = await apiGet(`/api/studies/${encodeURIComponent(targetId)}${q}`);
+          // 关闭 / 切换 / 同研究更新请求之后才返回的详情：过期响应不得重开或覆盖当前研究
+          if (!alive || req !== detailSeq || openId !== targetId) return;
           renderDetail(d);
           if (d.mine) {
             // owner 不需要把邀请码留在地址栏；轮换/复制都以详情返回的最新码为准。
             openInvite = '';
-            syncUrl(id, '');
+            syncUrl(targetId, '');
           } else {
-            syncUrl(id, openInvite);
+            syncUrl(targetId, openInvite);
           }
         } catch (e) {
-          if (!alive) return;
+          if (!alive || req !== detailSeq || openId !== targetId) return;
           renderDetailError(e.status === 403 ? tr('无权查看该研究（可能是私密研究，或邀请码已失效）。') : e.message);
           if (e.status === 403) {
-            if (openId) syncUrl(openId, '');
+            if (openId === targetId) syncUrl(targetId, '');
             // 私有邀请访问失败时不要把失效邀请码继续留在 URL 里
           }
         }
@@ -17937,12 +18185,20 @@
         if (!openId) return;
         await openStudy(openId, openInvite);
       }
-      async function refreshAll() {
+
+      /**
+       * 写操作完成后：刷新列表；仅当用户仍停留在被写研究时才刷新详情，
+       * 避免旧写结果把其他研究重新加载/覆盖成过期视图。
+       */
+      async function refreshAfterWrite(view) {
+        if (!alive) return;
         await loadStudies();
+        if (!isCurrentDetailView(view)) return;
         await refreshDetail();
       }
 
       function closeDetail() {
+        detailSeq += 1;
         openId = null;
         openInvite = '';
         detailData = null;
@@ -17958,27 +18214,33 @@
         if (!title) return toast(tr('请输入研究标题'));
         const description = ($('studyDescription') && $('studyDescription').value || '').trim();
         const visibility = ($('studyVisibility') && $('studyVisibility').value) || 'private';
+        const seqAtStart = detailSeq;
         try {
           const d = await apiSend('POST', '/api/studies', { title, description, visibility });
+          if (!alive) return;
           toast(tr('研究已创建'));
           if ($('studyTitle')) $('studyTitle').value = '';
           if ($('studyDescription')) $('studyDescription').value = '';
           await loadStudies();
+          // 创建期间用户已打开/切换/关闭其他研究：过期写结果不得抢占当前视图。
+          if (!alive || detailSeq !== seqAtStart) return;
           if (d.study && d.study.id) await openStudy(d.study.id, '');
-        } catch (e) { toast(e.message); }
+        } catch (e) { if (alive) toast(e.message); }
       }
 
       async function saveStudy() {
-        if (!openId || !detailData || !detailData.mine) return;
+        const view = currentDetailView();
+        if (!view || !detailData.mine) return;
+        const targetId = view.id;
         const title = ($('studyEditTitle') && $('studyEditTitle').value || '').trim();
         if (!title) return toast(tr('标题不能为空'));
         const description = ($('studyEditDescription') && $('studyEditDescription').value || '').trim();
         const visibility = ($('studyEditVisibility') && $('studyEditVisibility').value) || 'private';
         try {
-          await apiSend('PATCH', `/api/studies/${encodeURIComponent(openId)}`, { title, description, visibility });
-          toast(tr('研究已保存'));
-          await refreshAll();
-        } catch (e) { toast(e.message); }
+          await apiSend('PATCH', `/api/studies/${encodeURIComponent(targetId)}`, { title, description, visibility });
+          if (isCurrentDetailView(view)) toast(tr('研究已保存'));
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       async function deleteStudy(id) {
@@ -17986,25 +18248,31 @@
         if (!global.confirm(tr('确认删除这个研究？删除后条目、变着记录与评论一并移除，无法恢复。'))) return;
         try {
           await apiSend('DELETE', `/api/studies/${encodeURIComponent(id)}`);
+          if (!alive) return;
           toast(tr('研究已删除'));
           if (openId === id) closeDetail();
           await loadStudies();
-        } catch (e) { toast(e.message); }
+        } catch (e) { if (alive) toast(e.message); }
       }
 
       async function rotateInvite() {
-        if (!openId || !detailData || !detailData.mine) return;
+        const view = currentDetailView();
+        if (!view || !detailData.mine) return;
+        const targetId = view.id;
         if (!global.confirm(tr('轮换邀请码后，旧邀请链接将立即失效，确定继续？'))) return;
         try {
-          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/invite/rotate`, {});
-          toast(tr('邀请码已轮换，旧链接已失效'));
-          openInvite = '';
-          syncUrl(openId, '');
-          await refreshAll();
-        } catch (e) { toast(e.message); }
+          await apiSend('POST', `/api/studies/${encodeURIComponent(targetId)}/invite/rotate`, {});
+          if (isCurrentDetailView(view)) {
+            toast(tr('邀请码已轮换，旧链接已失效'));
+            openInvite = '';
+            syncUrl(targetId, '');
+          }
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       async function copyInviteLink() {
+        if (!currentDetailView()) return;
         const input = $('studyInviteLink');
         if (!input) return;
         const link = input.value || '';
@@ -18028,36 +18296,49 @@
       }
 
       async function addItem() {
-        if (!openId || !detailData || !detailData.canEdit) return;
+        const view = currentDetailView();
+        if (!view || !detailData.canEdit) return;
+        const targetId = view.id;
         const recordId = ($('studyRecordId') && $('studyRecordId').value || '').trim();
         if (!recordId) return toast(tr('请输入棋谱 ID'));
-        const plyRaw = ($('studyPly') && $('studyPly').value) || '0';
-        const ply = Math.max(0, Math.floor(Number(plyRaw) || 0));
+        const plyRaw = $('studyPly') && $('studyPly').value != null ? String($('studyPly').value).trim() : '';
+        let ply = 0;
+        if (plyRaw !== '') {
+          if (!/^\d+$/.test(plyRaw) || !Number.isSafeInteger(Number(plyRaw))) {
+            return toast(tr('手数必须是非负整数'));
+          }
+          ply = Number(plyRaw);
+        }
         const note = ($('studyNote') && $('studyNote').value) || '';
         try {
-          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/items`, { recordId, ply, note, invite: openInvite });
-          toast(tr('已收藏'));
-          await refreshAll();
+          await apiSend('POST', `/api/studies/${encodeURIComponent(targetId)}/items`, { recordId, ply, note, invite: openInvite });
+          if (isCurrentDetailView(view)) toast(tr('已收藏'));
+          await refreshAfterWrite(view);
         } catch (e) {
+          if (!isCurrentDetailView(view)) return;
           if (e.status === 403 && !detailData.mine) toast(tr('邀请码已失效或无权编辑该研究'));
           else toast(e.message);
         }
       }
 
       async function removeItem(recordId, ply) {
-        if (!openId || !recordId) return;
+        const view = currentDetailView();
+        if (!view || !recordId) return;
+        const targetId = view.id;
         if (!global.confirm(tr('确认移除这个条目？'))) return;
         try {
           const q = `?ply=${encodeURIComponent(Number(ply) || 0)}`;
-          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/items/${encodeURIComponent(recordId)}${q}`);
-          toast(tr('条目已移除'));
-          await refreshAll();
-        } catch (e) { toast(e.message); }
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(targetId)}/items/${encodeURIComponent(recordId)}${q}`);
+          if (isCurrentDetailView(view)) toast(tr('条目已移除'));
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       // 变着记录：失败时不重渲染，保留已输入的走法与备注，并在表单内提示原因。
       async function addVariation(form) {
-        if (!openId || !detailData || !detailData.canEdit || !form) return;
+        const view = currentDetailView();
+        if (!view || !detailData.canEdit || !form) return;
+        const targetId = view.id;
         const recordId = form.getAttribute('data-study-var-record') || '';
         const basePly = Number(form.getAttribute('data-study-var-ply')) || 0;
         const movesEl = form.querySelector('.study-var-moves-input');
@@ -18072,15 +18353,14 @@
         if (errEl) { errEl.textContent = ''; errEl.hidden = true; }
         if (!moves.trim()) return showError(tr('请输入变着走法（USI）'));
         try {
-          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/variations`, {
+          await apiSend('POST', `/api/studies/${encodeURIComponent(targetId)}/variations`, {
             recordId, basePly, moves, note, invite: openInvite,
           });
-          if (!alive) return;
-          toast(tr('变着记录已添加'));
-          await refreshDetail();
+          if (isCurrentDetailView(view)) toast(tr('变着记录已添加'));
+          await refreshAfterWrite(view);
         } catch (e) {
-          if (!alive) return;
-          const msg = (e.status === 403 && detailData && !detailData.mine)
+          if (!isCurrentDetailView(view)) return;
+          const msg = (e.status === 403 && !detailData.mine)
             ? tr('邀请码已失效或无权添加变着记录')
             : e.message;
           showError(msg);
@@ -18088,40 +18368,44 @@
       }
 
       async function removeVariation(variationId) {
-        if (!openId || !variationId) return;
+        const view = currentDetailView();
+        if (!view || !variationId) return;
+        const targetId = view.id;
         if (!global.confirm(tr('确认删除这条变着记录？'))) return;
         try {
-          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/variations/${encodeURIComponent(variationId)}`);
-          if (!alive) return;
-          toast(tr('变着记录已删除'));
-          await refreshDetail();
-        } catch (e) {
-          if (alive) toast(e.message);
-        }
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(targetId)}/variations/${encodeURIComponent(variationId)}`);
+          if (isCurrentDetailView(view)) toast(tr('变着记录已删除'));
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       async function addComment() {
-        if (!openId || !detailData || !detailData.canComment) return;
+        const view = currentDetailView();
+        if (!view || !detailData.canComment) return;
+        const targetId = view.id;
         const body = ($('studyCommentBody') && $('studyCommentBody').value || '').trim();
         if (!body) return toast(tr('评论内容不能为空'));
         try {
-          await apiSend('POST', `/api/studies/${encodeURIComponent(openId)}/comments`, { body, invite: openInvite });
-          toast(tr('评论已保存'));
-          await refreshDetail();
+          await apiSend('POST', `/api/studies/${encodeURIComponent(targetId)}/comments`, { body, invite: openInvite });
+          if (isCurrentDetailView(view)) toast(tr('评论已保存'));
+          await refreshAfterWrite(view);
         } catch (e) {
+          if (!isCurrentDetailView(view)) return;
           if (e.status === 403 && !detailData.mine) toast(tr('邀请码已失效或无权评论该研究'));
           else toast(e.message);
         }
       }
 
       async function removeComment(commentId) {
-        if (!openId || !commentId) return;
+        const view = currentDetailView();
+        if (!view || !commentId) return;
+        const targetId = view.id;
         if (!global.confirm(tr('删除这条评论？'))) return;
         try {
-          await apiSend('DELETE', `/api/studies/${encodeURIComponent(openId)}/comments/${encodeURIComponent(commentId)}`);
-          toast(tr('评论已删除'));
-          await refreshDetail();
-        } catch (e) { toast(e.message); }
+          await apiSend('DELETE', `/api/studies/${encodeURIComponent(targetId)}/comments/${encodeURIComponent(commentId)}`);
+          if (isCurrentDetailView(view)) toast(tr('评论已删除'));
+          await refreshAfterWrite(view);
+        } catch (e) { if (isCurrentDetailView(view)) toast(e.message); }
       }
 
       // ---------------- 事件委托（无 inline handler） ----------------
@@ -18147,7 +18431,14 @@
         const saveBtn = t.closest('[data-study-save]');
         if (saveBtn) return saveStudy();
         const delBtn = t.closest('[data-study-del]');
-        if (delBtn) return deleteStudy(delBtn.getAttribute('data-study-del'));
+        if (delBtn) {
+          // 列表行的删除始终可用；详情内的删除按钮仅在它仍属于当前渲染的详情时可点。
+          if (t.closest('#studyDetail')) {
+            const view = currentDetailView();
+            if (!view || view.id !== delBtn.getAttribute('data-study-del')) return;
+          }
+          return deleteStudy(delBtn.getAttribute('data-study-del'));
+        }
         const itemDel = t.closest('[data-study-item-del]');
         if (itemDel) return removeItem(itemDel.getAttribute('data-study-item-del'), itemDel.getAttribute('data-ply'));
         if (t.closest('#studyAddItem')) return addItem();
@@ -18529,6 +18820,10 @@
   /**
    * 创建按需启动的本地引擎宿主。同一实例顺序调用 bestMove（practice.js 用 busy 互斥，
    * 不会同时发起两个分析）。首次调用才下载/启动 worker，失败会清空会话可重试。
+   *
+   * cancel()：作废当前 bestMove（立即以 ENGINE_CANCELLED 拒绝）并销毁引擎会话；
+   * 宿主可继续复用（下一次 bestMove 重建会话）。destroy() 同 cancel()，用于页面卸载。
+   * 旧会话/旧调用迟到失败只清理自身，不能清掉或复用新会话。
    */
   function createEngine(globalObj) {
     const g = globalObj || (typeof window !== 'undefined' ? window : {});
@@ -18536,58 +18831,101 @@
     if (!AE || typeof AE.EngineSession !== 'function' || typeof AE.DEFAULT_SFEN !== 'string') {
       throw error('ENGINE_UNSUPPORTED', '当前浏览器不支持本地 AI 引擎');
     }
-    let session = null;
+    let session = null;   // 已完成握手、可复用的会话
+    let booting = null;   // 正在启动握手的会话（尚未就绪）
+    let active = null;    // 在途 bestMove：{ id, abort }
+    let seq = 0;
 
-    async function ensure() {
+    function cancelled() {
+      return error('ENGINE_CANCELLED', '本地 AI 已取消');
+    }
+
+    function dispose(s) {
+      if (!s) return;
+      try { s.destroy(); } catch (_) { /* 已销毁 */ }
+      if (session === s) session = null;
+      if (booting === s) booting = null;
+    }
+
+    async function ensure(aborted) {
       if (session && !session.dead) return session;
+      if (session) session = null;
       const s = new AE.EngineSession();
+      booting = s;
       try {
         await s.start();
+        if (aborted()) throw cancelled();
         const usiok = s.waitLine((l) => l === 'usiok', 8000);
         s.send('usi');
         await usiok;
+        if (aborted()) throw cancelled();
         s.send('setoption name UCI_Variant value shogi');
         const readyok = s.waitLine((l) => l === 'readyok', 8000);
         s.send('isready');
         await readyok;
+        if (aborted()) throw cancelled();
       } catch (e) {
-        try { s.destroy(); } catch (_) { /* 已销毁 */ }
+        dispose(s);
         throw e;
       }
+      if (booting === s) booting = null;
+      if (s.dead) throw error('ENGINE_UNAVAILABLE', '本地 AI 引擎不可用');
       session = s;
       return session;
     }
 
-    async function bestMove(moves, levelKey) {
+    function bestMove(moves, levelKey) {
       const lvl = levelFor(levelKey);
       const list = Array.isArray(moves) ? moves.slice() : [];
-      let s;
-      try {
-        s = await ensure();
-      } catch (e) {
-        session = null;
-        throw e;
+      if (active) {
+        // 同一 EngineSession 只能有一个分析；调用方应先 cancel() 或等待上一次结束
+        return Promise.reject(error('ENGINE_BUSY', '本地 AI 正在思考，请稍候'));
       }
-      let r;
-      try {
-        r = await s.analyzePosition(AE.DEFAULT_SFEN, list, { depth: lvl.depth, movetime: lvl.movetime });
-      } catch (e) {
-        if (s && s.dead) session = null;
-        throw e;
+      const id = ++seq;
+      let rejectGuard;
+      const guard = new Promise((_, reject) => { rejectGuard = reject; });
+      const aborted = () => id !== seq;
+      active = { id, abort() { rejectGuard(cancelled()); } };
+
+      const work = (async () => {
+        const s = await ensure(aborted);
+        if (aborted()) throw cancelled();
+        let r;
+        try {
+          r = await s.analyzePosition(AE.DEFAULT_SFEN, list, { depth: lvl.depth, movetime: lvl.movetime });
+        } catch (e) {
+          // 只清理仍是当前会话的死会话；旧调用迟到失败不能清掉新会话
+          if (s && s.dead && session === s) session = null;
+          throw e;
+        }
+        if (aborted()) throw cancelled();
+        const m = cleanBestmove(r && r.bestmove);
+        if (!m) throw error('ENGINE_NO_MOVE', '本地引擎没有返回合法着法');
+        return m;
+      })();
+      // cancel 后底层等待可能迟到才拒绝；这里吞掉自身 promise，避免出现未处理拒绝
+      work.catch(() => {});
+      return Promise.race([work, guard]).finally(() => {
+        if (active && active.id === id) active = null;
+      });
+    }
+
+    function cancel() {
+      seq += 1;
+      if (active) {
+        const current = active;
+        active = null;
+        try { current.abort(); } catch (_) { /* 已结束 */ }
       }
-      const m = cleanBestmove(r && r.bestmove);
-      if (!m) throw error('ENGINE_NO_MOVE', '本地引擎没有返回合法着法');
-      return m;
+      dispose(session);
+      dispose(booting);
     }
 
     function destroy() {
-      if (session) {
-        try { session.destroy(); } catch (_) { /* 已销毁 */ }
-        session = null;
-      }
+      cancel();
     }
 
-    return { bestMove, destroy };
+    return { bestMove, cancel, destroy };
   }
 
   return { LEVELS, levelFor, other, undoPointer, cleanBestmove, createEngine };
@@ -18801,7 +19139,7 @@
       let viewpoint = 'b';           // 当前视角方（翻转棋盘时切换）
       let board = null;              // ShogiBoard 实例
       let fb = null;                 // FreeBoard 实例
-      let busy = false;              // 有请求在途：冻结棋盘与操作按钮
+      let busy = false;              // 有异步工作在途：冻结棋盘；网络请求期间同时冻结操作，AI 作业可取消
       let pendingPromotion = null;   // { usiMove, usiPromote }
       let requestSeq = 0;            // 状态请求序号：旧响应不覆盖新状态
       const snapshots = new Map();   // moveCount → 服务端 state（悔棋/重开用）
@@ -18812,7 +19150,9 @@
       let aiTimer = null;
       let aiError = '';
       let aiRetryReady = false;
+      let aiJob = null;              // 在途 AI 走子/提示作业 { epoch }；非空时 busy 可被悔棋/重开/切换取消
       let engineHost = null;
+      const requestAborts = new Set(); // 在途网络请求的 AbortController，卸载时统一中止
 
       // ---------- 小工具 ----------
       function on(el, ev, fn) {
@@ -18840,22 +19180,66 @@
         if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
       }
 
+      /** 是否有不可取消的网络请求在途（加载/恢复/确认走法）；AI 思考与提示可由悔棋/重开/切换作废 */
+      function requestLocked() {
+        return busy && !aiJob;
+      }
+
+      /** 棋盘是否应接受落子：网络/AI 作业、升变未决、终局与 AI 回合都冻结 */
+      function canInteract() {
+        return alive && !busy && !pendingPromotion && !!state && !state.result
+          && (practiceMode !== 'ai' || state.turn === humanSide);
+      }
+
+      /** 单一出口同步 FreeBoard 交互态，避免各分支各写一套冻结条件 */
+      function syncInteraction() {
+        if (fb) fb.setInteractive(canInteract());
+      }
+
+      /** 开始一项 AI 走子/提示作业；完成时只允许该 epoch 的作业释放 busy */
+      function beginAiJob(epoch) {
+        aiJob = { epoch };
+        busy = true;
+        syncInteraction();
+      }
+
+      /** 结束当前 AI 作业并释放 busy；已取消/过期的作业不触碰后续状态 */
+      function endAiJob(epoch) {
+        if (!aiJob || aiJob.epoch !== epoch) return false;
+        aiJob = null;
+        busy = false;
+        return true;
+      }
+
+      /** 作废并中止在途 AI 思考/提示，清理延迟定时器与失败重试态；不触碰局面与快照 */
+      function resetAi() {
+        aiEpoch += 1;
+        clearAiTimer();
+        const hadJob = !!aiJob;
+        aiJob = null;
+        if (hadJob) {
+          busy = false;
+          if (engineHost && typeof engineHost.cancel === 'function') {
+            try { engineHost.cancel(); } catch (_) { /* 已取消 */ }
+          }
+        }
+        aiError = '';
+        aiRetryReady = false;
+      }
+
       function getEngine() {
         if (!engineHost) {
           if (!global.PracticeAI || typeof global.PracticeAI.createEngine !== 'function') {
             throw new Error(tr('当前浏览器不支持本地 AI 引擎'));
           }
           engineHost = global.PracticeAI.createEngine(global);
-          teardown.push(() => {
-            if (engineHost) { try { engineHost.destroy(); } catch (_) { /* 已销毁 */ } engineHost = null; }
-          });
         }
         return engineHost;
       }
 
       /**
        * 统一 POST JSON：网络错误 / 超时 / 非 2xx / ok:false 都转成带中文文案的 Error。
-       * 超时用 AbortController 中止挂起的请求（避免按钮永久卡在「正在确认走法…」）。
+       * 超时/卸载用 AbortController 中止挂起的请求与读取响应体（避免按钮永久卡住或无法退出）。
        * `Practice.requestTimeoutMs` 可在测试/排障时覆盖超时值。
        */
       async function post(path, payload) {
@@ -18864,12 +19248,14 @@
         let timer = null;
         let timedOut = false;
         if (ctrl) {
+          requestAborts.add(ctrl);
           timer = setTimeout(() => {
             timedOut = true;
             try { ctrl.abort(); } catch (_) { /* 已结束 */ }
           }, timeoutMs);
         }
         let res;
+        let data;
         try {
           res = await fetch(API_BASE + path, {
             method: 'POST',
@@ -18877,8 +19263,15 @@
             body: JSON.stringify(payload),
             signal: ctrl ? ctrl.signal : undefined,
           });
-        } catch (fetchErr) {
-          const isTimeout = timedOut || !!(fetchErr && fetchErr.name === 'AbortError');
+          try {
+            data = await res.json();
+          } catch (bodyErr) {
+            // 超时/卸载发生在读取响应体期间也必须继续走超时/网络失败分支，不能当成坏 JSON 吞掉
+            if (timedOut || (bodyErr && bodyErr.name === 'AbortError')) throw bodyErr;
+            data = null;
+          }
+        } catch (reqErr) {
+          const isTimeout = timedOut || !!(reqErr && reqErr.name === 'AbortError');
           const err = new Error(isTimeout
             ? tr('请求超时，请检查网络后重试。')
             : tr('网络异常，请检查连接后重试。'));
@@ -18886,9 +19279,8 @@
           throw err;
         } finally {
           if (timer) clearTimeout(timer);
+          if (ctrl) requestAborts.delete(ctrl);
         }
-        let data;
-        try { data = await res.json(); } catch (_) { data = null; }
         if (!res.ok || !data || data.ok === false || !data.state) {
           const err = new Error((data && data.error) || tr('请求失败，请稍后重试。'));
           err.code = data && data.code;
@@ -18928,7 +19320,7 @@
         fb.setCheck(state.checkSquares || []);
         fb.setLegalTargets(state.legalTargetsBySq || {});
         fb.setTurn(state.turn);
-        fb.setInteractive(!busy && !state.result && (practiceMode !== 'ai' || state.turn === humanSide));
+        fb.setInteractive(canInteract());
         fb.render();
       }
 
@@ -19047,7 +19439,7 @@
         const undoBtn = $('practiceUndo');
         if (undoBtn) {
           let canUndo = false;
-          if (state && !busy) {
+          if (state && !requestLocked()) {
             if (practiceMode === 'ai' && global.PracticeAI) {
               canUndo = global.PracticeAI.undoPointer(state, humanSide, 'ai') !== null;
             } else {
@@ -19057,7 +19449,7 @@
           undoBtn.disabled = !canUndo;
         }
         const restartBtn = $('practiceRestart');
-        if (restartBtn) restartBtn.disabled = !state || busy;
+        if (restartBtn) restartBtn.disabled = !state || requestLocked();
         if (flipBtn) flipBtn.disabled = !state || busy;
         const againBtn = $('practiceAgain');
         if (againBtn) againBtn.disabled = busy;
@@ -19066,7 +19458,7 @@
           const active = btn.getAttribute('data-practice-mode') === practiceMode;
           btn.classList.toggle('active', active);
           btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-          btn.disabled = !state || busy;
+          btn.disabled = !state || requestLocked();
         });
         const aiBar = $('practiceAiBar');
         if (aiBar) aiBar.hidden = practiceMode !== 'ai';
@@ -19074,11 +19466,11 @@
         if (levelSel) levelSel.disabled = busy;
         const sideSel = $('practiceAiSide');
         if (sideSel) {
-          sideSel.disabled = busy;
+          sideSel.disabled = requestLocked();
           if (sideSel.value !== humanSide) sideSel.value = humanSide;
         }
         const hintBtn = $('practiceHint');
-        if (hintBtn) hintBtn.disabled = !(practiceMode === 'ai' && state && !state.result && !busy && state.turn === humanSide);
+        if (hintBtn) hintBtn.disabled = !(practiceMode === 'ai' && state && !state.result && !busy && !pendingPromotion && state.turn === humanSide);
         const retryBtn = $('practiceAiRetry');
         if (retryBtn) retryBtn.hidden = !(practiceMode === 'ai' && aiRetryReady && !busy);
 
@@ -19086,6 +19478,10 @@
         if (o.message) setStatus(o.message, !!o.error);
         else if (!state) setStatus(tr('正在准备棋盘…'), false);
         else if (state.result) setStatus(tr('对局结束，可悔棋或重新开始。'), false);
+        else if (practiceMode === 'ai' && aiRetryReady && state.turn === aiSide()) {
+          // 失败提示属于状态而非一次性通知：无关重绘（角色/动效同步）后仍要保留重试入口的说明
+          setStatus(aiError ? tr('本地 AI 暂时无法走子：{msg}', { msg: aiError }) : tr('本地 AI 暂时无法走子'), true);
+        }
         else if (state.check) setStatus(tr('王手！请应将。'), false);
         else if (practiceMode === 'ai' && state.turn === aiSide()) setStatus(tr('等待本地 AI 走子…'), false);
         else if (practiceMode === 'ai') setStatus(tr('轮到你走子；需要参考可点「提示」。'), false);
@@ -19136,7 +19532,7 @@
         snapshots.clear();
         pendingPromotion = null;
         hidePromotion();
-        if (fb) fb.setInteractive(false);
+        syncInteraction();
         renderChrome();
         try {
           const data = await post('/state', { moves: [] });
@@ -19146,6 +19542,7 @@
         } catch (err) {
           if (!alive || seq !== requestSeq) return;
           busy = false;
+          paintBoard();
           renderChrome({ message: (err && err.message) || tr('棋盘加载失败，请重试。'), error: true });
         }
       }
@@ -19157,7 +19554,7 @@
         const seq = ++requestSeq;
         pendingPromotion = null;
         hidePromotion();
-        if (fb) fb.setInteractive(false);
+        syncInteraction();
         renderChrome({ message: tr('正在恢复局面…') });
         try {
           const data = await post('/state', { moves });
@@ -19176,18 +19573,19 @@
       async function submitMove(usi) {
         if (!alive || busy || !state || state.result || pendingPromotion) return;
         if (typeof usi !== 'string' || !usi) return;
+        const seq = ++requestSeq;
         busy = true;
-        if (fb) fb.setInteractive(false);
+        syncInteraction();
         renderChrome({ message: tr('正在确认走法…') });
         // 接口约定：moves 为**走这手之前**的完整着法序列，usi 为待校验的新着法；
         // 服务端重演 moves 后执行 usi，并在返回的 state.moves 末尾追加 usi。
         try {
           const data = await post('/move', { moves: state.moves, usi });
-          if (!alive) return;
+          if (!alive || seq !== requestSeq) return;
           busy = false;
           applyState(data.state);
         } catch (err) {
-          if (!alive) return;
+          if (!alive || seq !== requestSeq) return;
           busy = false;
           // 失败不改变当前局面（服务端无状态，本次请求未产生任何副作用）；
           // 恢复交互让玩家重新选择，并在状态行给出原因。
@@ -19200,7 +19598,7 @@
         if (!alive || busy || !state || state.result) return;
         pendingPromotion = { usiMove, usiPromote };
         // 选择期间冻结棋盘：避免弹层未决时又改选别的棋子（取消或落子后恢复交互）。
-        if (fb) fb.setInteractive(false);
+        syncInteraction();
         const panel = $('practicePromote');
         if ($('practicePromoteText')) $('practicePromoteText').textContent = tr('这手可以升变，请选择：');
         if (panel) panel.hidden = false;
@@ -19208,7 +19606,7 @@
         if (yes && typeof yes.focus === 'function') {
           try { yes.focus(); } catch (_) { /* 焦点失败不影响选择 */ }
         }
-        setStatus(tr('请选择是否升变。'), false);
+        renderChrome({ message: tr('请选择是否升变。') });
       }
 
       function choosePromotion(promote) {
@@ -19223,16 +19621,14 @@
         if (!pendingPromotion) return;
         pendingPromotion = null;
         hidePromotion();
-        if (fb) {
-          fb.setInteractive(!busy && !(state && state.result));
-          fb.render(); // 重铺高亮，清除被取消的选中态
-        }
+        syncInteraction();
+        if (fb) fb.render(); // 重铺高亮，清除被取消的选中态
         renderChrome();
       }
 
       // ---------- 悔棋 / 重开 / 翻转 ----------
       function undo() {
-        if (!alive || busy || !state || !state.moveCount) return;
+        if (!alive || requestLocked() || !state || !state.moveCount) return;
         let targetCount;
         if (practiceMode === 'ai' && global.PracticeAI) {
           targetCount = global.PracticeAI.undoPointer(state, humanSide, 'ai');
@@ -19240,11 +19636,8 @@
         } else {
           targetCount = state.moveCount - 1;
         }
-        // 作废在途/排队中的 AI 结果，避免悔棋后旧思考结果落回来
-        aiEpoch += 1;
-        clearAiTimer();
-        aiError = '';
-        aiRetryReady = false;
+        // 作废在途/排队中的 AI 结果，避免悔棋后旧思考结果落回来（含 AI 思考中直接取消）
+        resetAi();
         pendingPromotion = null;
         hidePromotion();
         const message = practiceMode === 'ai' ? tr('已悔棋，轮到你重新考虑。') : tr('已悔棋。');
@@ -19262,11 +19655,8 @@
       }
 
       function restart() {
-        if (!alive || busy) return;
-        aiEpoch += 1;
-        clearAiTimer();
-        aiError = '';
-        aiRetryReady = false;
+        if (!alive || requestLocked()) return;
+        resetAi();
         pendingPromotion = null;
         hidePromotion();
         const initial = snapshots.get(0);
@@ -19290,7 +19680,7 @@
         }
         viewpoint = viewpoint === 'b' ? 'w' : 'b';
         fb.setViewpoint(viewpoint);
-        if (hadPending) fb.setInteractive(!busy && !(state && state.result));
+        if (hadPending) syncInteraction();
         renderChrome();
       }
 
@@ -19310,10 +19700,9 @@
         if (!alive || epoch !== aiEpoch || practiceMode !== 'ai' || busy || !state || state.result) return;
         if (state.turn !== aiSide()) return;
         const snap = { moves: state.moves.slice(), moveCount: state.moveCount, turn: state.turn };
-        busy = true;
+        beginAiJob(epoch);
         aiError = '';
         aiRetryReady = false;
-        if (fb) fb.setInteractive(false);
         renderChrome({ message: tr('本地 AI 思考中…') });
         try {
           const host = getEngine();
@@ -19322,35 +19711,35 @@
           if (!alive || epoch !== aiEpoch) return;
           const data = await post('/move', { moves: snap.moves, usi });
           if (!alive || epoch !== aiEpoch) return;
-          busy = false;
+          if (!endAiJob(epoch)) return;
           applyState(data.state);
         } catch (err) {
           if (!alive || epoch !== aiEpoch) return;
-          busy = false;
-          aiError = (err && err.message) || tr('本地 AI 暂时无法走子');
+          if (!endAiJob(epoch)) return;
+          aiError = (err && err.message) || '';
           aiRetryReady = true;
           paintBoard();
-          renderChrome({ message: tr('本地 AI 暂时无法走子：{msg}', { msg: aiError }), error: true });
+          const message = aiError ? tr('本地 AI 暂时无法走子：{msg}', { msg: aiError }) : tr('本地 AI 暂时无法走子');
+          renderChrome({ message, error: true });
         }
       }
 
       async function requestHint() {
-        if (!alive || busy || practiceMode !== 'ai' || !state || state.result) return;
+        if (!alive || busy || practiceMode !== 'ai' || !state || state.result || pendingPromotion) return;
         if (state.turn !== humanSide) return;
         const epoch = aiEpoch;
         const moves = state.moves.slice();
-        busy = true;
-        if (fb) fb.setInteractive(false);
+        beginAiJob(epoch);
         renderChrome({ message: tr('正在计算提示…') });
         try {
           const usi = await getEngine().bestMove(moves, currentAiLevelKey());
           if (!alive || epoch !== aiEpoch) return;
-          busy = false;
+          if (!endAiJob(epoch)) return;
           paintBoard();
           renderChrome({ message: tr('提示：推荐着法 {m}（本地引擎建议，可自行决定）', { m: usi }), error: false });
         } catch (err) {
           if (!alive || epoch !== aiEpoch) return;
-          busy = false;
+          if (!endAiJob(epoch)) return;
           paintBoard();
           renderChrome({ message: (err && err.message) || tr('提示计算失败，请稍后再试'), error: true });
         }
@@ -19358,10 +19747,8 @@
 
       function setPracticeMode(next) {
         const m = next === 'ai' ? 'ai' : 'duo';
-        if (!alive || busy || !state || m === practiceMode) return;
+        if (!alive || requestLocked() || !state || m === practiceMode) return;
         practiceMode = m;
-        aiError = '';
-        aiRetryReady = false;
         if (m === 'ai') {
           const sideEl = $('practiceAiSide');
           humanSide = sideEl && sideEl.value === 'w' ? 'w' : 'b';
@@ -19385,14 +19772,20 @@
       });
       on($('practiceHint'), 'click', () => requestHint());
       on($('practiceAiRetry'), 'click', () => {
-        if (busy || practiceMode !== 'ai' || !state || state.result) return;
+        if (!alive || requestLocked() || practiceMode !== 'ai' || !state || state.result) return;
+        if (state.turn !== aiSide() || !aiRetryReady) return;
         aiRetryReady = false;
+        aiError = '';
         scheduleAiMove(30);
+        renderChrome();
       });
       on($('practiceAiSide'), 'change', () => {
-        if (busy || practiceMode !== 'ai' || !state) return;
         const sideEl = $('practiceAiSide');
         const next = sideEl && sideEl.value === 'w' ? 'w' : 'b';
+        if (!alive || requestLocked() || practiceMode !== 'ai' || !state) {
+          if (sideEl) sideEl.value = humanSide;
+          return;
+        }
         if (next === humanSide) return;
         humanSide = next;
         viewpoint = humanSide;
@@ -19426,6 +19819,11 @@
         if (global.Anime && typeof global.Anime.hideCutin === 'function') global.Anime.hideCutin();
         aiEpoch += 1;
         clearAiTimer();
+        aiJob = null;
+        for (const ctrl of Array.from(requestAborts)) {
+          try { ctrl.abort(); } catch (_) { /* 已结束 */ }
+        }
+        requestAborts.clear();
         if (engineHost) { try { engineHost.destroy(); } catch (_) { /* 已销毁 */ } engineHost = null; }
         pendingPromotion = null;
         snapshots.clear();
@@ -19466,10 +19864,10 @@
  * characters.js — 角色寮（角色图鉴、出战装备与角色商城，View: `characters`，路由 `/characters`）
  *
  * 定位（对标雀魂「寮舍」）：
- *  - 所有游客与注册用户默认持有初始免费角色（小春、雾岛 凛）；
- *  - 未来管理员在后台上架的付费新角色（type='character', price>0）会自动出现在本页；
- *  - 游客可预览全部角色立绘与台词、切换已持有的初始角色，点击购买付费角色时引导登录/注册；
- *  - 已登录账号可直接用铜币购买解锁，并一键设为大厅看板娘与对局出战角色（同步服务端）。
+ *  - 内置五名角色（小春、雾岛 凛、白露、橘 枫、浅葱 水仙）对所有游客与注册用户免费，可直接装备；
+ *  - 管理员另行上架的外置付费角色（type='character', price>0）仍会出现在本页「商城待解锁」，
+ *    游客购买时引导登录/注册，已登录账号可用铜币购买解锁；
+ *  - 选中的角色可一键设为大厅看板娘与对局出战角色（登录账号同步服务端，游客偏好留在本机）。
  */
 (function (global) {
   'use strict';
@@ -19587,7 +19985,7 @@
         if (walletPill) {
           walletPill.textContent = roster.loggedIn
             ? `💰 ${roster.wallet.coin} 铜币 · 已持有 ${ownedCount}/${all.length}`
-            : `游客默认持有 ${ownedCount} 位角色 · 登录可购买更多`;
+            : `游客可直接使用 ${ownedCount} 位角色 · 登录可保存装扮`;
         }
         if (loginBtn) loginBtn.hidden = roster.loggedIn;
         if (redeemForm) redeemForm.hidden = !roster.loggedIn;
@@ -20263,6 +20661,9 @@
       // ---- 1.6 引擎分析（FEATURE_ANALYSIS + 浏览器本地 WASM）----
       let analysisData = null;
       let analysisInit = false;
+      let analysisAbort = null; // 在途分析的 AbortController；离开复盘时取消
+      let analysisRunning = false;
+      let disposed = false;
       // ---- 复盘成长 A1：关键手 / 问题手 ----
       let mistakes = [];        // deriveMistakes 的全量结果（分析完成 / 旧缓存载入后派生一次）
       let typeFilter = 'key';   // 'key' = 失误+恶手（默认）；'all' = 含不精确
@@ -20729,6 +21130,7 @@
       }
 
       async function runAnalysis() {
+        if (disposed || analysisRunning) return;
         const btn = $('btnAnalyze');
         if (!global.AnalysisEngine || !global.AnalysisEngine.isSupported || !global.AnalysisEngine.isSupported()) {
           setAnalysisState(tr('当前浏览器不支持本地引擎'), true);
@@ -20736,18 +21138,42 @@
           return;
         }
         if (!ctx.review) return;
+        analysisRunning = true;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        analysisAbort = controller;
         if (btn) { btn.disabled = true; btn.textContent = tr('分析中…'); }
         setAnalysisState(tr('分析中…'));
         try {
-          const data = await global.AnalysisEngine.analyze(ctx.review, {
-            onProgress: (done, total) => { if (ctx.alive) setAnalysisState(tr('分析中…') + ` ${done}/${total}`); },
-          });
-          if (ctx.alive) applyAnalysis(data);
+          const opts = {
+            onProgress: (done, total) => {
+              if (!ctx.alive || disposed) return;
+              setAnalysisState(tr('分析中…') + ` ${done}/${total}`);
+            },
+          };
+          if (controller) opts.signal = controller.signal;
+          const data = await global.AnalysisEngine.analyze(ctx.review, opts);
+          if (!ctx.alive || disposed) return;
+          applyAnalysis(data);
         } catch (e) {
-          if (!ctx.alive) return;
+          if (!ctx.alive || disposed) return;
           setAnalysisState((e && e.message) || tr('分析请求失败'), true);
           if (btn) { btn.disabled = false; btn.textContent = tr('重试'); }
+        } finally {
+          if (analysisAbort === controller) analysisAbort = null;
+          analysisRunning = false;
         }
+      }
+
+      /** 复盘卸载：取消在途分析、清理箭头/重绘定时器；迟到结果与失败不再写入页面 */
+      function dispose() {
+        disposed = true;
+        const ctrl = analysisAbort;
+        analysisAbort = null;
+        if (ctrl) {
+          try { ctrl.abort(); } catch (_) { /* 已结束 */ }
+        }
+        if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; }
+        clearBoardArrows();
       }
 
       function setupAnalysis() {
@@ -20779,6 +21205,7 @@
 
     return {
       setupAnalysis,
+      dispose,
       drawAnalysisChart,
       syncMistakes,
       refreshBoardArrows,
@@ -21635,6 +22062,10 @@
         get positions() { return positions; },
         get viewpoint() { return viewpoint; },
         get freeMode() { return freeMode; },
+      });
+      // 离开复盘：取消在途引擎分析，避免后台继续整盘计算并写缓存
+      teardown.push(() => {
+        try { reviewAnalysis.dispose(); } catch (_) { /* 已卸载 */ }
       });
 
       async function load() {
@@ -28916,7 +29347,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
               "items":[ … ] }</code><br>
               图片目录 <code>avatars/ sprites/ pieces/ boards/</code>，BGM <code>bgm/</code>，读秒 <code>byoyomi/</code>；
               可选 <code>cover.webp</code>、<code>LICENSE.txt</code>。<br>
-              头像必须 256×256；棋子图集必须 2:1（推荐 512×256，8 列 × 4 行）；棋盘建议 ≥512。<br>
+              头像必须 256×256；棋子图集必须 2:1（推荐 1024×512，8 列 × 4 行，每格 128px；旧 512×256 仍兼容）；棋盘建议 ≥512。<br>
               角色立绘统一由角色商品提供（<code>/img/anime/同名.webp</code>），旧包内的 sprite 商品会保留解析但不再单独装备。<br>
               读秒包需 13 条：<code>remain_60/30/20</code> + <code>count_10…count_01</code>；
               也接受 <code>60/30/20.mp3</code> 与 <code>1…10.mp3</code>（或中文「一…十」）。
@@ -28970,7 +29401,7 @@ r.detail ? `<br>说明：${esc(r.detail)}` : ''}</div>
             <button class="btn btn-primary btn-sm" id="btnUpload">上传</button>
           </div>
           <div style="font-size:11px;color:var(--text-dim);margin-top:6px;line-height:1.7;">
-            头像必须 256×256；名片背景短边 ≥256、最长边 ≤4096；棋子/棋盘 64–4096；BGM / 读秒音 mp3/ogg/wav（≤12MB）。
+            头像必须 256×256；名片背景短边 ≥256、最长边 ≤4096；棋子图集推荐 1024×512（8 列 × 4 行，每格 128px，旧 512×256 仍兼容），棋子/棋盘 64–4096；BGM / 读秒音 mp3/ogg/wav（≤12MB）。
             上传后可直接在下方素材库点「用于新商品」。
           </div>
           <div id="uploadResult" style="margin-top:8px;font-size:12px;"></div>

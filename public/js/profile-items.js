@@ -11,8 +11,10 @@
   // 棋盘 / 棋子皮肤属性（2026-12-27）
   //
   // 约定：`html[data-board-skin="kaya|sumi|<物品 skin 键>"]`、
-  //       `html[data-piece-skin="kinki|ryoko|<物品 skin 键>"]`；
+  //       `html[data-piece-skin="kinki|ryoko|minase|kaisei|yuji|<物品 skin 键>"]`；
   //       未装备 / 卸下 / 失效时**移除属性**（不写空串），CSS 回退基础样式。
+  //       五套内置棋子由 skins.css 按属性强制图源；旧上传/外置项（item-*）无对应规则，
+  //       由棋子内联图源回退。缩略图带 .shop-piece-cell，始终不跟随当前装备皮肤。
   // 皮肤键来自服务端 appearance / 快照的 `skin` 字段，前端不自行发明业务规则；
   // 启动时由本模块兜底拉一次 `/api/items/bgm-roles`，保证任意页面刷新后也生效
   // （实时换装由 applyAppearanceFromEquipped 写入，不依赖重新加载）。
@@ -88,17 +90,39 @@
     return null;
   }
 
+  // ---- 模块级异步代次（跨页面 / 跨挂载共享） ----
+  // identityEpoch: 身份切换或清空时递增，旧身份的任何外观响应都失效
+  // appearanceSeq: 兜底外观请求的序号；更新的快照/外观写入会递增它，让旧兜底响应作废
+  // appearanceRevision: 权威装扮版本（身份清空、换装确认、快照应用），
+  // 供 profile.js 丢弃过期资料响应，也供 Sound.initFromServer 防止旧图集覆盖新快照
+  let identityEpoch = 0;
+  let appearanceSeq = 0;
+  let appearanceRevision = 0;
+  let itemsMountSeq = 0;
+
+  function getAppearanceVersion() {
+    return appearanceRevision;
+  }
+
   /** 页面加载兜底：拉一次当前外观并写入皮肤属性（失败静默，保留现有属性）。 */
   function bootSkinAttributes() {
     if (typeof global.fetch !== 'function') return;
     const token = currentAccountToken();
+    const epoch = identityEpoch;
+    const seq = appearanceSeq;
     const headers = { Accept: 'application/json' };
     if (token) headers['x-account-token'] = token;
     try {
       global.fetch('/api/items/bgm-roles', { headers, credentials: 'same-origin' })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
-          if (token === currentAccountToken() && d && d.ok && d.appearance) applySkinAppearance(d.appearance);
+          // 旧身份 / 已被更新的快照或兜底写入超越 → 丢弃
+          if (epoch !== identityEpoch || seq !== appearanceSeq) return;
+          if (token !== currentAccountToken()) return;
+          if (d && d.ok && d.appearance) {
+            appearanceSeq += 1;
+            applySkinAppearance(d.appearance);
+          }
         })
         .catch(() => {});
     } catch (_) { /* 离线 / 老浏览器 */ }
@@ -110,6 +134,9 @@
    *  - 再按 localStorage 里的当前身份重新拉服务端外观（游客得到 null → 保持已清除）。
    */
   function refreshSkinAppearance() {
+    identityEpoch += 1;
+    appearanceSeq += 1;
+    appearanceRevision += 1;
     global.PIECE_ATLAS_DEFAULT = 'pieces/kinki.png';
     if (global.Anime) global.Anime.syncRoster();
     writeSkinAttr('data-board-skin', '');
@@ -149,7 +176,8 @@
       // - 仅登录账号可用：游客（guest.id 不含 '.'）只显示引导、**不发任何请求**。
       // - 渲染遵循「服务端下发为准」：目录/拥有/装备/钱包全部来自 `GET /api/items`，
       //   前端不另抄一份规则（槽位顺序与 src/items/catalog.js 的 SLOTS 对齐）。
-      // - 所有写操作（装备/购买/兑换）成功后用**返回数据局部刷新**并 toast；
+      // - 所有写操作（装备/购买/兑换）成功后重拉最新权威快照并 toast（购买/兑换可先用返回数据乐观刷新）；
+      //   旧身份、旧挂载、旧快照与迟到确认一律丢弃，不写界面也不拿新身份继续请求；
       //   失败（含 401）在卡片内的 `#itemsMsg` 显示可见提示，绝不静默。
       // 说明：本段自包含，不改动本页既有逻辑；放在 `setupViewMode()` 之前，
       // 并在只读视图（看别人的个人页）自行隐藏整卡。
@@ -159,8 +187,12 @@
       function initItemsCard() {
         const card = $('itemsCard');
         if (!card) return;
+        // 每次挂载/重挂递增；旧挂载即使在 DOM 重建后也不能再写界面
+        const mountId = ++itemsMountSeq;
         // 只读视图：我的装扮与「被查看者」无关 → 整卡隐藏
         if (!ctx.isSelf) { card.style.display = 'none'; return; }
+        let alive = true;
+        td.push(() => { alive = false; });
 
         const SLOT_LABELS = {
           character: '角色',
@@ -183,6 +215,7 @@
         let snap = { wallet: { coin: 0 }, owned: [], equipped: {}, catalog: [] };
         let catFilter = 'all';
         let searchQ = '';
+        let snapshotSeq = 0;      // 最新快照请求序号：后发起者胜，旧快照与迟到确认都不能覆盖它
 
         const isOwned = (id) => (snap.owned || []).indexOf(id) >= 0;
         const catById = (id) => (snap.catalog || []).find((c) => c.id === id) || null;
@@ -193,6 +226,9 @@
           // ⚠️ 2026-11-18：槽位缩略图必须限尺寸（thumb），否则大头像/立绘按原图尺寸
           // 渲染会把装备栏撑大；商城卡片不传 thumb，仍由 .shop-card-art CSS 约束。
           // ⚠️ 2026-10-08：棋子图集商品只显示**一枚**棋子（玉将 cell），不铺整张图集
+          // 坐标 0 0 即 8×4 图集的左上角玉将；background-size 随 size 等比缩放，
+          // 1024×512 内置高清图集与旧 512×256 上传都完整显示一格。带 .shop-piece-cell
+          // 是为了让 skins.css 的内置图集规则跳过缩略图，保证各商品预览互不串图。
           if (it.type === 'pieces' && a.kind === 'image' && a.value) {
             const size = thumb || 64;
             return `<div class="piece-img shop-piece-cell" style="width:${size}px;height:${size}px;`
@@ -341,11 +377,37 @@
         // ---- 接口操作（成功后局部刷新 + toast；失败可见提示） ----
         const token = () => sessionToken();
 
+        /** 捕获一次异步操作的上下文：挂载、当前身份、会话令牌、外观代次。 */
+        function captureRequest() {
+          return {
+            mountId,
+            identity: ctx.guest ? ctx.guest.id : null,
+            token: token(),
+            epoch: identityEpoch,
+          };
+        }
+
+        /** 该上下文是否仍是当前页面/身份/挂载（任一变化则旧回调完全失效，不写界面、不再请求）。 */
+        function isCurrent(req) {
+          return alive
+            && req.mountId === itemsMountSeq
+            && req.epoch === identityEpoch
+            && req.identity === (ctx.guest ? ctx.guest.id : null)
+            && req.token === token();
+        }
+
         async function loadSnapshot() {
+          const req = captureRequest();
+          if (!isCurrent(req)) return 'stale';
+          const seq = ++snapshotSeq;
           try {
-            const data = await global.ApiUtils.get('/api/items', { accountToken: token() });
-            if (!data || !data.ok) { note((data && data.error) || '道具数据加载失败', true); return; }
-            if (!$('itemsCoin')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
+            const data = await global.ApiUtils.get('/api/items', { accountToken: req.token });
+            // 旧身份 / 旧挂载 / 已被后发起的快照超越 / DOM 已销毁 → 丢弃
+            if (!isCurrent(req) || seq !== snapshotSeq || !$('itemsCoin')) return 'stale';
+            if (!data || !data.ok) {
+              note((data && data.error) || '道具数据加载失败', true);
+              return 'failed';
+            }
             snap = {
               wallet: data.wallet || { coin: 0 },
               owned: data.owned || [],
@@ -353,32 +415,54 @@
               catalog: data.catalog || [],
             };
             note(''); // 成功后收起提示
+            // 快照是当前身份的权威装扮：让更早发出的兜底外观响应失效
+            appearanceSeq += 1;
+            appearanceRevision += 1;
             applyAppearanceFromEquipped();
             render();
+            return 'applied';
           } catch (e) {
+            if (!isCurrent(req) || seq !== snapshotSeq || !$('itemsCoin')) return 'stale';
             // ⚠️ `ApiUtils.get` 失败只抛 `HTTP <status>`（不像 post 会带服务端 {error}）→
             // 401 补一句可读文案；其它失败同样可见，不静默。
             const msg = (e && e.message) || '';
             note('道具加载失败：' + (/401/.test(msg) ? '登录状态已失效，请重新登录' : (msg || '请稍后重试')), true);
+            return 'failed';
           }
         }
 
         async function doEquip(slot, itemId) {
+          const req = captureRequest();
+          if (!isCurrent(req)) return;
           try {
-            const res = await global.ApiUtils.post('/api/items/equip', { token: token(), slot, itemId });
+            const res = await global.ApiUtils.post('/api/items/equip', { token: req.token, slot, itemId });
+            if (!isCurrent(req)) return; // 旧身份 / 旧挂载的延迟确认：不写界面、不触发后续请求
             if (res && res.ok) {
+              // 换装已在服务端生效：让更早的兜底外观与旧资料响应立即失效
+              appearanceSeq += 1;
+              appearanceRevision += 1;
               // ⚠️ 2026-10-08 修复：res.equipped 是原始 store 数据（不含 DEFAULT_EQUIP 回落），
               // 直接覆盖会丢掉默认装备 → 改用 loadSnapshot 重刷完整快照。
-              await loadSnapshot();
-              if (slot === 'character' && global.Anime) await global.Anime.syncRoster();
+              const outcome = await loadSnapshot();
+              if (!isCurrent(req)) return;
+              // 角色 / BGM 是服务端已确认的独立副作用：即使本操作触发的快照被更新的快照取代，
+              // 只要仍是当前身份/挂载就必须同步，不能因迟到确认而遗漏。
+              if (slot === 'character' && global.Anime) {
+                await global.Anime.syncRoster();
+                if (!isCurrent(req)) return;
+              }
               if (slot.indexOf('bgm-') === 0 && window.Sound && window.Sound.initFromServer) {
                 window.Sound.initFromServer();
+                if (!isCurrent(req)) return;
               }
-              toast(itemId === null ? '已卸下装扮' : '已更新装备');
+              if (outcome !== 'stale') toast(itemId === null ? '已卸下装扮' : '已更新装备');
             } else {
               note((res && res.error) || '装备失败', true);
             }
-          } catch (e) { note('装备失败：' + ((e && e.message) || '请稍后重试'), true); }
+          } catch (e) {
+            if (!isCurrent(req)) return;
+            note('装备失败：' + ((e && e.message) || '请稍后重试'), true);
+          }
         }
 
         /**
@@ -386,6 +470,8 @@
          * ⚠️ `window.PIECE_ATLAS_DEFAULT` 是**棋盘栈共享的装扮配置**（board.js / pieces.js /
          * sound.js 都读写它），不是本页句柄——保留跨页生效，**不在 unmount 清理**
          * （清了会导致离开个人页后棋子皮肤丢失）。
+         * 五套内置图集（kinki/ryoko/minase/kaisei/yuji）与后台上传都直接把 asset.value
+         * 写入该全局；未装备/失效时回退基础 kinki，旧上传继续由内联图源渲染。
          */
         function applyAppearanceFromEquipped() {
           const eq = snap.equipped || {};
@@ -398,7 +484,7 @@
           writeSkinAttr('data-piece-skin', itemSkinToken(pieces));
           // 个人名片背景：实时换到个人页身份卡（卸下时清除，回到普通名片）
           writeNamecard(namecard && namecard.asset && namecard.asset.kind === 'image' ? namecard.asset.value : null);
-          // 未装备 → 回到游戏基础图集（不是商品默认装扮）
+          // 未装备 → 回到游戏基础图集（不是商品默认装扮）；五套内置皮肤走各自 /pieces/<skin>.png
           window.PIECE_ATLAS_DEFAULT = (pieces && pieces.asset && pieces.asset.value) || 'pieces/kinki.png';
           // 棋盘纹理：与 Sound 启动时同一入口（CSS 变量），棋盘已渲染也会即时换肤
           if (window.Sound && window.Sound.setBoardSkin) {
@@ -463,37 +549,61 @@
         td.push(stopPreview);
 
         async function doBuy(itemId) {
+          const req = captureRequest();
+          if (!isCurrent(req)) return;
+          const snapAtStart = snapshotSeq;
           const it = catById(itemId);
           try {
-            const res = await global.ApiUtils.post('/api/items/buy', { token: token(), itemId });
+            const res = await global.ApiUtils.post('/api/items/buy', { token: req.token, itemId });
+            if (!isCurrent(req)) return;
             if (res && res.ok) {
-              if (res.wallet) snap.wallet = res.wallet; // 局部刷新：钱包
-              if (res.owned) snap.owned = res.owned;    // 局部刷新：拥有清单
-              render();
-              toast(`已购买「${it ? it.name : itemId}」`);
+              // 等待期间已发起更新的快照：旧确认不再回写旧钱包/拥有态，只让权威快照合并结果
+              if (snapshotSeq === snapAtStart) {
+                if (res.wallet) snap.wallet = res.wallet; // 乐观刷新：钱包
+                if (res.owned) snap.owned = res.owned;    // 乐观刷新：拥有清单
+                note('');
+                render();
+                toast(`已购买「${it ? it.name : itemId}」`);
+              }
+              await loadSnapshot();
             } else {
               note((res && res.error) || '购买失败', true);
             }
-          } catch (e) { note('购买失败：' + ((e && e.message) || '请稍后重试'), true); }
+          } catch (e) {
+            if (!isCurrent(req)) return;
+            note('购买失败：' + ((e && e.message) || '请稍后重试'), true);
+          }
         }
 
         async function doRedeem() {
           const input = el('itemsCode');
-          const code = (input.value || '').trim();
+          const code = ((input && input.value) || '').trim();
+          const req = captureRequest();
+          if (!isCurrent(req)) return;
           if (!code) { note('请输入兑换码', true); return; }
+          const snapAtStart = snapshotSeq;
           try {
-            const res = await global.ApiUtils.post('/api/items/redeem', { token: token(), code });
+            const res = await global.ApiUtils.post('/api/items/redeem', { token: req.token, code });
+            if (!isCurrent(req)) return;
             if (res && res.ok) {
-              if (res.wallet) snap.wallet = res.wallet;
-              if (res.owned) snap.owned = res.owned;
-              input.value = '';
-              render();
-              toast('兑换成功');
-              note('兑换成功', false);
+              // 只清掉本次提交的那串码；若用户已在等待期间改了输入或换了身份，保留新输入
+              if (input && input.value.trim() === code) input.value = '';
+              if (snapshotSeq === snapAtStart) {
+                if (res.wallet) snap.wallet = res.wallet;
+                if (res.owned) snap.owned = res.owned;
+                render();
+                toast('兑换成功');
+                note('兑换成功', false);
+              }
+              const outcome = await loadSnapshot();
+              if (outcome === 'applied' && isCurrent(req)) note('兑换成功', false);
             } else {
               note((res && res.error) || '兑换失败', true);
             }
-          } catch (e) { note('兑换失败：' + ((e && e.message) || '请稍后重试'), true); }
+          } catch (e) {
+            if (!isCurrent(req)) return;
+            note('兑换失败：' + ((e && e.message) || '请稍后重试'), true);
+          }
         }
 
         // ---- 事件委托（列表可整体重渲染也不丢监听） ----
@@ -558,7 +668,7 @@
 
   global.ProfileItems = {
     init, applySkinAppearance, itemSkinToken, writeSkinAttr, writeNamecard,
-    refreshSkinAppearance,
+    refreshSkinAppearance, getAppearanceVersion,
   };
 
   // 放在脚本末尾：bundle 在 </body> 前加载，DOM 已就绪；页面刷新后无需进入个人页也生效。

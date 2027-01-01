@@ -2,10 +2,10 @@
  * characters.js — 角色寮（角色图鉴、出战装备与角色商城，View: `characters`，路由 `/characters`）
  *
  * 定位（对标雀魂「寮舍」）：
- *  - 所有游客与注册用户默认持有初始免费角色（小春、雾岛 凛）；
- *  - 未来管理员在后台上架的付费新角色（type='character', price>0）会自动出现在本页；
- *  - 游客可预览全部角色立绘与台词、切换已持有的初始角色，点击购买付费角色时引导登录/注册；
- *  - 已登录账号可直接用铜币购买解锁，并一键设为大厅看板娘与对局出战角色（同步服务端）。
+ *  - 内置五名角色（小春、雾岛 凛、白露、橘 枫、浅葱 水仙）对所有游客与注册用户免费，可直接装备；
+ *  - 管理员另行上架的外置付费角色（type='character', price>0）仍会出现在本页「商城待解锁」，
+ *    游客购买时引导登录/注册，已登录账号可用铜币购买解锁；
+ *  - 选中的角色可一键设为大厅看板娘与对局出战角色（登录账号同步服务端，游客偏好留在本机）。
  */
 (function (global) {
   'use strict';
@@ -123,7 +123,7 @@
         if (walletPill) {
           walletPill.textContent = roster.loggedIn
             ? `💰 ${roster.wallet.coin} 铜币 · 已持有 ${ownedCount}/${all.length}`
-            : `游客默认持有 ${ownedCount} 位角色 · 登录可购买更多`;
+            : `游客可直接使用 ${ownedCount} 位角色 · 登录可保存装扮`;
         }
         if (loginBtn) loginBtn.hidden = roster.loggedIn;
         if (redeemForm) redeemForm.hidden = !roster.loggedIn;

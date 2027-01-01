@@ -1,7 +1,8 @@
 /**
  * board.js — 棋子渲染 + 棋盘渲染 + 走子交互
  *
- * 棋子：使用你自定义的木棋子图集（pieces/kinki.png 或 pieces/ryoko.png）。
+ * 棋子：使用木棋子图集（内置 /pieces/kinki.png、ryoko.png、minase.png、kaisei.png、yuji.png，
+ *       或后台/旧版上传的 8×4 图集；图源分辨率不影响绘制实际尺寸）。
  *  - 两方棋子用同一张图集（统一字体/风格）
  *  - 先手/后手以方向区分（后手旋转 180°）
  *  - 升变使用图集中对应的成駒 cell
@@ -31,6 +32,8 @@
   /**
    * 当前棋子图集路径。
    * 优先级：外部显式覆盖（window.PIECE_ATLAS_DEFAULT，由装扮装备写入）> 默认 kinki。
+   * 五套内置图集与后台上传都走这一入口：棋盘、持驹、自由摆放/拖拽幽灵与复盘共用同一图集，
+   * 未装备或外观失效时回退到基础 kinki。
    * ⚠️ 2026-10-08：棋子图集从设置迁入装扮 —— 装备 pieces 道具后由 profile/init 写入
    * `window.PIECE_ATLAS_DEFAULT`，不再读 Settings.atlas。
    */
@@ -281,6 +284,8 @@
     const name = String(piece.piece || piece);
     return CAPTURE_LEVEL[name] || 1;
   }
+
+  const IMPACT_STYLES = ['classic', 'cartoon', 'anime'];
 
   /** 当前动效档位：off（关闭/减少动态）/ lite（少量 DOM 层）/ full（完整 DOM 层） */
   function motionTier() {
@@ -709,6 +714,11 @@
       const tier = motionTier();
       if (tier === 'off' || !this.boardEl) return;          // 关闭动效 / 减少动态：仍保留事件与声音
       const rich = tier === 'full';
+      // 打击风格与质量在每手结算时落到棋盘节点上，供 impact.css 选择；设置变化不重播当前手
+      const stylePref = global.Settings && typeof global.Settings.get === 'function'
+        ? global.Settings.get('impactStyle') : 'classic';
+      this.boardEl.setAttribute('data-impact-style', IMPACT_STYLES.indexOf(stylePref) >= 0 ? stylePref : 'classic');
+      this.boardEl.setAttribute('data-impact-quality', rich ? 'full' : 'lite');
       const d = pending.d;
       const viewpoint = this.viewpoint || pending.viewpoint || 'b';
       const flip = viewpoint === 'w';

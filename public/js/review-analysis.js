@@ -56,6 +56,9 @@
       // ---- 1.6 引擎分析（FEATURE_ANALYSIS + 浏览器本地 WASM）----
       let analysisData = null;
       let analysisInit = false;
+      let analysisAbort = null; // 在途分析的 AbortController；离开复盘时取消
+      let analysisRunning = false;
+      let disposed = false;
       // ---- 复盘成长 A1：关键手 / 问题手 ----
       let mistakes = [];        // deriveMistakes 的全量结果（分析完成 / 旧缓存载入后派生一次）
       let typeFilter = 'key';   // 'key' = 失误+恶手（默认）；'all' = 含不精确
@@ -522,6 +525,7 @@
       }
 
       async function runAnalysis() {
+        if (disposed || analysisRunning) return;
         const btn = $('btnAnalyze');
         if (!global.AnalysisEngine || !global.AnalysisEngine.isSupported || !global.AnalysisEngine.isSupported()) {
           setAnalysisState(tr('当前浏览器不支持本地引擎'), true);
@@ -529,18 +533,42 @@
           return;
         }
         if (!ctx.review) return;
+        analysisRunning = true;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        analysisAbort = controller;
         if (btn) { btn.disabled = true; btn.textContent = tr('分析中…'); }
         setAnalysisState(tr('分析中…'));
         try {
-          const data = await global.AnalysisEngine.analyze(ctx.review, {
-            onProgress: (done, total) => { if (ctx.alive) setAnalysisState(tr('分析中…') + ` ${done}/${total}`); },
-          });
-          if (ctx.alive) applyAnalysis(data);
+          const opts = {
+            onProgress: (done, total) => {
+              if (!ctx.alive || disposed) return;
+              setAnalysisState(tr('分析中…') + ` ${done}/${total}`);
+            },
+          };
+          if (controller) opts.signal = controller.signal;
+          const data = await global.AnalysisEngine.analyze(ctx.review, opts);
+          if (!ctx.alive || disposed) return;
+          applyAnalysis(data);
         } catch (e) {
-          if (!ctx.alive) return;
+          if (!ctx.alive || disposed) return;
           setAnalysisState((e && e.message) || tr('分析请求失败'), true);
           if (btn) { btn.disabled = false; btn.textContent = tr('重试'); }
+        } finally {
+          if (analysisAbort === controller) analysisAbort = null;
+          analysisRunning = false;
         }
+      }
+
+      /** 复盘卸载：取消在途分析、清理箭头/重绘定时器；迟到结果与失败不再写入页面 */
+      function dispose() {
+        disposed = true;
+        const ctrl = analysisAbort;
+        analysisAbort = null;
+        if (ctrl) {
+          try { ctrl.abort(); } catch (_) { /* 已结束 */ }
+        }
+        if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; }
+        clearBoardArrows();
       }
 
       function setupAnalysis() {
@@ -572,6 +600,7 @@
 
     return {
       setupAnalysis,
+      dispose,
       drawAnalysisChart,
       syncMistakes,
       refreshBoardArrows,

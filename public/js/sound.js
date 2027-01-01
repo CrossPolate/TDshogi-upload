@@ -1218,12 +1218,23 @@
    * ⚠️ 2026-10-08：带上会话令牌 —— 登录玩家返回**装备的**三首（默认自带），
    * 游客走系统默认轨。
    */
-  function initFromServer() {
-    let token = null;
+  let serverInitSeq = 0; // 身份/重拉序号：迟到的旧响应不得覆盖当前身份的 BGM、图集、棋盘纹理与读秒音
+
+  function currentAccountToken() {
     try {
       const g = JSON.parse(localStorage.getItem('tdshogi_guest') || 'null');
-      if (g && g.id && String(g.id).includes('.')) token = g.id;
+      if (g && g.id && String(g.id).includes('.')) return String(g.id);
     } catch (_) { /* ignore */ }
+    return null;
+  }
+
+  function initFromServer() {
+    const token = currentAccountToken();
+    const request = ++serverInitSeq;
+    // 记录发起时的权威装扮版本：若期间已有更新的快照/换装，只应用 BGM 三轨，
+    // 不让旧响应用旧图集/棋盘纹理/读秒音覆盖新快照（同账号同样适用）。
+    const appearanceVersion = global.ProfileItems && typeof global.ProfileItems.getAppearanceVersion === 'function'
+      ? global.ProfileItems.getAppearanceVersion() : null;
 
     const applyRoles = (roles) => {
       if (!roles || typeof roles !== 'object') return;
@@ -1255,9 +1266,15 @@
       fetch('/api/items/bgm-roles', opts)
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
+          // 身份已切换 / 已有更新的重拉请求 → 整个旧响应丢弃（不写 BGM 三轨与装扮全局）
+          if (request !== serverInitSeq || token !== currentAccountToken()) return;
           if (!d || !d.ok) return;
           applyRoles(d.roles);
-          if (d.appearance) applyAppearance(d.appearance);
+          const nowVersion = global.ProfileItems && typeof global.ProfileItems.getAppearanceVersion === 'function'
+            ? global.ProfileItems.getAppearanceVersion() : null;
+          if (d.appearance && (appearanceVersion === null || nowVersion === appearanceVersion)) {
+            applyAppearance(d.appearance);
+          }
         })
         .catch(() => {});
     } catch (_) { /* 无 fetch：保持默认 */ }

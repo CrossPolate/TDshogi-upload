@@ -1,0 +1,30 @@
+TDShogi · 高清棋驹 / HD piece atlases
+
+kinki.png / ryoko.png / minase.png
+  Kinki (錦旗), Ryoko (菱湖) and Minase (水無瀬) Style Shogi Pieces
+  by LuffyKudo, from Shogi Themes, Pieces (2-Kanji):
+  https://github.com/LuffyKudo/Shogi-Themes/tree/af44470b85b160fa01e23b2a63d8a91232cf34c3/Kinki
+  https://github.com/LuffyKudo/Shogi-Themes/tree/af44470b85b160fa01e23b2a63d8a91232cf34c3/Ryoko
+  https://github.com/LuffyKudo/Shogi-Themes/tree/af44470b85b160fa01e23b2a63d8a91232cf34c3/Minase
+  TDShogi adaptation: extracted main calligraphy paths from the SVGs,
+  adjusted scale, weight, placement and ink (including vermilion promotions),
+  drew new wooden bodies and arranged them into transparent 8x4 PNGs.
+  The original designs and these three adapted atlases are licensed under
+  Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0):
+  https://creativecommons.org/licenses/by-sa/4.0/
+  以上三套书法来自 LuffyKudo。更换木胎、重新排字及配色后的三张图集也按
+  CC BY-SA 4.0 共享。使用或再改编请保留署名、来源和许可证，标明改动并按相同条件共享。
+
+kaisei.png / yuji.png
+  Single-character artwork rendered by TDShogi using the following typefaces:
+  Kaisei Tokumin ExtraBold — Copyright 2020 The Kaisei Project Authors
+  https://github.com/Font-Kai/Kaisei
+  https://fonts.google.com/specimen/Kaisei+Tokumin
+  Yuji Syuku Regular — Copyright 2021 The Yuji Project Authors
+  https://github.com/Kinutafontfactory/Yuji
+  https://fonts.google.com/specimen/Yuji+Syuku
+  The fonts are licensed under the SIL Open Font License 1.1:
+  https://openfontlicense.org/open-font-license-official-text/
+  仅包含使用字体渲染的位图作品，不分发字体文件，运行时不请求字体服务。
+
+These notices are specific to the identified assets, not the game code.

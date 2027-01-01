@@ -313,6 +313,11 @@
     mount(container, params) {
       this._teardown = [];
       const td = this._teardown;
+      // 挂载代次：重挂 / 卸载后，旧挂载的异步回调即使拿到了同一批 DOM id 也不得写界面
+      const mountGen = (View._mountGen = (View._mountGen || 0) + 1);
+      let alive = true;
+      const isAlive = () => alive && mountGen === View._mountGen;
+      td.push(() => { alive = false; });
       params = params || {};
       let guest = global.NAV.getGuest();  // 铁律1：替代原 NAV.renderNav('profile')（导航由外壳渲染）
       const api = global.API;             // 铁律2：不再 api.connect（外壳持有唯一 WS）
@@ -402,8 +407,11 @@
 
       // ---- 我的资料（PLAN §F：手机号私密/棋风/注册日期） ----
       async function loadMyProfile() {
+        const reqIdentity = guest.id;
+        const reqToken = sessionToken();
         try {
-          const data = await global.ApiUtils.get('/api/account/profile', { accountToken: sessionToken() });
+          const data = await global.ApiUtils.get('/api/account/profile', { accountToken: reqToken });
+          if (!isAlive() || guest.id !== reqIdentity || sessionToken() !== reqToken) return;
           const a = data.account;
           if (!a) return;
           if (!$('editPhone')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
@@ -763,10 +771,15 @@
 
       // 加载个人数据（账号令牌 → 解析账号 id 查询）
       async function loadProfile() {
+        const reqIdentity = guest.id;
+        const reqSelf = isSelf;
+        // 记录发起时的权威装扮版本：期间若有更新的快照/换装/名片写入，旧资料响应不能再改名片
+        const appearanceVersion = global.ProfileItems && typeof global.ProfileItems.getAppearanceVersion === 'function'
+          ? global.ProfileItems.getAppearanceVersion() : null;
         try {
           const data = await global.ApiUtils.get(`/api/profile?player=${encodeURIComponent(viewedId)}`);
+          if (!isAlive() || guest.id !== reqIdentity || isSelf !== reqSelf || !$('pRating')) return;
           const p = data.profile;
-          if (!$('pRating')) return; // SPA：已切页，回调回来时 DOM 已销毁 → 放弃写入
           $('pRating').textContent = p.rating;
           // 站内段位（ranks.js）：徽章 + 定级进度 / 距下一段位所需 ELO
           if (global.RankUI && typeof global.RankUI.renderProfileRank === 'function') {
@@ -805,9 +818,16 @@
           renderEloChart(p.history || []);
           renderRecords(data.records || []);
           renderHonors(data.honors);
-          // 个人名片背景（独立装扮槽 namecard）：本人与他人视图都用服务端下发的 URL 实际渲染
+          // 个人名片背景（独立装扮槽 namecard）：
+          // - 他人视图读被查看者的公开资料（本页不挂装扮卡，没有其他写入源）
+          // - 本人视图的装扮由 ProfileItems 快照/换装独占；资料响应若晚于最新装扮则丢弃
+          //   （初始装扮快照未到/失败时仍保留用资料兜底的能力）
           if (global.ProfileItems && typeof global.ProfileItems.writeNamecard === 'function') {
-            global.ProfileItems.writeNamecard(data.namecard);
+            const nowVersion = typeof global.ProfileItems.getAppearanceVersion === 'function'
+              ? global.ProfileItems.getAppearanceVersion() : null;
+            if (!isSelf || appearanceVersion === null || nowVersion === appearanceVersion) {
+              global.ProfileItems.writeNamecard(data.namecard);
+            }
           }
           if (!isSelf) {
             // 看别人时，头部显示的必须是被查看者的名字（页面初始渲染的是"我"的名字）
@@ -1038,6 +1058,8 @@
     },
 
     unmount() {
+      // 递增挂载代次：任何尚未返回的本页异步回调都失效
+      View._mountGen = (View._mountGen || 0) + 1;
       // 子模块先拆：它们自己的 WS 订阅 / 元素监听由各自 destroy 清理
       const parts = global.ProfileParts || {};
       if (parts.Tabs && parts.Tabs.destroy) { try { parts.Tabs.destroy(); } catch (_) {} }

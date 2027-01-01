@@ -6,11 +6,11 @@
  *   { id, type, name, desc, rarity:'N'|'R'|'SR', price:number|null,
  *     asset:{kind:'glyph'|'image'|'audio', value}, unlock?:{type:'level'|'games', value} }
  *
- * ⚠️ 2026-10-21 商城化：目录**默认只有管理员录入的外置商品**。
+ * ⚠️ 2026-10-21 商城化起，目录 = 下方 `DEFAULT_ITEMS` 的内置项 + 管理员录入的外置商品。
  *   外置文件 `data/items-catalog.json`（后台「商城管理」写入）：
  *     [ {...}, {...} ]            或           { "items": [ {...} ] }
  *   - 外置项一律过 `normalizeItem` 校验，坏数据**跳过**而不是让整表崩掉。
- *   - 代码不再内置免费头像/BGM/皮肤 —— 素材与商品都由管理员上传、上架。
+ *   - 管理员可外置新增商品，也可用同 id 覆盖内置项；BGM / 读秒音等素材仍由管理员上传或录入。
  *
  * ⚠️ 2026-10-22 扩展包：商品多了三个管理字段：
  *   - `status`: 'draft' | 'published'（缺省视为 published，兼容旧数据）
@@ -18,7 +18,7 @@
  *   - `meta`: 展示用元信息（封面 / 作者 / 授权 / 包名），不含任何凭证
  *   草稿只在管理端可见，玩家目录/装备/购买一律过滤。
  *
- * - price===null ⇒ 免费，可直接装备，无需先获得（管理员可用它做免费头像/试用品）。
+ * - price===null ⇒ 免费，可直接装备，无需先获得（内置装扮全部如此）。
  * - 默认不装备任何装扮；玩家装备后才生效。
  */
 'use strict';
@@ -58,9 +58,9 @@ function safeId(v, max) {
 /**
  * ⚠️ 2026-10-21 商城化：**默认不装备任何装扮**。
  *
- * BGM / 头像 / 立绘 / 棋子 / 棋盘 / 读秒音全部由管理员在后台「商城管理」上传并上架，
- * 玩家装备后才生效。此前内置的三首 BGM、默认棋子图集、默认合成读秒音已移除；
- * 这样代码仓库不再自带音乐/头像素材，也避免版权与包体问题。
+ * 目录中的内置项只是免费可装备，不会自动装到玩家身上。BGM / 读秒音由管理员在后台
+ * 「商城管理」上传并上架，玩家装备后才生效；此前内置的三首 BGM、默认合成读秒音已移除，
+ * 仓库不再自带音乐素材。
  *
  * 保留常量是为了兼容既有导入（`items/index.js` / 测试），值必须为空对象。
  */
@@ -68,23 +68,30 @@ const DEFAULT_EQUIP = {};
 const DEFAULT_BGM_EQUIP = {};
 
 /**
- * ⚠️ 2026-10-21 商城化：目录**默认为空**。
+ * 目录 = 下方 `DEFAULT_ITEMS`（内置免费装扮）+ 管理员外置商品（`data/items-catalog.json`）。
  *
- * 原先这里内置了免费头像、示例 BGM/立绘/头像/棋子/读秒音；现在全部改由管理员
- * 在后台录入（写 `data/items-catalog.json`）。空目录的 UI 会显示「商城暂无商品」，
- * 首屏不会去请求 `/music/*.mp3` 这些已删除的素材。
+ * 内置项提供开箱即用的角色、头像、棋盘、棋驹与名片背景；外置文件可新增商品，
+ * 也可用同 id 覆盖内置项（价格、名称、素材、上架状态）。不要为了实现“内置免费”
+ * 在这里强制清空外置定价或草稿状态 —— 管理员的覆盖与玩家旧账都属于既有数据。
  *
  * 如需预置运营商品，请写 `data/items-catalog.json`（格式同 `normalizeItem`），
- * 不要改这里 —— 代码目录保持“零素材、零默认装扮”。
- */
-/**
- * 默认内置免费角色（所有游客与正式用户默认持有，price: null）。
- * 后续新角色由管理员在后台以 type='character'、price>0 上架售卖（写入 data/items-catalog.json）。
+ * 不要改这里的业务口径。
+ *
+ * 内置装扮（`DEFAULT_ITEMS`）全部免费：所有游客与正式用户默认持有，price: null。
+ * 2027-01-01 起五名内置角色小春 / 雾岛 凛 / 白露 / 橘 枫 / 浅葱 水仙均为免费，
+ * 可直接装备，无需购买。管理员仍可在后台另行创建 type='character'、price>0 的外置付费角色
+ * （写入 data/items-catalog.json），也可用同 id 覆盖内置角色定价/状态；外置覆盖优先，
+ * 删除覆盖后回落本内置免费定义。玩家旧账号已购记录、钱包与购买流水不因免费化改写。
  *
  * 2026-12-27：角色立绘统一使用透明底 WebP（/img/anime/<name>.webp，不再另选 sprite 立绘）；
- * 同时内置免费棋盘 / 棋子皮肤各两款与两款免费名片背景，保证新账号开箱即可换装。
+ * 同时内置免费头像两款、棋盘两款、棋子五套与名片背景两款，保证新账号开箱即可换装。
  * `skin` 是稳定的前端皮肤键（写入 html 的 data-board-skin / data-piece-skin），
  * 与商品 id 解耦，方便后台用同 id 覆盖素材而不改变 CSS 选择器。
+ * 2027-01-01：五套内置棋子统一为 1024×512（8 列 × 4 行，每格 128px）图集，全部免费、
+ * 成驹行均为朱红：kinki（锦旗）/ ryoko（菱湖）/ minase（水无濑）为高清双字，
+ * kaisei（解星特明）/ yuji（佑字肃）为高清单字。kinki / ryoko 的名称、id、路径与 skin
+ * 保持不变（旧用户已拥有/已装备的无需另购或重装）；新增三套为内置免费项，可直接装备。
+ * 旧 512×256 上传图集仍按同一 8×4 布局等比缩放渲染。
  */
 const DEFAULT_CHARACTER_ID = 'char_koharu';
 const DEFAULT_ITEMS = [
@@ -107,7 +114,7 @@ const DEFAULT_ITEMS = [
         '将棋的魅力就在于「打入」——哪怕陷入劣势，一枚持驹也可能逆转全局！',
         '如果觉得步调太急，深呼吸一下再落子，好棋往往藏在冷静的思考里。',
         '夕阳洒在榧木棋盘上的时候，道场里格外安静呢……随时准备开局吧！',
-        '可以在「角色寮」切换或解锁更多陪伴角色哦。',
+        '可以在「角色寮」自由切换喜欢的陪伴角色哦。',
       ],
       lines: {
         check: '王手！请小心应对哦！',
@@ -154,7 +161,7 @@ const DEFAULT_ITEMS = [
     name: '白露',
     desc: '夕山神社的狐耳巫女，执子从容优雅，终盘读秒沉静如水。',
     rarity: 'SR',
-    price: 800,
+    price: null,
     asset: { kind: 'image', value: '/img/anime/shiratsuyu.webp' },
     character: {
       title: '夕山神社巫女',
@@ -182,7 +189,7 @@ const DEFAULT_ITEMS = [
     name: '橘 枫',
     desc: '名门出身的振飞车天才大小姐，手执金扇，棋风华丽大胆。',
     rarity: 'SR',
-    price: 800,
+    price: null,
     asset: { kind: 'image', value: '/img/anime/kaede.webp' },
     character: {
       title: '红叶振飞车大小姐',
@@ -210,7 +217,7 @@ const DEFAULT_ITEMS = [
     name: '浅葱 水仙',
     desc: '以精准诘将棋闻名的终盘智将，温润儒雅却招招致命。',
     rarity: 'SR',
-    price: 1200,
+    price: null,
     asset: { kind: 'image', value: '/img/anime/suisen.webp' },
     character: {
       title: '月下终盘棋士',
@@ -264,7 +271,7 @@ const DEFAULT_ITEMS = [
     id: 'pieces_kinki',
     type: 'pieces',
     name: '金棋楷书',
-    desc: '经典金棋楷书棋子图集。',
+    desc: '锦旗 · 高清双字，成驹朱红。',
     rarity: 'N',
     price: null,
     skin: 'kinki',
@@ -274,11 +281,41 @@ const DEFAULT_ITEMS = [
     id: 'pieces_ryoko',
     type: 'pieces',
     name: '绫子棋子',
-    desc: '清雅备用字体棋子图集。',
+    desc: '菱湖 · 高清双字，成驹朱红。',
     rarity: 'N',
     price: null,
     skin: 'ryoko',
     asset: { kind: 'image', value: '/pieces/ryoko.png' },
+  },
+  {
+    id: 'pieces_minase',
+    type: 'pieces',
+    name: '水无濑·双字',
+    desc: '古雅厚重的双字驹，成驹朱红。',
+    rarity: 'N',
+    price: null,
+    skin: 'minase',
+    asset: { kind: 'image', value: '/pieces/minase.png' },
+  },
+  {
+    id: 'pieces_kaisei',
+    type: 'pieces',
+    name: '解星特明·单字',
+    desc: '明朝体大字，适合小屏。成驹朱红。',
+    rarity: 'N',
+    price: null,
+    skin: 'kaisei',
+    asset: { kind: 'image', value: '/pieces/kaisei.png' },
+  },
+  {
+    id: 'pieces_yuji',
+    type: 'pieces',
+    name: '佑字肃·单字',
+    desc: '手书大字，笔锋舒展。成驹朱红。',
+    rarity: 'N',
+    price: null,
+    skin: 'yuji',
+    asset: { kind: 'image', value: '/pieces/yuji.png' },
   },
   {
     id: 'namecard_evening',
@@ -301,7 +338,7 @@ const DEFAULT_ITEMS = [
 ];
 
 /**
- * 2026-10-21：不再从 `auth.AVATARS` 派生免费头像。
+ * 内置头像已直接列在 `DEFAULT_ITEMS`，不再从 `auth.AVATARS` 派生免费头像。
  * 保留函数名是为了让 `buildCatalog` / `deleteItem` 的内置项判断保持简单。
  */
 function freeAvatars() {
@@ -464,7 +501,7 @@ function loadExternalItems() {
 
 let cache = null;
 
-/** 构建目录：默认空 + 外置（同 id 覆盖） */
+/** 构建目录：内置免费项 + 外置（同 id 覆盖） */
 function buildCatalog() {
   const byId = new Map();
   for (const it of freeAvatars()) byId.set(it.id, it);

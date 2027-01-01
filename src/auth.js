@@ -11,7 +11,7 @@
 'use strict';
 
 const { randomBytes, timingSafeEqual } = require('crypto');
-const { readJson, writeJson, listJsonByPrefix, deleteJson } = require('./storage');
+const storage = require('./storage');
 const log = require('./logger');
 
 const DEFAULT_NAMES = [
@@ -65,7 +65,7 @@ function genKey() {
 function verifyKey(id, key) {
   const session = id ? getSessionRaw(id) : null;
   // ⚠️ P1-2（2026-10-10）：会话**不存在**时绝不可当作「持有」——否则会话被 30 天清理后，
-  // 任何人凭公开 guestId 即可无凭据迁移其评级/棋谱（见 accounts.migrateGuestData + register）。
+  // 任何人凭公开 guestId 即可无凭据迁移其评级/棋谱（见 accounts.register 的游客升级迁移）。
   // 与「会话存在但未绑 secret」区分：后者按产品契约兼容放行，前者一律拒绝。
   if (!session) return { ok: false, bound: false };
   // 账号会话的凭据是**会话令牌**（连接握手已验过），不走游客持有证明（B1）。
@@ -120,7 +120,7 @@ function identify(guestId, meta = {}) {
   const relPath = `sessions/${id}.json`;
   let session;
   try {
-    session = readJson(relPath, null);
+    session = storage.readJson(relPath, null);
   } catch (_) {
     session = null;
   }
@@ -195,7 +195,7 @@ function identify(guestId, meta = {}) {
   if (isNew || _sig() !== sigBefore || (now - last) > IDENTIFY_PERSIST_THROTTLE_MS) {
     // ⚠️ 2026-10-04：检查 writeJson 返回值（失败返回 false 且已由 storage 记日志），
     // 这里补记会话上下文；不抛异常、不改动既有的写盘降频语义。
-    if (!writeJson(relPath, session)) {
+    if (storage.writeJson(relPath, session) !== true) {
       log.error('auth', '会话写入失败', { id, relPath });
     }
     _lastPersist.set(id, now);
@@ -210,7 +210,7 @@ function identify(guestId, meta = {}) {
  */
 function load(guestId) {
   if (!guestId || !/^[0-9a-f]{24}$/.test(guestId)) return null;
-  return readJson(`sessions/${guestId}.json`, null);
+  return storage.readJson(`sessions/${guestId}.json`, null);
 }
 
 /**
@@ -228,7 +228,7 @@ function rename(guestId, name, key) {
   if (!name) return { ok: false, error: '名字不能为空' };
   if (name.length > 12) return { ok: false, error: '名字最多 12 个字符' };
   session.name = name;
-  if (!writeJson(`sessions/${session.id}.json`, session)) {
+  if (storage.writeJson(`sessions/${session.id}.json`, session) !== true) {
     log.error('auth', '改名落盘失败', { id: session.id, name });
   }
   return { ok: true, name };
@@ -258,14 +258,14 @@ function setAvatar(guestId, avatar, key, extraAllowed = []) {
   const next = avatar === null || avatar === undefined ? '' : String(avatar).trim();
   if (!next) {
     delete session.avatar;
-    if (!writeJson(`sessions/${session.id}.json`, session)) {
+    if (storage.writeJson(`sessions/${session.id}.json`, session) !== true) {
       log.error('auth', '清空头像落盘失败', { id: session.id });
     }
     return { ok: true, avatar: null };
   }
   if (!AVATARS.includes(next) && !extra.includes(next)) return { ok: false, error: '头像不在可选范围内' };
   session.avatar = next;
-  if (!writeJson(`sessions/${session.id}.json`, session)) {
+  if (storage.writeJson(`sessions/${session.id}.json`, session) !== true) {
     log.error('auth', '换头像落盘失败', { id: session.id, avatar: next });
   }
   return { ok: true, avatar: next };
@@ -276,6 +276,24 @@ function setAvatar(guestId, avatar, key, extraAllowed = []) {
  */
 function publicInfo(session) {
   return { id: session.id, name: session.name, avatar: session.avatar || null };
+}
+
+/** 组装待写入的会话（合并已有字段；name 未传时保留原名），供 upsertSession / markAccountSession 共用。 */
+function buildSession(id, name, extra) {
+  const existing = getSessionRaw(id);
+  // ⚠️ 2026-10-10 修复：`name` 未传时**保留原名**。原实现 `String(name || '无名棋士')` 会把
+  // 已有昵称抹成"无名棋士"——迁移补账号标记（`markAccountSession(accountId)` 不带 name）等
+  // 「只想补字段、不想改名」的调用会静默清掉用户的显示名。
+  const keepName = existing && typeof existing.name === 'string' && existing.name.trim();
+  const nextName = (name != null && String(name).trim())
+    ? String(name)
+    : (keepName || '无名棋士');
+  return Object.assign({}, existing, {
+    id,
+    name: nextName.slice(0, 16) || '无名棋士',
+    createdAt: (existing && existing.createdAt) || Date.now(),
+    lastSeen: Date.now(),
+  }, extra || {});
 }
 
 /**
@@ -289,21 +307,10 @@ function publicInfo(session) {
  */
 function upsertSession(id, name) {
   if (!id) return null;
-  const existing = getSessionRaw(id);
-  // ⚠️ 2026-10-10 修复：`name` 未传时**保留原名**。原实现 `String(name || '无名棋士')` 会把
-  // 已有昵称抹成"无名棋士"——迁移补账号标记（`markAccountSession(accountId)` 不带 name）等
-  // 「只想补字段、不想改名」的调用会静默清掉用户的显示名。
-  const keepName = existing && typeof existing.name === 'string' && existing.name.trim();
-  const nextName = (name != null && String(name).trim())
-    ? String(name)
-    : (keepName || '无名棋士');
-  const session = Object.assign({}, existing, {
-    id,
-    name: nextName.slice(0, 16) || '无名棋士',
-    createdAt: (existing && existing.createdAt) || Date.now(),
-    lastSeen: Date.now(),
-  });
-  writeJson(`sessions/${id}.json`, session);
+  const session = buildSession(id, name);
+  if (storage.writeJson(`sessions/${id}.json`, session) !== true) {
+    log.error('auth', '会话保存失败', { id });
+  }
   return session;
 }
 
@@ -316,11 +323,15 @@ function upsertSession(id, name) {
  * 这里统一打上 `isAccount` 并清掉 `secret`，旧数据也会被注册/登录路径治愈。
  */
 function markAccountSession(id, name) {
-  const session = upsertSession(id, name);
-  if (!session) return null;
-  session.isAccount = true;
-  if (session.secret) delete session.secret;
-  writeJson(`sessions/${session.id}.json`, session);
+  if (!id) return null;
+  // 账号会话一律带 isAccount 且不带游客 secret（持有证明属于游客身份，见 verifyKey）。
+  const session = buildSession(id, name, { isAccount: true });
+  delete session.secret;
+  // 落盘失败返回 null（而不是返回“看似成功”的会话），供注册/改名据此回滚。
+  if (storage.writeJson(`sessions/${id}.json`, session) !== true) {
+    log.error('auth', '账号会话保存失败', { id });
+    return null;
+  }
   return session;
 }
 
@@ -332,7 +343,7 @@ function markAccountSession(id, name) {
  */
 function listSessions() {
   try {
-    return listJsonByPrefix('sessions/')
+    return storage.listJsonByPrefix('sessions/')
       .filter((s) => s && s.id && s.name)
       .sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
   } catch (_) {
@@ -345,11 +356,18 @@ function listSessions() {
 /** 读取原始会话（不存在返回 null），不触发 identify 的副作用 */
 function getSessionRaw(playerId) {
   if (!playerId || !/^[0-9a-f]{24}$/.test(String(playerId))) return null;
-  return readJson(`sessions/${String(playerId)}.json`, null);
+  return storage.readJson(`sessions/${String(playerId)}.json`, null);
 }
 
+/** 保存会话；返回是否落盘成功。 */
 function saveSession(session) {
-  writeJson(`sessions/${session.id}.json`, session);
+  if (!session || !session.id) return false;
+  try {
+    return storage.writeJson(`sessions/${session.id}.json`, session) === true;
+  } catch (err) {
+    log.error('auth', '会话保存异常', { id: session.id, err });
+    return false;
+  }
 }
 
 /**
@@ -437,18 +455,24 @@ function removeSession(playerId) {
   const id = String(playerId);
   // ⚠️ 2026-10-13：删除即**撤销凭证**——写墓碑，此后该 id 不可再被认领（identify 会拦截）。
   // 墓碑永久保留（量 = 删除量，极小）；不清理是因为清掉即等于把死者的身份重新开放认领。
+  let tombstone = true;
   try {
-    writeJson(`session-tombstones/${id}.json`, { id, at: Date.now() });
-  } catch (_) { /* 墓碑写失败不阻塞删除；此时退化为旧行为（可被认领），比卡住删除好 */ }
-  deleteJson(`sessions/${id}.json`);
-  return { ok: true };
+    if (storage.writeJson(`session-tombstones/${id}.json`, { id, at: Date.now() }) !== true) tombstone = false;
+  } catch (_) { tombstone = false; /* 墓碑写失败不阻塞删除；返回 tombstone:false 供严格调用方（迁移）回滚 */ }
+  try {
+    storage.deleteJson(`sessions/${id}.json`);
+  } catch (err) {
+    log.error('auth', '删除会话失败', { id, err });
+    return { ok: false, error: '会话删除失败' };
+  }
+  return { ok: true, tombstone };
 }
 
 /** 该 id 的游客凭证是否已被撤销（会话删除时写墓碑；见 removeSession） */
 function isTombstoned(playerId) {
   if (!playerId || !/^[0-9a-f]{24}$/.test(String(playerId))) return false;
   try {
-    return !!readJson(`session-tombstones/${String(playerId)}.json`, null);
+    return !!storage.readJson(`session-tombstones/${String(playerId)}.json`, null);
   } catch (_) {
     return false;
   }

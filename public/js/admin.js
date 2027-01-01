@@ -244,7 +244,7 @@
               "items":[ … ] }</code><br>
               图片目录 <code>avatars/ sprites/ pieces/ boards/</code>，BGM <code>bgm/</code>，读秒 <code>byoyomi/</code>；
               可选 <code>cover.webp</code>、<code>LICENSE.txt</code>。<br>
-              头像必须 256×256；棋子图集必须 2:1（推荐 512×256，8 列 × 4 行）；棋盘建议 ≥512。<br>
+              头像必须 256×256；棋子图集必须 2:1（推荐 1024×512，8 列 × 4 行，每格 128px；旧 512×256 仍兼容）；棋盘建议 ≥512。<br>
               角色立绘统一由角色商品提供（<code>/img/anime/同名.webp</code>），旧包内的 sprite 商品会保留解析但不再单独装备。<br>
               读秒包需 13 条：<code>remain_60/30/20</code> + <code>count_10…count_01</code>；
               也接受 <code>60/30/20.mp3</code> 与 <code>1…10.mp3</code>（或中文「一…十」）。
@@ -298,7 +298,7 @@
             <button class="btn btn-primary btn-sm" id="btnUpload">上传</button>
           </div>
           <div style="font-size:11px;color:var(--text-dim);margin-top:6px;line-height:1.7;">
-            头像必须 256×256；名片背景短边 ≥256、最长边 ≤4096；棋子/棋盘 64–4096；BGM / 读秒音 mp3/ogg/wav（≤12MB）。
+            头像必须 256×256；名片背景短边 ≥256、最长边 ≤4096；棋子图集推荐 1024×512（8 列 × 4 行，每格 128px，旧 512×256 仍兼容），棋子/棋盘 64–4096；BGM / 读秒音 mp3/ogg/wav（≤12MB）。
             上传后可直接在下方素材库点「用于新商品」。
           </div>
           <div id="uploadResult" style="margin-top:8px;font-size:12px;"></div>
